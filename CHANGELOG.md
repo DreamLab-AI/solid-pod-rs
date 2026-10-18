@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- **Git push is authorised path by path (ER-28).** A holder of Write on the pod
+  root could push under a sub-container whose own ACL is stricter. The git
+  service gains an asynchronous `PushPathAuthoriser`
+  (`GitHttpService::with_push_authoriser`), called once per push after the
+  synchronous guard with the de-duplicated list of every changed path. The
+  server installs one that requires `acl:Write` on each resource
+  `/{pod}/<path>` (and its lower-cased spelling); a deleted path needs Write
+  too. Any denial or error refuses the whole push, nothing is unpacked, and a
+  payment-conditioned rule refuses rather than debiting once per path.
+- **Git clone/fetch needs Read on every resource under the pod (ER-28).** Git
+  cannot hand out a partial history, so beyond the pod-root Read check the
+  server walks the pod's storage and requires `acl:Read` on every resource and
+  container (an ACL sidecar checks the resource it governs). The first denial
+  is returned (401 anonymous, 403 otherwise); a listing error, a timeout or a
+  pod with more than 10,000 entries is refused. History already deleted from the
+  working tree is not covered.
+- **Server git routes work and are confined to the pod.** The git service was
+  rooted at the pod directory while resolving the pod name again as the slug, so
+  reads returned 404 and every push 401 ("no auth provider configured"). It is
+  now rooted at the storage root, pushes authenticate with the NIP-98
+  credential, and a git path that is not exactly `/{pod}/...` (a nested
+  repository) is refused with 404.
+
 ## [0.5.0-alpha.14] — 2026-10-18
 
 ### Security

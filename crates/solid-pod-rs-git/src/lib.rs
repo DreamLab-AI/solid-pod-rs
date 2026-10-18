@@ -73,5 +73,5 @@ pub use hardened::{hardened_cgi_env, hardened_git, hardened_git_async};
 pub use identity::{write_agent_identity, AgentIdentityWritten, AGENT_DID_FILE, NOSTR_PRIVKEY_KEY};
 pub use init::GitAutoInit;
 pub use mark::ShellGitMarker;
-pub use push_guard::{PushPathGuard, PushRefusal};
+pub use push_guard::{PushPathAuthoriser, PushPathGuard, PushRefusal};
 pub use service::{GitHttpService, GitRequest, GitResponse, DEFAULT_GIT_HTTP_BACKEND};

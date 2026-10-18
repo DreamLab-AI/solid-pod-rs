@@ -512,3 +512,114 @@ async fn too_many_changed_paths_is_refused() {
     assert!(body.contains("too many paths"), "{body}");
     pod.assert_untouched("refs/heads/main", &["d"]);
 }
+
+// ---------------------------------------------------------------------------
+// Per-push asynchronous authoriser (ER-28)
+// ---------------------------------------------------------------------------
+
+use solid_pod_rs_git::PushPathAuthoriser;
+use std::sync::Mutex;
+
+type Seen = Arc<Mutex<Vec<Vec<String>>>>;
+
+/// An authoriser that records every call and refuses any path containing
+/// `deny` (when set).
+fn recording(deny: Option<&'static str>) -> (PushPathAuthoriser, Seen) {
+    let seen: Seen = Arc::default();
+    let log = Arc::clone(&seen);
+    let auth: PushPathAuthoriser = Arc::new(move |paths: Vec<String>| {
+        log.lock().unwrap().push(paths.clone());
+        Box::pin(async move {
+            match deny.and_then(|d| paths.iter().find(|p| p.contains(d))) {
+                Some(p) => Err(format!("write denied for {p}")),
+                None => Ok(()),
+            }
+        })
+    });
+    (auth, seen)
+}
+
+#[tokio::test]
+async fn authoriser_receives_every_changed_path_once_sorted() {
+    let pod = Pod::new();
+    let c = Client::new();
+    let base = c.commit(&[("docs/a.txt", "a"), ("old/gone.txt", "g")]);
+    let (auth, seen) = recording(None);
+    let svc = pod.svc(true).with_push_authoriser(auth);
+    accepted(
+        pod.push_with(&svc, c.body(&[(ZERO, &base, "refs/heads/main")]))
+            .await,
+    );
+    // Add, modify, delete and rename in one further push; `docs/a.txt` is
+    // touched by two commits but must be reported once.
+    c.commit(&[("docs/a.txt", "a2"), ("new/n.txt", "n")]);
+    std::fs::remove_file(c.td.path().join("old/gone.txt")).unwrap();
+    c.g(&["mv", "docs/a.txt", "docs/renamed.txt"]);
+    let tip = c.commit(&[]);
+    accepted(
+        pod.push_with(&svc, c.body(&[(&base, &tip, "refs/heads/main")]))
+            .await,
+    );
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 2, "one call per push");
+    assert_eq!(calls[0], vec!["/docs/a.txt", "/old/gone.txt"]);
+    assert_eq!(
+        calls[1],
+        vec![
+            "/docs/a.txt",
+            "/docs/renamed.txt",
+            "/new/n.txt",
+            "/old/gone.txt"
+        ],
+        "added, modified, deleted and both sides of a rename; sorted; no duplicates"
+    );
+}
+
+#[tokio::test]
+async fn authoriser_error_refuses_the_whole_push() {
+    let pod = Pod::new();
+    let c = Client::new();
+    let new = c.commit(&[("docs/ok.txt", "ok"), ("locked/x.txt", "x")]);
+    let (auth, seen) = recording(Some("locked/"));
+    let svc = pod.svc(true).with_push_authoriser(auth);
+    let body = refused(
+        pod.push_with(&svc, c.body(&[(ZERO, &new, "refs/heads/main")]))
+            .await,
+    );
+    assert!(body.contains("write denied for /locked/x.txt"), "{body}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    pod.assert_untouched("refs/heads/main", &["docs/ok.txt", "locked"]);
+}
+
+#[tokio::test]
+async fn authoriser_not_called_when_the_sync_guard_refuses() {
+    let pod = Pod::new();
+    let c = Client::new();
+    let new = c.commit(&[("docs/secret.txt", "s")]);
+    let (auth, seen) = recording(None);
+    let svc = pod.svc(true).with_push_authoriser(auth);
+    refused(
+        pod.push_with(&svc, c.body(&[(ZERO, &new, "refs/heads/main")]))
+            .await,
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn authoriser_alone_still_inspects_the_push() {
+    // No push guard installed: the authoriser must not be silently skipped.
+    let pod = Pod::new();
+    let c = Client::new();
+    let new = c.commit(&[("locked/x.txt", "x")]);
+    let (auth, seen) = recording(Some("locked/"));
+    let svc = GitHttpService::new(pod.td.path().to_path_buf())
+        .with_backend_path(backend())
+        .with_auth(AllowAll)
+        .with_push_authoriser(auth);
+    refused(
+        pod.push_with(&svc, c.body(&[(ZERO, &new, "refs/heads/main")]))
+            .await,
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    pod.assert_untouched("refs/heads/main", &["locked"]);
+}

@@ -939,6 +939,21 @@ async fn enforce_write_ctx(
     agent_uri: Option<&str>,
     request_origin: Option<&str>,
 ) -> Result<(), ActixError> {
+    enforce_write_inner(state, path, mode, agent_uri, request_origin, true).await
+}
+
+/// [`enforce_write_ctx`] with the payment step selectable. With
+/// `charge == false` a write whose authorising rule carries an
+/// `acl:PaymentCondition` is refused instead of debited, for callers that
+/// would otherwise bill one request many times (a git push checks every path).
+async fn enforce_write_inner(
+    state: &AppState,
+    path: &str,
+    mode: AccessMode,
+    agent_uri: Option<&str>,
+    request_origin: Option<&str>,
+    charge: bool,
+) -> Result<(), ActixError> {
     let origin = request_origin.and_then(wac::Origin::parse);
     // P0-2 / P0-4: an `.acl`/`.meta` sidecar governs *another* resource's
     // permissions. Authorising its mutation as plain `Write`/`Append` on
@@ -998,7 +1013,19 @@ async fn enforce_write_ctx(
     // write, matching the pre-unification behaviour where the Control
     // pre-check returned `Ok` without a Web-Ledger debit. `resource ==
     // path` iff `effective_acl_target` did NOT elevate a sidecar.
-    if resource.as_str() == path {
+    if resource.as_str() == path && !charge {
+        if wac::granted_payment_cost(
+            acl_doc.as_ref(),
+            &ctx,
+            &resource,
+            eff_mode,
+            &groups,
+            &registry,
+        ) > 0
+        {
+            return Err(acl_denial(acl_doc.as_ref(), agent_uri, &resource));
+        }
+    } else if resource.as_str() == path {
         // A granted write whose authorising rule carried an
         // `acl:PaymentCondition` debits the caller's Web Ledger by the
         // matched rule's cost. The WAC gate above already proved `balance
@@ -4516,10 +4543,17 @@ async fn handle_git(
             "reason": "data_root_not_configured"
         }));
     };
-    let repo_root = data_root.join(&pod_name);
-    if !repo_root.exists() {
+    // The git service resolves the repository as `<root>/<slug>`, so it is
+    // rooted at the storage root and the slug must be exactly the pod name:
+    // a nested path (`/{pod}/sub/info/refs`) would otherwise reach a
+    // repository below the pod that the pod-level checks below do not model.
+    if solid_pod_rs_git::extract_repo_slug(&path) != pod_name {
+        return HttpResponse::NotFound().json(serde_json::json!({"error": "repository not found"}));
+    }
+    if !data_root.join(&pod_name).exists() {
         return HttpResponse::NotFound().json(serde_json::json!({"error": "pod not found"}));
     }
+    let repo_root = data_root.clone();
 
     let query = req.uri().query().unwrap_or("").to_string();
     let host_url = {
@@ -4592,7 +4626,42 @@ async fn handle_git(
         return resp;
     }
 
-    let service = git_push::pod_git_service(repo_root, state.dotfiles.clone());
+    // Per-path checks (ER-28). The pod-root gate above is only the coarse
+    // gate: a clone hands out the whole history and a push writes arbitrary
+    // paths, so each is also held to the ACL of the resources it exposes or
+    // changes.
+    let authoriser = if is_write {
+        Some(git_push::push_authoriser(
+            state.clone(),
+            pod_name.clone(),
+            agent.clone(),
+            origin.map(str::to_owned),
+        ))
+    } else {
+        if let Err(resp) =
+            git_push::check_clone_access(&state, &pod_name, agent.as_deref(), origin).await
+        {
+            let mut resp = resp;
+            for (k, v) in solid_pod_rs_git::service::GIT_CORS_HEADERS {
+                if let (Ok(name), Ok(value)) = (
+                    actix_web::http::header::HeaderName::from_bytes(k.as_bytes()),
+                    actix_web::http::header::HeaderValue::from_str(v),
+                ) {
+                    resp.headers_mut().insert(name, value);
+                }
+            }
+            return resp;
+        }
+        None
+    };
+
+    let mut service = git_push::pod_git_service(repo_root, state.dotfiles.clone(), authoriser);
+    if is_write {
+        // The service refuses a push without an auth provider. Reads stay
+        // anonymous at the service: the WAC gate above decides them (a public
+        // pod is clonable without credentials).
+        service = service.with_auth(BasicNostrExtractor::new());
+    }
     match service.handle(git_req).await {
         Ok(git_resp) => {
             let mut builder = HttpResponse::build(

@@ -32,7 +32,9 @@ use crate::auth::{AuthError, GitAuth};
 use crate::config::{apply_write_config, find_git_dir};
 use crate::error::GitError;
 use crate::guard::{extract_repo_slug, path_safe};
-use crate::push_guard::{check_push, refusal_response, repo_lock, PushPathGuard};
+use crate::push_guard::{
+    check_push, refusal_response, repo_lock, PushPathAuthoriser, PushPathGuard,
+};
 
 /// Path to the CGI binary shipped with git. Configurable via
 /// `GIT_HTTP_BACKEND_PATH` env var at service-startup time (the
@@ -211,6 +213,7 @@ pub struct GitHttpService {
     auth: Option<Arc<dyn GitAuth>>,
     backend_path: PathBuf,
     push_guard: Option<PushPathGuard>,
+    push_authoriser: Option<PushPathAuthoriser>,
 }
 
 impl std::fmt::Debug for GitHttpService {
@@ -220,6 +223,7 @@ impl std::fmt::Debug for GitHttpService {
             .field("auth", &self.auth.is_some())
             .field("backend_path", &self.backend_path)
             .field("push_guard", &self.push_guard.is_some())
+            .field("push_authoriser", &self.push_authoriser.is_some())
             .finish()
     }
 }
@@ -237,6 +241,7 @@ impl GitHttpService {
             auth: None,
             backend_path: backend,
             push_guard: None,
+            push_authoriser: None,
         }
     }
 
@@ -253,6 +258,22 @@ impl GitHttpService {
     #[must_use]
     pub fn with_push_guard(mut self, guard: PushPathGuard) -> Self {
         self.push_guard = Some(guard);
+        self
+    }
+
+    /// Install an asynchronous per-push authoriser (see
+    /// [`PushPathAuthoriser`]).
+    ///
+    /// After the synchronous checks (and the [`with_push_guard`](Self::with_push_guard)
+    /// classifier, if any) pass, `authoriser` receives the de-duplicated list of
+    /// every path the push changes and may refuse the **whole** push by
+    /// returning `Err(reason)`. It runs inside the push-inspection timeout
+    /// ([`crate::push_guard::PUSH_CHECK_TIMEOUT`]). Installing an authoriser
+    /// turns on push inspection even when no guard is installed (an
+    /// always-allow guard is used), so it is never silently skipped.
+    #[must_use]
+    pub fn with_push_authoriser(mut self, authoriser: PushPathAuthoriser) -> Self {
+        self.push_authoriser = Some(authoriser);
         self
     }
 
@@ -361,13 +382,24 @@ impl GitHttpService {
         // 5. Pre-receive path guard. The per-repository lock is held across the
         //    check and the CGI run so `HEAD` cannot move in between.
         let mut _push_lock = None;
-        if let Some(guard) = self.push_guard.as_ref().filter(|_| {
-            req.is_write()
-                && req.method.eq_ignore_ascii_case("POST")
-                && req.path.ends_with("/git-receive-pack")
-        }) {
+        let inspect = (self.push_guard.is_some() || self.push_authoriser.is_some())
+            && req.is_write()
+            && req.method.eq_ignore_ascii_case("POST")
+            && req.path.ends_with("/git-receive-pack");
+        if inspect {
+            let guard: PushPathGuard = self
+                .push_guard
+                .clone()
+                .unwrap_or_else(|| Arc::new(|_: &str| false));
             _push_lock = Some(repo_lock(&git_dir.git_dir).lock_owned().await);
-            if let Err(reason) = check_push(&git_dir.git_dir, &req.body, guard).await {
+            if let Err(reason) = check_push(
+                &git_dir.git_dir,
+                &req.body,
+                &guard,
+                self.push_authoriser.as_ref(),
+            )
+            .await
+            {
                 return refusal_response(&req.body, &reason)
                     .map_err(|r| GitError::PushRefused(r.0));
             }

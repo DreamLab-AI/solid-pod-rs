@@ -34,8 +34,10 @@
 //! left to hang. Requests are serialised per repository so `HEAD` cannot move
 //! between the check and the CGI run.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -50,6 +52,40 @@ use crate::service::{git_cors_header_pairs, GitResponse};
 /// leading `/` (for example `/.well-known/token/x.json`) and returns `true`
 /// when a push must not change it.
 pub type PushPathGuard = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Asynchronous per-push authoriser.
+///
+/// Called **once per push**, after every synchronous check (the builtin path
+/// rules, the [`PushPathGuard`], the symlink/submodule refusal and the size
+/// bounds) has passed, with the de-duplicated, sorted list of **every**
+/// repository-relative path the push changes (added, modified, deleted,
+/// type-changed, and both sides of a rename), each with a leading `/`.
+///
+/// `Ok(())` lets the push proceed; `Err(reason)` refuses the **whole** push
+/// with the same refusal response the guard uses (the reason is reduced to
+/// printable ASCII and truncated). The future runs inside
+/// [`PUSH_CHECK_TIMEOUT`]; a timeout refuses the push. It is not called for a
+/// push that only deletes refs, because such a push changes no tree.
+///
+/// ```
+/// use std::sync::Arc;
+/// use solid_pod_rs_git::PushPathAuthoriser;
+///
+/// let deny_private: PushPathAuthoriser = Arc::new(|paths| {
+///     Box::pin(async move {
+///         match paths.iter().find(|p| p.starts_with("/private/")) {
+///             Some(p) => Err(format!("write denied: {p}")),
+///             None => Ok(()),
+///         }
+///     })
+/// });
+/// # let _ = deny_private;
+/// ```
+pub type PushPathAuthoriser = Arc<
+    dyn Fn(Vec<String>) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>>
+        + Send
+        + Sync,
+>;
 
 /// Largest `git-receive-pack` request body that is inspected (64 MiB). Larger
 /// pushes are refused.
@@ -200,8 +236,15 @@ fn check_path(raw: &[u8], guard: &PushPathGuard) -> Result<(), PushRefusal> {
     Ok(())
 }
 
-/// Scan `git diff-tree -z --raw` output; `count` accumulates changed paths.
-fn scan_raw(out: &[u8], guard: &PushPathGuard, count: &mut usize) -> Result<(), PushRefusal> {
+/// Changed-path accumulator: the bounded count and the de-duplicated set.
+#[derive(Default)]
+struct Changed {
+    count: usize,
+    paths: BTreeSet<String>,
+}
+
+/// Scan `git diff-tree -z --raw` output; `changed` accumulates changed paths.
+fn scan_raw(out: &[u8], guard: &PushPathGuard, changed: &mut Changed) -> Result<(), PushRefusal> {
     let mut toks = out.split(|b| *b == 0);
     while let Some(tok) = toks.next() {
         if tok.first() != Some(&b':') {
@@ -213,8 +256,8 @@ fn scan_raw(out: &[u8], guard: &PushPathGuard, count: &mut usize) -> Result<(), 
         let path = toks
             .next()
             .ok_or_else(|| PushRefusal::new("unreadable diff"))?;
-        *count += 1;
-        if *count > MAX_PUSH_PATHS {
+        changed.count += 1;
+        if changed.count > MAX_PUSH_PATHS {
             return Err(PushRefusal::new("push changes too many paths"));
         }
         if matches!(new_mode, Some("120000" | "160000")) {
@@ -223,6 +266,10 @@ fn scan_raw(out: &[u8], guard: &PushPathGuard, count: &mut usize) -> Result<(), 
             ));
         }
         check_path(path, guard)?;
+        // `check_path` proved the path is UTF-8 and relative.
+        if let Ok(p) = std::str::from_utf8(path) {
+            changed.paths.insert(format!("/{p}"));
+        }
     }
     Ok(())
 }
@@ -323,13 +370,20 @@ impl Drop for Quarantine {
 }
 
 /// Inspect a `git-receive-pack` request body. `Ok(())` means every path the
-/// push would change is acceptable to `guard`.
+/// push would change is acceptable to `guard` and, when installed, to
+/// `authoriser`.
 pub(crate) async fn check_push(
     git_dir: &Path,
     body: &Bytes,
     guard: &PushPathGuard,
+    authoriser: Option<&PushPathAuthoriser>,
 ) -> Result<(), PushRefusal> {
-    match tokio::time::timeout(PUSH_CHECK_TIMEOUT, check_push_inner(git_dir, body, guard)).await {
+    match tokio::time::timeout(
+        PUSH_CHECK_TIMEOUT,
+        check_push_inner(git_dir, body, guard, authoriser),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(_) => Err(PushRefusal::new("push inspection timed out")),
     }
@@ -339,6 +393,7 @@ async fn check_push_inner(
     git_dir: &Path,
     body: &Bytes,
     guard: &PushPathGuard,
+    authoriser: Option<&PushPathAuthoriser>,
 ) -> Result<(), PushRefusal> {
     if body.len() > MAX_PUSH_BODY_BYTES {
         return Err(PushRefusal::new("push is too large to inspect"));
@@ -372,7 +427,7 @@ async fn check_push_inner(
         }
     }
 
-    let mut count = 0usize;
+    let mut changed = Changed::default();
 
     // Every commit the push introduces, diffed against each parent.
     let mut args = vec![
@@ -415,7 +470,7 @@ async fn check_push_inner(
         if !ok {
             return Err(PushRefusal::new("push inspection failed"));
         }
-        scan_raw(&raw, guard, &mut count)?;
+        scan_raw(&raw, guard, &mut changed)?;
     }
 
     // The checked-out branch: diff the new tip against the current HEAD.
@@ -462,8 +517,15 @@ async fn check_push_inner(
             if !ok {
                 return Err(PushRefusal::new("push inspection failed"));
             }
-            scan_raw(&raw, guard, &mut count)?;
+            scan_raw(&raw, guard, &mut changed)?;
         }
+    }
+
+    if let Some(authorise) = authoriser {
+        let paths: Vec<String> = changed.paths.into_iter().collect();
+        authorise(paths)
+            .await
+            .map_err(|reason| PushRefusal::new(sanitise(&reason)))?;
     }
     Ok(())
 }
