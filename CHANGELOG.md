@@ -29,7 +29,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reads returned 404 and every push 401 ("no auth provider configured"). It is
   now rooted at the storage root, pushes authenticate with the NIP-98
   credential, and a git path that is not exactly `/{pod}/...` (a nested
-  repository) is refused with 404.
+  repository) is refused with 404, as is any pod name that is empty, starts with
+  `.` (`.well-known`, `.forge`: server state, not pods) or would not round-trip
+  through path canonicalisation. Both checks test the raw on-disk name and its
+  percent-decoded form.
 
 ## [0.5.0-alpha.14] — 2026-10-18
 

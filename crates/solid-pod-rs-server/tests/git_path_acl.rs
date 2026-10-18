@@ -170,6 +170,10 @@ async fn env() -> Env {
     )
     .unwrap();
 
+    // A storage-root ACL, as a deployment has: the owner may write anywhere, so
+    // only the pod-name check stands between a push and `/.well-known/`.
+    std::fs::write(root.join(".acl"), acl(&[rule("o", o, &rwc, "/")])).unwrap();
+
     let fs = FsBackend::new(root.clone()).await.unwrap();
     let mut state = AppState::new(Arc::new(fs));
     state.data_root = Some(root);
@@ -388,4 +392,54 @@ async fn owner_clone_succeeds() {
         assert_eq!(status, 200, "owner clone of {pod}");
     }
     assert_ne!(env.owner, env.writer);
+}
+
+#[actix_web::test]
+async fn server_state_directories_are_not_pods() {
+    let env = env().await;
+    // Directories that exist directly under the storage root but are not pods.
+    for dir in [".well-known", ".forge"] {
+        std::fs::create_dir_all(env.pod(dir)).unwrap();
+    }
+    let app = test::init_service(build_app(env.state.clone())).await;
+    for (method, uri, name) in [
+        ("POST", "/.well-known/git-receive-pack", ".well-known"),
+        ("GET", "/.forge/info/refs?service=git-upload-pack", ".forge"),
+        (
+            "GET",
+            "/.well-known/info/refs?service=git-receive-pack",
+            ".well-known",
+        ),
+    ] {
+        let builder = if method == "POST" {
+            test::TestRequest::post()
+        } else {
+            test::TestRequest::get()
+        };
+        let req = builder
+            .uri(uri)
+            .insert_header((header::AUTHORIZATION, auth_for(OWNER_SK, name)))
+            .insert_header((
+                header::CONTENT_TYPE,
+                "application/x-git-receive-pack-request",
+            ))
+            .set_payload(&b"0000"[..])
+            .to_request();
+        let status = test::call_service(&app, req).await.status().as_u16();
+        // 404 from the pod-name check; a dot-directory may also be refused
+        // earlier by the dotfile guard (403). Never served, never initialised.
+        assert!(status == 404 || status == 403, "{method} {uri}: {status}");
+        assert!(
+            !env.pod(name).join(".git").exists(),
+            "{name} must not be auto-initialised as a repository"
+        );
+    }
+}
+
+#[actix_web::test]
+async fn nested_repository_paths_are_not_served() {
+    let env = env().await;
+    git_in(&env.pod("alice/readonly"), &["init", "-q", "-b", "main"]);
+    let (status, _) = clone_refs(&env, "alice/readonly", OWNER_SK).await;
+    assert_eq!(status, 404);
 }

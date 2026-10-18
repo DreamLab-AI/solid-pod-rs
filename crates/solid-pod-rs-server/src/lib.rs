@@ -4537,6 +4537,14 @@ async fn handle_git(
         .next()
         .unwrap_or("")
         .to_string();
+    // A pod name is a plain top-level directory. Dot-directories under the
+    // storage root (`.well-known`, `.forge`, ...) hold server state, not pods,
+    // and the git service is rooted at the storage root, so they must never be
+    // nameable here. Anything `canonical_pod_path` would not round-trip is
+    // refused too.
+    if !git_push::is_plain_pod_name(&pod_name) {
+        return HttpResponse::NotFound().json(serde_json::json!({"error": "pod not found"}));
+    }
     let Some(ref data_root) = state.data_root else {
         return HttpResponse::NotImplemented().json(serde_json::json!({
             "error": "git requires fs-backend storage",

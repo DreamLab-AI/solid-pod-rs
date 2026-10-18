@@ -59,6 +59,38 @@ pub(crate) fn pod_git_service(
     }
 }
 
+/// `true` when `name` can be a pod: non-empty, no leading `.`, not a sidecar
+/// name, and unchanged by canonicalisation (no `%`, `\\`, `/`, `.`/`..`).
+pub(crate) fn is_plain_pod_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.ends_with(".acl")
+        && !name.ends_with(".meta")
+        && canonical_pod_path(name).as_deref() == Some(format!("/{name}").as_str())
+}
+
+/// Every spelling of the on-disk path `raw` (a leading-`/` pod path built from
+/// raw names) that WAC could resolve it as: the raw join, its percent-decoded
+/// canonical form (what REST would address), and the lower-cased variants when
+/// `fold_case` is set. All must pass, so the check stays fail-closed whichever
+/// way a name is interpreted. `None` when the canonical form does not exist.
+fn wac_spellings(raw: &str, fold_case: bool) -> Option<Vec<String>> {
+    let canon = canonical_pod_path(raw)?;
+    let mut out = vec![raw.to_owned()];
+    if canon != raw {
+        out.push(canon);
+    }
+    if fold_case {
+        for i in 0..out.len() {
+            let lower = out[i].to_lowercase();
+            if !out.contains(&lower) {
+                out.push(lower);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// The per-push authoriser: every changed path `/a/b` must grant the caller
 /// `acl:Write` on the pod resource `/{pod}/a/b` (and on its lower-cased
 /// spelling, so a case-insensitive filesystem cannot reach a stricter ACL
@@ -78,16 +110,10 @@ pub(crate) fn push_authoriser(
         let origin = origin.clone();
         Box::pin(async move {
             for rel in paths {
-                let Some(canon) = canonical_pod_path(&format!("/{pod}{rel}")) else {
+                let Some(spellings) = wac_spellings(&format!("/{pod}{rel}"), true) else {
                     return Err(format!("path cannot be authorised: {rel}"));
                 };
-                let lower = canon.to_lowercase();
-                let spellings: &[&str] = if lower == canon {
-                    &[&canon]
-                } else {
-                    &[&canon, &lower]
-                };
-                for target in spellings {
+                for target in &spellings {
                     if enforce_write_inner(
                         &state,
                         target,
@@ -201,13 +227,15 @@ async fn walk_pod(
             if seen > MAX_CLONE_ENTRIES {
                 return Err(refuse_clone("pod has too many entries to check for clone"));
             }
-            let Some(canon) = canonical_pod_path(&target) else {
+            let Some(spellings) = wac_spellings(&target, false) else {
                 return Err(refuse_clone("pod contents cannot be enumerated"));
             };
-            // `charge == false`: a payment-conditioned rule refuses instead of
-            // debiting once per resource.
-            if let Err(e) = enforce_read_inner(state, &canon, agent, origin, false).await {
-                return Err(e.error_response());
+            for canon in &spellings {
+                // `charge == false`: a payment-conditioned rule refuses instead
+                // of debiting once per resource.
+                if let Err(e) = enforce_read_inner(state, canon, agent, origin, false).await {
+                    return Err(e.error_response());
+                }
             }
         }
     }
@@ -217,6 +245,39 @@ async fn walk_pod(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pod_names_must_be_plain_top_level_names() {
+        for ok in ["alice", "a-b_c", "6e1cf6"] {
+            assert!(is_plain_pod_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ".well-known",
+            ".forge",
+            ".git",
+            "a%2fb",
+            "a%2Eb",
+            "alice.acl",
+            "x.meta",
+            "a\\b",
+            "..",
+            ".",
+        ] {
+            assert!(!is_plain_pod_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn spellings_cover_raw_decoded_and_folded_forms() {
+        assert_eq!(wac_spellings("/a/b", false).unwrap(), vec!["/a/b"]);
+        assert_eq!(
+            wac_spellings("/a/B%2Fc", false).unwrap(),
+            vec!["/a/B%2Fc", "/a/B/c"]
+        );
+        assert_eq!(wac_spellings("/a/B", true).unwrap(), vec!["/a/B", "/a/b"]);
+        assert!(wac_spellings("/a/%ff", true).is_none());
+    }
 
     fn forbidden(rel: &str) -> bool {
         push_path_forbidden(&DotfileAllowlist::with_defaults(), rel)
