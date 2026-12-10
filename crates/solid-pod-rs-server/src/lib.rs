@@ -3698,7 +3698,7 @@ async fn handle_create_account(
 ) -> Result<HttpResponse, ActixError> {
     let (body, proved) = match creation_request::<CreateAccountRequest>(&req, &raw).await {
         Ok(parsed) => parsed,
-        Err(response) => return Ok(response),
+        Err(response) => return Ok(*response),
     };
     if let Some(response) = provisioning_gate(&req, &state, &body.username, proved.as_deref()).await
     {
@@ -3749,10 +3749,12 @@ fn is_hex64(s: &str) -> bool {
 async fn creation_request<T: serde::de::DeserializeOwned>(
     req: &HttpRequest,
     raw: &[u8],
-) -> Result<(T, Option<String>), HttpResponse> {
+) -> Result<(T, Option<String>), Box<HttpResponse>> {
     let parsed: T = serde_json::from_slice(raw).map_err(|e| {
-        HttpResponse::BadRequest()
-            .json(serde_json::json!({ "error": format!("invalid JSON body: {e}") }))
+        Box::new(
+            HttpResponse::BadRequest()
+                .json(serde_json::json!({ "error": format!("invalid JSON body: {e}") })),
+        )
     })?;
     if !req.headers().contains_key(header::AUTHORIZATION) {
         return Ok((parsed, None));
@@ -3762,11 +3764,13 @@ async fn creation_request<T: serde::de::DeserializeOwned>(
             parsed,
             Some(pk).filter(|pk| is_hex64(pk)).map(|pk| pk.to_ascii_lowercase()),
         )),
-        None => Err(HttpResponse::Unauthorized()
-            .insert_header((header::WWW_AUTHENTICATE, "Nostr"))
-            .json(serde_json::json!({
-                "error": "The Authorization header did not verify for this request and body; nothing was created."
-            }))),
+        None => Err(Box::new(
+            HttpResponse::Unauthorized()
+                .insert_header((header::WWW_AUTHENTICATE, "Nostr"))
+                .json(serde_json::json!({
+                    "error": "The Authorization header did not verify for this request and body; nothing was created."
+                })),
+        )),
     }
 }
 
@@ -4100,7 +4104,7 @@ async fn handle_create_pod(
 ) -> Result<HttpResponse, ActixError> {
     let (body, proved) = match creation_request::<CreatePodRequest>(&req, &raw).await {
         Ok(parsed) => parsed,
-        Err(response) => return Ok(response),
+        Err(response) => return Ok(*response),
     };
     if let Some(response) = provisioning_gate(&req, &state, &body.name, proved.as_deref()).await {
         return Ok(response);
