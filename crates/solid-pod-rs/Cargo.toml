@@ -78,7 +78,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 
 # Solid-OIDC (0.1) — DPoP, dynamic client registration, discovery
 openidconnect = { version = "4", optional = true }
-jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"], optional = true }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"], optional = true }
 
 # NIP-98 Schnorr verification (Phase 3 close)
 # `ecdsa` added for LWS-CID ES256K verification.
@@ -106,7 +106,7 @@ parking_lot = { version = "0.12", optional = true }
 # Sprint 6 C: RFC 9421 HTTP Message Signatures for outgoing webhook
 # deliveries (Solid Notifications 0.2 §5). Gated behind
 # `webhook-signing` (which implies `jss-v04`).
-ed25519-dalek = { version = "2", features = ["rand_core"], optional = true }
+ed25519-dalek = { version = "3", features = ["rand_core"], optional = true }
 httpdate = { version = "1", optional = true }
 rand = { version = "0.8", optional = true }
 

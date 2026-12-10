@@ -6,7 +6,6 @@ use base64::Engine;
 use solid_pod_rs_didkey::{encode_did_key, verify_self_signed_jwt, DidKeyError, DidKeyPubkey};
 
 use ed25519_dalek::{Signer as _, SigningKey as Ed25519SigningKey};
-use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};

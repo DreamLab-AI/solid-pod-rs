@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+
+### Security
+
+- Clears RUSTSEC-2026-0620 (`curve25519-dalek` AVX-512 backend scalar-multiplication bug, fixed in 5.1.0): `ed25519-dalek`
+  2 → 3 (`solid-pod-rs`, `solid-pod-rs-didkey`) and `jsonwebtoken` 10 → 12 (`solid-pod-rs`, `solid-pod-rs-idp`), so no
+  `curve25519-dalek` 4.x remains in the lock file. The vulnerable backend is only built on nightly or with
+  `target-cpu=native` on AVX-512 hardware, which this workspace does not do; the bump removes the advisory regardless.
+  `jsonwebtoken` 12's `EncodingKey::from_secret` and `DecodingKey::from_secret` return `Result`. The HS256 test-path
+  secret is now checked, and a rejected secret is a `PodError::Nip98`. RFC 8032 §7.1 Ed25519 vectors are now tested in
+  `solid-pod-rs-didkey`.
 ### Added
 
 - `webid::Layout` (`JsonLd`, `Legacy`) and `webid_url_for`: the plain JSON-LD WebID profile card current JavaScriptSolidServer
@@ -75,7 +85,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   key included. A damaged record answers 503.
 - **Client-visible changes to `POST /.pods` and `POST /api/accounts/new`:** (1) registering a 64-hex pod name without
   signing with that key is now 403; (2) an `Authorization` header that is present but does not verify (bad signature, wrong
-  URL, stale clock, replayed token) is 401 and creates nothing, where it used to fall through to an anonymous creation;
+  URL, stale clock, replayed token) is 401 and creates nothing, where it used to fall through to an anonymous creation. This
+  includes a `Bearer` header that does not verify: it used to be ignored and the pod was created anonymously, it now answers 401;
   (3) the NIP-98 signature must cover the request body (a `payload` tag), so a token signed for one pod name cannot create
   another; (4) the JSON body is parsed from the raw bytes, so a malformed body is 400 whatever the `Content-Type`.
 - `/_admin/provision/<pk>` now rejects an upper-case key, as its error text always said (Stratum sends lower case).

@@ -211,7 +211,7 @@ mod run {
         Ok(encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(secret),
+            &EncodingKey::from_secret(secret)?,
         )?)
     }
 }
