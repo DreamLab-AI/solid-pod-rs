@@ -122,7 +122,9 @@ pub struct ProvisionOutcome {
     /// Storage path of the ACL carve-out that grants public read on
     /// the public type index (`/settings/publicTypeIndex.jsonld.acl`).
     pub public_type_index_acl: String,
-    /// Storage path of the public-read ACL on the `profile/` container.
+    /// Storage path of the public-read ACL on the `profile/` container. It is
+    /// written only for a [`Layout::JsonLd`] pod; for a pre-existing Legacy
+    /// pod this is the key it would have had and nothing was written there.
     pub profile_acl: String,
 }
 
@@ -326,7 +328,8 @@ pub async fn provision_pod<S: Storage + ?Sized>(
 ///   the `profile/` container (so the card can be read for WebID
 ///   verification). The container ACL is stored at the key `acl_layout`
 ///   advertises (`/profile.acl`, or `/profile/.acl` for
-///   [`AclLayout::Inner`]).
+///   [`AclLayout::Inner`]) and is written **only for a [`Layout::JsonLd`]
+///   pod**: a pre-existing Legacy pod's access rules are left alone.
 /// * Writes the profile card last: `profile/card.jsonld` (JSON-LD) for a
 ///   [`Layout::JsonLd`] pod, `profile/card` (HTML) for a [`Layout::Legacy`]
 ///   one.
@@ -406,20 +409,25 @@ pub async fn provision_pod_with_acl_layout<S: Storage + ?Sized>(
     }
 
     // The `profile/` container must be publicly readable so a verifier can
-    // fetch the card (JSS `container.js:294`).
+    // fetch the card (JSS `container.js:294`). Only for a pod this call is
+    // creating: a pre-existing (Legacy) pod is left alone, because a public
+    // `acl:default` here would widen read access that its own ACL tree (or a
+    // stricter ancestor) deliberately restricts.
     let profile_acl_key = acl_advertised_key("/profile/", acl_layout);
-    let profile_target = if profile_acl_key == "/profile/.acl" {
-        "./"
-    } else {
-        "./profile/"
-    };
-    put_if_absent(
-        storage,
-        &profile_acl_key,
-        render_public_read_acl(&webid, profile_target, true),
-        "application/ld+json",
-    )
-    .await?;
+    if layout == Layout::JsonLd {
+        let profile_target = if profile_acl_key == "/profile/.acl" {
+            "./"
+        } else {
+            "./profile/"
+        };
+        put_if_absent(
+            storage,
+            &profile_acl_key,
+            render_public_read_acl(&webid, profile_target, true),
+            "application/ld+json",
+        )
+        .await?;
+    }
 
     // The card goes last.
     let card = match layout {

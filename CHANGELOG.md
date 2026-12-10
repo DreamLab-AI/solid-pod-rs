@@ -16,13 +16,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   solid-pod-rs cards. Its verification method stays `feb<hex>` (ADR-124 D-2).
 - `webid::validate_webid_jsonld` (UTF-8, at most 64 KiB, a JSON object) and `MAX_PROFILE_BYTES`.
 - `webid::profile_layout` and `record_layout`: a pod's layout is recorded **once**, at provision time, in a server-owned
-  record (`/.webid-layout`, pod-relative) that no HTTP request can write; a missing record means Legacy for ever and file
-  presence never decides it. The dotfile policy refuses the name whatever the operator's allow-list says, so a PUT, PATCH,
-  DELETE, POST `Slug`, COPY or git push cannot create, change or remove it; listings and exports never show it. The
-  record is not carried by a data-tree copy that skips dotfiles: such a pod reads as Legacy, which fails safe.
+  record (`/.webid-layout`, pod-relative) that no HTTP request to `solid-pod-rs-server` can write; a missing record means
+  Legacy for ever and file presence never decides it. The dotfile policy (`DotfileAllowlist::is_allowed`, `is_path_allowed`)
+  refuses the name whatever the operator's allow-list says, so a PUT, PATCH, DELETE, POST `Slug` or COPY cannot create,
+  change, read or remove it, and the server's container listing and the library `export` walk never show it (a raw
+  `Storage::list` does). The server refuses `git-receive-pack` altogether (ER-28); an embedder that mounts
+  `solid_pod_rs_git::GitHttpService` itself with `updateInstead` writes the working tree directly and must refuse this name in
+  its `with_push_guard` classifier. The record is not carried by a data-tree copy that skips dotfiles: such a pod reads as
+  Legacy, which fails safe.
 - `provision::settings_seed`, `provision_pod_with_acl_layout`, `ProvisionOutcome::layout` and `ProvisionOutcome::profile_acl`.
-- Provisioning writes `settings/prefs.jsonld`, a JSON-LD ACL for the public type index (JSS `generateOwnerAcl` shape) and a
-  public-read ACL on the `profile/` container, so the card can be read for WebID verification.
+- Provisioning writes `settings/prefs.jsonld` and a JSON-LD ACL for the public type index (JSS `generateOwnerAcl` shape), and,
+  for a **new** (JSON-LD) pod only, a public-read ACL on the `profile/` container so the card can be read for WebID
+  verification. A pre-existing pod's access rules are left alone: nothing is added to its `profile/`.
 - Parsers (`extract_oidc_issuer`, `extract_nostr_pubkey`, `extract_cid_openid_provider`) accept both the plain JSON-LD
   document and the legacy HTML data island; `extract_oidc_issuer` also reads the bare `oidcIssuer` term.
 
