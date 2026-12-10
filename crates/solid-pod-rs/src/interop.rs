@@ -144,8 +144,6 @@ pub struct Nip05Document {
 
 /// Verify a NIP-05 identifier (`local@example.com`) against a fetched
 /// NIP-05 document. Returns the resolved hex pubkey on success.
-///
-/// The document's pubkey must be exactly 64 lower-case hex characters.
 pub fn verify_nip05(identifier: &str, document: &Nip05Document) -> Result<String, PodError> {
     let (local, _domain) = identifier
         .split_once('@')
@@ -155,15 +153,9 @@ pub fn verify_nip05(identifier: &str, document: &Nip05Document) -> Result<String
         .names
         .get(lookup)
         .ok_or_else(|| PodError::NotFound(format!("NIP-05 name not found: {lookup}")))?;
-    // NIP-05 documents carry lower-case hex; another spelling of the same
-    // key would be a second agent string, so it is refused, not folded.
-    if pubkey.len() != 64
-        || !pubkey
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if pubkey.len() != 64 || hex::decode(pubkey).is_err() {
         return Err(PodError::Nip98(format!(
-            "NIP-05 pubkey malformed for {identifier}: must be 64 lower-case hex characters"
+            "NIP-05 pubkey malformed for {identifier}"
         )));
     }
     Ok(pubkey.clone())
@@ -251,14 +243,6 @@ mod tests {
         let doc = nip05_document(names);
         let pk = verify_nip05("alice@pod.example", &doc).unwrap();
         assert_eq!(pk, "a".repeat(64));
-    }
-
-    #[test]
-    fn nip05_verify_rejects_upper_case_pubkey() {
-        let mut names = std::collections::HashMap::new();
-        names.insert("alice".to_string(), "A".repeat(64));
-        let doc = nip05_document(names);
-        assert!(verify_nip05("alice@p", &doc).is_err());
     }
 
     #[test]

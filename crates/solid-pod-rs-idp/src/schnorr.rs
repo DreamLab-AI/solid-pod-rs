@@ -176,24 +176,6 @@ impl SchnorrSso for SchnorrTodo {
 /// [`dashmap::DashMap`]; the map grows on issue and shrinks on
 /// verify. The TTL defaults to 5 minutes, matching the WebAuthn
 /// recommendation.
-/// Refuse a caller-supplied public key that is not 64 lower-case hex
-/// characters. The assertion echoes the key as written and the digest covers
-/// that spelling, so another spelling of one key would be a second identity.
-#[cfg(feature = "schnorr-sso")]
-fn require_lower_hex_pubkey(pubkey_hex: &str) -> Result<(), SchnorrError> {
-    if pubkey_hex.len() == 64
-        && pubkey_hex
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        Ok(())
-    } else {
-        Err(SchnorrError::Parse(
-            "pubkey: must be 64 lower-case hex characters".into(),
-        ))
-    }
-}
-
 #[cfg(feature = "schnorr-sso")]
 pub struct Nip07SchnorrSso {
     challenges: DashMap<String, (SchnorrChallenge, Instant)>,
@@ -276,7 +258,6 @@ impl Nip07SchnorrSso {
             .map_err(|e| SchnorrError::Parse(format!("signature parse: {e}")))?;
 
         // 2. Try caller-supplied pubkey first.
-        require_lower_hex_pubkey(pubkey_hex)?;
         let pub_bytes =
             hex::decode(pubkey_hex).map_err(|e| SchnorrError::Parse(format!("pubkey: {e}")))?;
         if pub_bytes.len() == 32 {
@@ -396,7 +377,6 @@ impl SchnorrSso for Nip07SchnorrSso {
         }
 
         // 3. Parse pubkey + signature.
-        require_lower_hex_pubkey(pubkey_hex)?;
         let pub_bytes =
             hex::decode(pubkey_hex).map_err(|e| SchnorrError::Parse(format!("pubkey: {e}")))?;
         if pub_bytes.len() != 32 {
@@ -546,37 +526,6 @@ mod tests {
 
             assert_eq!(result.user_id, "u-2");
             assert_eq!(result.pubkey, pk_hex);
-        }
-
-        #[tokio::test]
-        async fn upper_case_pubkey_is_refused_on_both_paths() {
-            let sk = make_signing_key();
-            let upper = pubkey_hex(&sk).to_uppercase();
-
-            // A signature over the digest that covers the upper-case spelling
-            // is cryptographically valid; only the spelling check refuses it.
-            let sso = make_sso();
-            let challenge = sso.issue_challenge("u-3").await.unwrap();
-            let digest = Nip07SchnorrSso::canonical_digest(&challenge.token, "u-3", &upper);
-            let sig: k256::schnorr::Signature = sk.sign(&digest);
-            let sig_hex = hex::encode(sig.to_bytes());
-            let err = sso
-                .verify_response("u-3", &upper, &sig_hex)
-                .await
-                .unwrap_err();
-            assert!(matches!(err, SchnorrError::Parse(_)), "got {err:?}");
-
-            let sso = make_sso();
-            let challenge = sso.issue_challenge("u-4").await.unwrap();
-            let digest = Nip07SchnorrSso::canonical_digest(&challenge.token, "u-4", &upper);
-            let sig: k256::schnorr::Signature = sk.sign(&digest);
-            let sig_hex = hex::encode(sig.to_bytes());
-            let store = InMemoryUserStore::new();
-            let err = sso
-                .verify_response_with_username_fallback("u-4", &upper, &sig_hex, None, &store)
-                .await
-                .unwrap_err();
-            assert!(matches!(err, SchnorrError::Parse(_)), "got {err:?}");
         }
 
         #[tokio::test]

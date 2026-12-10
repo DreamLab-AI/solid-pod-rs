@@ -60,16 +60,35 @@ impl Event {
 
     /// Verify the canonical id matches the claimed `id` and that `sig`
     /// is a valid BIP-340 Schnorr signature over the id bytes.
+    ///
+    /// `pubkey`, `id` and `sig` must be lower-case hex of the NIP-01 lengths
+    /// (64, 64 and 128 characters); any other spelling is
+    /// [`RelayError::InvalidEvent`].
     pub fn verify(&self) -> Result<(), RelayError> {
         // Structural checks first.
-        if self.pubkey.len() != 64 || hex::decode(&self.pubkey).is_err() {
-            return Err(RelayError::InvalidEvent("pubkey not 32-byte hex".into()));
+        // NIP-01 fixes all three fields as lower-case hex. The id is hashed
+        // over the pubkey as written, so accepting another spelling would
+        // give one key several author identities.
+        let lower_hex = |s: &str, len: usize| {
+            s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        if !lower_hex(&self.pubkey, 64) {
+            return Err(RelayError::InvalidEvent(
+                "pubkey not 32-byte lower-case hex".into(),
+            ));
         }
-        if self.sig.len() != 128 || hex::decode(&self.sig).is_err() {
-            return Err(RelayError::InvalidEvent("sig not 64-byte hex".into()));
+        if !lower_hex(&self.id, 64) {
+            return Err(RelayError::InvalidEvent(
+                "id not 32-byte lower-case hex".into(),
+            ));
+        }
+        if !lower_hex(&self.sig, 128) {
+            return Err(RelayError::InvalidEvent(
+                "sig not 64-byte lower-case hex".into(),
+            ));
         }
         let computed = self.canonical_id();
-        if computed.to_lowercase() != self.id.to_lowercase() {
+        if computed != self.id {
             return Err(RelayError::IdMismatch);
         }
         let pk_bytes =
@@ -532,6 +551,39 @@ mod tests {
     fn verify_accepts_well_formed_signed_event() {
         let ev = make_event(1, 1_700_000_000, vec![], "hello");
         ev.verify().unwrap();
+    }
+
+    #[test]
+    fn verify_rejects_upper_case_pubkey_even_when_signed_over_it() {
+        // Id and signature are computed over the upper-case spelling, so only
+        // the spelling check can refuse it.
+        let sk = test_sk();
+        let upper = hex::encode(sk.verifying_key().to_bytes()).to_uppercase();
+        let mut ev = Event {
+            id: String::new(),
+            pubkey: upper,
+            created_at: 1_700_000_000,
+            kind: 1,
+            tags: vec![],
+            content: "hello".into(),
+            sig: String::new(),
+        };
+        ev.id = ev.canonical_id();
+        let sig = sk
+            .sign_raw(&hex::decode(&ev.id).unwrap(), &[0u8; 32])
+            .expect("schnorr sign_raw");
+        ev.sig = hex::encode(sig.to_bytes());
+        assert!(matches!(ev.verify(), Err(RelayError::InvalidEvent(_))));
+    }
+
+    #[test]
+    fn verify_rejects_upper_case_id_and_sig() {
+        let mut ev = make_event(1, 1_700_000_000, vec![], "hello");
+        ev.id = ev.id.to_uppercase();
+        assert!(matches!(ev.verify(), Err(RelayError::InvalidEvent(_))));
+        let mut ev = make_event(1, 1_700_000_000, vec![], "hello");
+        ev.sig = ev.sig.to_uppercase();
+        assert!(matches!(ev.verify(), Err(RelayError::InvalidEvent(_))));
     }
 
     #[test]

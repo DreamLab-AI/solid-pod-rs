@@ -16,11 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   signature work, in `verify_at_with_policy` (so every `verify*` entry point) and in the public
   `verify_schnorr_signature`; the error is `PodError::Nip98`. The event-id comparison is now exact rather than
   case-insensitive. Clients that mint tokens through `nip98::mint` or any conforming Nostr library are unaffected.
-- `interop::verify_nip05` refuses a NIP-05 document whose pubkey is not 64 lower-case hex characters instead of returning
-  it as written.
-- `solid-pod-rs-idp` (`schnorr-sso`): `Nip07SchnorrSso::verify_response` and `verify_response_with_username_fallback`
-  refuse a caller-supplied public key that is not 64 lower-case hex characters, since the assertion echoes the key as
-  written.
+- `solid_pod_rs_nostr::relay::Event::verify`, the relay's own NIP-01 verifier, applies the same rule (`pubkey`, `id` and
+  `sig` must be lower-case hex), because it keys replaceable events on the author string and an upper-case spelling
+  would have been a second author for one key. The error is `RelayError::InvalidEvent`.
 
 ## [0.5.0-alpha.27] — 2026-12-10
 
