@@ -217,6 +217,70 @@ fn render_public_read_acl(owner_webid: &str, target: &str, default: bool) -> Str
     serde_json::to_string_pretty(&doc).expect("static ACL JSON always serialises")
 }
 
+/// One document of a pod's settings bootstrap, as [`settings_seed`] returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedDocument {
+    /// Storage path, relative to the pod root (`/settings/prefs.jsonld`).
+    pub path: &'static str,
+    /// Document body.
+    pub body: String,
+    /// Content type to store it with.
+    pub content_type: &'static str,
+}
+
+/// The documents every JSON-LD pod's profile card links to, in write order:
+/// `settings/prefs.jsonld`, both type indexes, and the JSON-LD ACL that makes
+/// the public type index publicly readable.
+///
+/// `pod_root` is the pod's absolute root URL with a trailing `/`;
+/// `owner_webid` is the WebID the ACL grants. Exposed so a server that
+/// provisions pods under its own URL layout (the `solid-pod-rs-server`
+/// `POST /.pods` route) writes exactly what [`provision_pod`] writes.
+///
+/// # Examples
+///
+/// ```
+/// use solid_pod_rs::provision::settings_seed;
+///
+/// let docs = settings_seed(
+///     "https://pods.example.org/alice/",
+///     "https://pods.example.org/alice/profile/card.jsonld#me",
+/// );
+/// let paths: Vec<_> = docs.iter().map(|d| d.path).collect();
+/// assert_eq!(paths, [
+///     "/settings/prefs.jsonld",
+///     "/settings/publicTypeIndex.jsonld",
+///     "/settings/privateTypeIndex.jsonld",
+///     "/settings/publicTypeIndex.jsonld.acl",
+/// ]);
+/// ```
+pub fn settings_seed(pod_root: &str, owner_webid: &str) -> Vec<SeedDocument> {
+    let ld = "application/ld+json";
+    vec![
+        SeedDocument {
+            path: PREFS_PATH,
+            body: render_prefs_body(pod_root),
+            content_type: ld,
+        },
+        SeedDocument {
+            path: PUBLIC_TYPE_INDEX_PATH,
+            body: render_type_index_body("solid:ListedDocument"),
+            content_type: ld,
+        },
+        SeedDocument {
+            path: PRIVATE_TYPE_INDEX_PATH,
+            body: render_type_index_body("solid:UnlistedDocument"),
+            content_type: ld,
+        },
+        // `accessTo` is relative to the ACL's own path, as JSS writes it.
+        SeedDocument {
+            path: PUBLIC_TYPE_INDEX_ACL_PATH,
+            body: render_public_read_acl(owner_webid, "./publicTypeIndex.jsonld", false),
+            content_type: ld,
+        },
+    ]
+}
+
 /// Write `path` only when nothing is there: provisioning is safe to repeat and
 /// never replaces a document the owner (or a Solid app) has since edited.
 async fn put_if_absent<S: Storage + ?Sized>(
@@ -337,35 +401,9 @@ pub async fn provision_pod_with_acl_layout<S: Storage + ?Sized>(
     // The private index inherits the owner-only default of `/settings/`, so
     // it deliberately has no sibling ACL.
     // -------------------------------------------------------------------
-    put_if_absent(
-        storage,
-        PREFS_PATH,
-        render_prefs_body(&pod_root),
-        "application/ld+json",
-    )
-    .await?;
-    put_if_absent(
-        storage,
-        PUBLIC_TYPE_INDEX_PATH,
-        render_type_index_body("solid:ListedDocument"),
-        "application/ld+json",
-    )
-    .await?;
-    put_if_absent(
-        storage,
-        PRIVATE_TYPE_INDEX_PATH,
-        render_type_index_body("solid:UnlistedDocument"),
-        "application/ld+json",
-    )
-    .await?;
-    // `accessTo` is relative to the ACL's own path, as JSS writes it.
-    put_if_absent(
-        storage,
-        PUBLIC_TYPE_INDEX_ACL_PATH,
-        render_public_read_acl(&webid, "./publicTypeIndex.jsonld", false),
-        "application/ld+json",
-    )
-    .await?;
+    for doc in settings_seed(&pod_root, &webid) {
+        put_if_absent(storage, doc.path, doc.body, doc.content_type).await?;
+    }
 
     // The `profile/` container must be publicly readable so a verifier can
     // fetch the card (JSS `container.js:294`).

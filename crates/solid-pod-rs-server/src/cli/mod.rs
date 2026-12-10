@@ -320,7 +320,7 @@ pub fn pod_name_is_tombstoned(root: &std::path::Path, name: &str) -> bool {
 /// server reserves for itself, which also rules out `..`, dotfiles, separators
 /// and Windows drive or stream syntax). The directory must be a real
 /// directory (a symlink is refused, never followed) and must hold a WebID
-/// profile at `profile/card`, which keeps `account delete` from wiping
+/// profile at `profile/card.jsonld` or the legacy `profile/card`, which keeps `account delete` from wiping
 /// anything that merely shares a name with a pod.
 fn resolve_pod_dir(root: &std::path::Path, name: &str) -> anyhow::Result<std::path::PathBuf> {
     if !crate::valid_pod_name(name) {
@@ -335,9 +335,12 @@ fn resolve_pod_dir(root: &std::path::Path, name: &str) -> anyhow::Result<std::pa
     if meta.file_type().is_symlink() || !meta.is_dir() {
         anyhow::bail!("{} is not a pod directory", dir.display());
     }
-    if !dir.join("profile").join("card").is_file() {
+    // A pod made by this server has a card in either layout: `profile/card.jsonld`
+    // (current) or `profile/card` (pods created before the JSON-LD layout).
+    let profile = dir.join("profile");
+    if !profile.join("card.jsonld").is_file() && !profile.join("card").is_file() {
         anyhow::bail!(
-            "{} has no profile/card: not a pod created by this server",
+            "{} has no profile/card or profile/card.jsonld: not a pod created by this server",
             dir.display()
         );
     }
@@ -347,7 +350,7 @@ fn resolve_pod_dir(root: &std::path::Path, name: &str) -> anyhow::Result<std::pa
 /// Run `account delete`: remove pod `args.user_id` from the storage root.
 ///
 /// The exact inverse of `POST /.pods`: the pod directory (WebID profile at
-/// `profile/card`, containers, inner ACLs, quota sidecar and every resource in
+/// `profile/card.jsonld`, or the legacy `profile/card`, containers, inner ACLs, quota sidecar and every resource in
 /// it) and the root-level siblings the server writes for it
 /// (`<name>.acl`, `<name>.meta` and their `.meta.json` sidecars). Returns the
 /// removed pod directory. An unknown or non-pod name is an error, so the

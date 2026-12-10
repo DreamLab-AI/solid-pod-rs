@@ -3261,9 +3261,14 @@ async fn handle_well_known_webfinger(
                 .trim_start_matches("https://")
         )
     });
+    let layout = match solid_pod_rs::webid::profile_layout(&*state.storage, "").await {
+        Ok(layout) => layout,
+        Err(_) => return HttpResponse::ServiceUnavailable().finish(),
+    };
     let webid = format!(
-        "{}/profile/card#me",
-        state.nodeinfo.base_url.trim_end_matches('/')
+        "{}{}#me",
+        state.nodeinfo.base_url.trim_end_matches('/'),
+        layout.card_path()
     );
     // Extra links, each only for the account it describes: the ActivityPub
     // `self` link when federation is on (and then the answer is for this actor
@@ -3348,7 +3353,15 @@ async fn handle_well_known_did_nostr(
     // the owner's declared Nostr key from the pod profile card and return
     // 404 ("no account claims this key", JSS behaviour) unless the queried
     // key is the owner's — mirroring the NIP-05 owner-resolution path.
-    let owner_pubkey = match state.storage.get("/profile/card").await {
+    let layout = match solid_pod_rs::webid::profile_layout(&*state.storage, "").await {
+        Ok(layout) => layout,
+        Err(_) => {
+            return HttpResponse::ServiceUnavailable()
+                .insert_header(("Cache-Control", "no-store"))
+                .finish()
+        }
+    };
+    let owner_pubkey = match state.storage.get(layout.card_path()).await {
         Ok((body, _)) => solid_pod_rs::webid::extract_nostr_pubkey(&body)
             .ok()
             .flatten(),
@@ -3365,8 +3378,9 @@ async fn handle_well_known_did_nostr(
             }));
     }
     let also = vec![format!(
-        "{}/profile/card#me",
-        state.nodeinfo.base_url.trim_end_matches('/')
+        "{}{}#me",
+        state.nodeinfo.base_url.trim_end_matches('/'),
+        layout.card_path()
     )];
     let doc = interop::did_nostr::did_nostr_document(&pubkey, &also);
     let body = serde_json::to_string(&doc).unwrap_or_else(|_| "{}".to_string());
@@ -3427,16 +3441,22 @@ async fn handle_well_known_nip05(
         }));
     }
 
-    // Single-pod-per-host: profile lives at `/profile/card`. Multi-user
-    // path-based mode wires the bind via NormalizePath middleware,
+    // Single-pod-per-host: the profile card is at the pod root's `profile/`.
+    // Multi-user path-based mode wires the bind via NormalizePath middleware,
     // so the lookup happens at the resolved storage path.
-    // For `_` (default) we look up `/profile/card`. For a non-special
-    // name we try `/<name>/profile/card` (multi-user path layout).
-    let profile_path = if name == "_" {
-        "/profile/card".to_string()
+    // For `_` (default) we look in the root pod. For a non-special
+    // name we try `/<name>/` (multi-user path layout).
+    // Either way the card is at the path the pod's recorded layout names.
+    let pod_prefix = if name == "_" {
+        String::new()
     } else {
-        format!("/{name}/profile/card")
+        format!("/{name}")
     };
+    let layout = match solid_pod_rs::webid::profile_layout(&*state.storage, &pod_prefix).await {
+        Ok(layout) => layout,
+        Err(_) => return HttpResponse::ServiceUnavailable().finish(),
+    };
+    let profile_path = format!("{pod_prefix}{}", layout.card_path());
 
     let (body, _meta) = match state.storage.get(&profile_path).await {
         Ok(v) => v,
@@ -3863,7 +3883,9 @@ async fn provision_named_pod(
     let base_uri = base_uri.trim_end_matches('/');
     let pod_uri = format!("{base_uri}/{name}/");
     let canonical_prefix = format!("{base_uri}/pods/{name}/");
-    let webid = format!("{pod_uri}profile/card#me");
+    // Pods created here are JSON-LD pods (JSS v0.0.231 layout); the choice is
+    // recorded below, in the server-owned record no HTTP request can write.
+    let webid = format!("{pod_uri}profile/card.jsonld#me");
 
     // The ACL tree goes in first, before the `.meta` documents and any
     // content, so no resource of the new pod is ever governed by the
@@ -3876,6 +3898,17 @@ async fn provision_named_pod(
             .await
             .map_err(to_actix)?;
     }
+
+    // Record the layout before the card exists, so a crash between the two
+    // leaves a JSON-LD pod with no card yet, never a Legacy WebID that points
+    // at nothing.
+    solid_pod_rs::webid::record_layout(
+        &*state.storage,
+        &format!("/{name}"),
+        solid_pod_rs::webid::Layout::JsonLd,
+    )
+    .await
+    .map_err(to_actix)?;
 
     for container in ["", "profile", "inbox", "public", "private", "settings"] {
         let path = if container.is_empty() {
@@ -3893,14 +3926,28 @@ async fn provision_named_pod(
             .await
             .map_err(to_actix)?;
     }
-    let profile = solid_pod_rs::webid::generate_webid_html(name, display_name, base_uri)
-        .replace(&canonical_prefix, &pod_uri);
+    // The documents the card links to (preferences, type indexes and the public
+    // type index's ACL) come first, then the card (JSS write order).
+    for doc in solid_pod_rs::provision::settings_seed(&pod_uri, &webid) {
+        state
+            .storage
+            .put(
+                &format!("/{name}{}", doc.path),
+                Bytes::from(doc.body.into_bytes()),
+                doc.content_type,
+            )
+            .await
+            .map_err(to_actix)?;
+    }
+    let profile =
+        solid_pod_rs::webid::generate_webid_jsonld_string(name, display_name, base_uri, None)
+            .replace(&canonical_prefix, &pod_uri);
     state
         .storage
         .put(
-            &format!("/{name}/profile/card"),
+            &format!("/{name}/profile/card.jsonld"),
             Bytes::from(profile.into_bytes()),
-            "text/html",
+            "application/ld+json",
         )
         .await
         .map_err(to_actix)?;

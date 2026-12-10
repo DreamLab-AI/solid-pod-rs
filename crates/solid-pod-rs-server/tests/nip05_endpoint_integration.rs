@@ -130,3 +130,49 @@ async fn nip05_endpoint_emits_cors_origin_star() {
         .map(|v| v.to_str().unwrap_or_default().to_string());
     assert_eq!(acao.as_deref(), Some("*"));
 }
+
+#[actix_web::test]
+async fn nip05_endpoint_reads_the_plain_jsonld_card_of_a_recorded_jsonld_pod() {
+    use solid_pod_rs::webid::{record_layout, Layout};
+
+    let storage = Arc::new(MemoryBackend::new());
+    record_layout(storage.as_ref(), "/alice", Layout::JsonLd)
+        .await
+        .unwrap();
+    let card = format!(r##"{{"@id":"#me","nostr:pubkey":"{SAMPLE_PUBKEY}"}}"##);
+    storage
+        .put(
+            "/alice/profile/card.jsonld",
+            Bytes::from(card.into_bytes()),
+            "application/ld+json",
+        )
+        .await
+        .unwrap();
+    let app = test::init_service(build_app(AppState::new(storage))).await;
+    let req = test::TestRequest::get()
+        .uri("/.well-known/nostr.json?name=alice")
+        .to_request();
+    let json: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+    assert_eq!(json["names"]["alice"], SAMPLE_PUBKEY);
+}
+
+#[actix_web::test]
+async fn nip05_endpoint_ignores_a_card_jsonld_on_a_pod_with_no_recorded_layout() {
+    // File presence never moves a pod's layout.
+    let storage = Arc::new(MemoryBackend::new());
+    let card = format!(r##"{{"@id":"#me","nostr:pubkey":"{SAMPLE_PUBKEY}"}}"##);
+    storage
+        .put(
+            "/alice/profile/card.jsonld",
+            Bytes::from(card.into_bytes()),
+            "application/ld+json",
+        )
+        .await
+        .unwrap();
+    let app = test::init_service(build_app(AppState::new(storage))).await;
+    let req = test::TestRequest::get()
+        .uri("/.well-known/nostr.json?name=alice")
+        .to_request();
+    let json: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+    assert!(json["names"].as_object().unwrap().is_empty());
+}
