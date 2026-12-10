@@ -35,9 +35,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use solid_pod_rs::timestamp::{self, OffsetDateTime};
 use solid_pod_rs_idp::{Invite, InviteStore, InviteStoreError};
 use tokio::sync::Mutex;
 
@@ -56,14 +56,19 @@ struct Record {
     /// where the map key is the token itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     token_sha256: Option<String>,
-    created: DateTime<Utc>,
+    #[serde(with = "solid_pod_rs::timestamp::serde_rfc3339")]
+    created: OffsetDateTime,
     max_uses: Option<u32>,
     #[serde(default)]
     uses: u32,
     #[serde(default)]
     note: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    expires_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "solid_pod_rs::timestamp::serde_rfc3339::option"
+    )]
+    expires_at: Option<OffsetDateTime>,
 }
 
 /// SHA-256 hex digest of an invite token: the at-rest key.
@@ -97,9 +102,9 @@ pub struct InviteRow {
     /// Redemptions so far.
     pub uses: u32,
     /// Creation time.
-    pub created: DateTime<Utc>,
+    pub created: OffsetDateTime,
     /// Optional expiry.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 /// Outcome of [`FileInviteStore::consume`].
@@ -319,7 +324,7 @@ impl FileInviteStore {
         let Some(rec) = map.get_mut(&digest(token)) else {
             return Ok(Consume::Unknown);
         };
-        if rec.expires_at.is_some_and(|t| t <= Utc::now()) {
+        if rec.expires_at.is_some_and(|t| t <= timestamp::now()) {
             return Ok(Consume::Expired);
         }
         if rec.max_uses.is_some_and(|m| rec.uses >= m) {
@@ -346,7 +351,7 @@ impl InviteStore for FileInviteStore {
             hash.clone(),
             Record {
                 token_sha256: Some(hash),
-                created: Utc::now(),
+                created: timestamp::now(),
                 max_uses: invite.max_uses,
                 uses: 0,
                 note: String::new(),
@@ -447,7 +452,7 @@ mod tests {
         s.insert(Invite {
             token: "old".into(),
             max_uses: None,
-            expires_at: Some(Utc::now() - chrono::Duration::seconds(5)),
+            expires_at: Some(timestamp::now() - timestamp::Duration::seconds(5)),
         })
         .await
         .unwrap();

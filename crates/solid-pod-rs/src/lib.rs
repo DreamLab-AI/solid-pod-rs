@@ -151,6 +151,7 @@ pub mod payments;
 pub mod provenance;
 pub mod rdf_input;
 pub mod security;
+pub mod timestamp;
 pub mod trading;
 pub mod wac;
 pub mod webid;

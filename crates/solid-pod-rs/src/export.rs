@@ -25,9 +25,9 @@
 //! the wire formats consumed by NRF and dreamlab-overlay; treat their
 //! field shapes as ABI.
 
+use crate::timestamp::{self, OffsetDateTime};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::PodError;
@@ -60,9 +60,11 @@ pub struct PodExportEntry {
     /// `dct:created` timestamp. Backends that don't track creation
     /// separately mirror `modified` into this field — first-write
     /// equals creation.
-    pub created: DateTime<Utc>,
+    #[serde(with = "crate::timestamp::serde_rfc3339")]
+    pub created: OffsetDateTime,
     /// `dct:modified` timestamp (server-managed).
-    pub modified: DateTime<Utc>,
+    #[serde(with = "crate::timestamp::serde_rfc3339")]
+    pub modified: OffsetDateTime,
     /// Resource representation, base64-encoded (standard alphabet,
     /// with padding) for binary-safe inclusion in JSON.
     pub body_base64: String,
@@ -78,7 +80,8 @@ pub struct PodExportBundle {
     /// Pod root URL (e.g. `https://pod.example.com/alice/`).
     pub pod_base: String,
     /// Timestamp when the bundle was generated.
-    pub generated_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp::serde_rfc3339")]
+    pub generated_at: OffsetDateTime,
     /// Whether `/private/*` was included. Drives the `dct:audience`
     /// gate on the receiving side.
     pub includes_private: bool,
@@ -244,7 +247,7 @@ pub async fn export_pod_jsonld_filtered<S: Storage + ?Sized>(
     Ok(PodExportBundle {
         context: EXPORT_JSONLD_CONTEXT.to_string(),
         pod_base: pod_base.to_string(),
-        generated_at: Utc::now(),
+        generated_at: timestamp::now(),
         includes_private: options.include_private,
         entries,
     })

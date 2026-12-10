@@ -4,17 +4,14 @@
 use solid_pod_rs_idp::{Invite, InviteStore};
 use solid_pod_rs_server::cli::FileInviteStore;
 
-/// The only lines that name the date/time library.
-fn at(secs: i64, nanos: u32) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::from_timestamp(secs, nanos).expect("in range")
+/// Build an instant from Unix seconds and nanoseconds.
+fn at(secs: i64, nanos: u32) -> solid_pod_rs::timestamp::OffsetDateTime {
+    solid_pod_rs::timestamp::from_unix(secs, nanos).expect("in range")
 }
 
-fn show(dt: chrono::DateTime<chrono::Utc>) -> String {
-    serde_json::to_value(dt)
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_owned()
+/// The serde / JSON text of an instant.
+fn show(dt: solid_pod_rs::timestamp::OffsetDateTime) -> String {
+    solid_pod_rs::timestamp::to_rfc3339_z(dt)
 }
 
 fn sha256_hex(token: &str) -> String {

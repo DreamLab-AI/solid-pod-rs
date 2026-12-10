@@ -606,7 +606,7 @@ pub async fn mint_token(
         current_vout: 0,
         current_amount: output_amount,
         network: network.to_string(),
-        date_created: String::new(), // set by caller (wasm-safe: no chrono here)
+        date_created: String::new(), // set by caller (wasm-safe: no clock here)
     };
 
     Ok(TrailUpdate {

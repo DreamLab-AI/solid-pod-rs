@@ -124,7 +124,7 @@ under `path`. Dropping the receiver detaches the watcher.
 ```rust
 pub struct ResourceMeta {
     pub etag: String,
-    pub modified: chrono::DateTime<chrono::Utc>,
+    pub modified: solid_pod_rs::timestamp::OffsetDateTime,
     pub size: u64,
     pub content_type: String,
     pub links: Vec<String>,   // pre-composed Link header values
@@ -374,7 +374,7 @@ impl Graph {
 ```rust
 pub fn server_managed_triples(
     resource_iri:   &str,
-    modified:       chrono::DateTime<chrono::Utc>,
+    modified:       solid_pod_rs::timestamp::OffsetDateTime,
     size:           u64,
     is_container:   bool,
     contained:      &[String],

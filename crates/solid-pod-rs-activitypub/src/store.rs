@@ -20,9 +20,77 @@
 //!      so we can model multi-user pods without hashing the pair into
 //!      a surrogate.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
+use solid_pod_rs::timestamp::{self, Duration, OffsetDateTime};
+use sqlx::sqlite::{SqliteTypeInfo, SqliteValueRef};
+use sqlx::{sqlite::SqlitePoolOptions, Decode, Sqlite, SqlitePool, Type, TypeInfo, ValueRef};
+
+/// The text bound for an instant: RFC 3339 in UTC with a `+00:00` offset and a
+/// 0, 3, 6 or 9 digit fraction ([`timestamp::to_rfc3339`]).
+///
+/// Every timestamp column holds this spelling, so the lexical comparisons in
+/// the queries (`next_retry <= ?`, `ORDER BY created_at`) order instants
+/// correctly. Binding a `String` rather than relying on a driver encoder keeps
+/// the stored bytes independent of the date/time crate in use.
+fn stamp(at: OffsetDateTime) -> String {
+    timestamp::to_rfc3339(at)
+}
+
+/// The text for the current instant.
+fn stamp_now() -> String {
+    stamp(timestamp::now())
+}
+
+/// An instant read from a `DATETIME` column.
+///
+/// Reads every spelling this store has ever left in one: the RFC 3339 text
+/// written by [`stamp`], the `YYYY-MM-DD HH:MM:SS` text SQLite's
+/// `CURRENT_TIMESTAMP` default produces (and the other forms
+/// [`timestamp::parse_sqlite_text`] accepts), an integer as Unix seconds, and
+/// a real as a Julian day number, all read as UTC.
+struct Stamp(OffsetDateTime);
+
+impl Type<Sqlite> for Stamp {
+    fn type_info() -> SqliteTypeInfo {
+        <String as Type<Sqlite>>::type_info()
+    }
+
+    fn compatible(ty: &SqliteTypeInfo) -> bool {
+        matches!(
+            ty.name(),
+            "TEXT" | "DATETIME" | "INTEGER" | "INT4" | "BIGINT" | "REAL" | "NUMERIC"
+        )
+    }
+}
+
+impl<'r> Decode<'r, Sqlite> for Stamp {
+    fn decode(value: SqliteValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+        let at = match value.type_info().name() {
+            "INTEGER" | "INT4" | "BIGINT" => {
+                OffsetDateTime::from_unix_timestamp(<i64 as Decode<Sqlite>>::decode(value)?).ok()
+            }
+            "REAL" => from_julian_day(<f64 as Decode<Sqlite>>::decode(value)?),
+            _ => timestamp::parse_sqlite_text(<&str as Decode<Sqlite>>::decode(value)?),
+        };
+        at.map(Stamp)
+            .ok_or_else(|| "invalid datetime in column".into())
+    }
+}
+
+/// A SQLite Julian day number (days since noon, 24 November 4714 BC) as an
+/// instant.
+fn from_julian_day(days: f64) -> Option<OffsetDateTime> {
+    const EPOCH_IN_JULIAN_DAYS: f64 = 2_440_587.5;
+    const SECONDS_IN_DAY: f64 = 86_400.0;
+    let seconds = (days - EPOCH_IN_JULIAN_DAYS) * SECONDS_IN_DAY;
+    if !seconds.is_finite() {
+        return None;
+    }
+    // Lossy by nature: a Julian day is an f64 of days.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (whole, nanos) = (seconds.trunc() as i64, (seconds.fract() * 1e9).abs() as u32);
+    timestamp::from_unix(whole, nanos)
+}
 
 /// Opaque store handle. Clone freely — the underlying pool is
 /// reference-counted.
@@ -40,7 +108,8 @@ pub struct OutboxRow {
     pub id: String,
     pub actor_id: String,
     pub activity: serde_json::Value,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "solid_pod_rs::timestamp::serde_rfc3339")]
+    pub created_at: OffsetDateTime,
     pub delivery_state: String,
 }
 
@@ -50,7 +119,8 @@ pub struct InboxRow {
     pub id: String,
     pub actor_id: String,
     pub activity: serde_json::Value,
-    pub received_at: DateTime<Utc>,
+    #[serde(with = "solid_pod_rs::timestamp::serde_rfc3339")]
+    pub received_at: OffsetDateTime,
 }
 
 /// A single queued delivery awaiting transmission.
@@ -236,7 +306,7 @@ impl Store {
         follower_id: &str,
         inbox: Option<&str>,
     ) -> Result<(), sqlx::Error> {
-        let now = Utc::now();
+        let now = stamp_now();
         sqlx::query(
             "INSERT OR REPLACE INTO followers (actor_id, follower_id, inbox, accepted_at, host) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -322,7 +392,7 @@ impl Store {
     // -------------------------- following --------------------------------
 
     pub async fn add_following(&self, actor_id: &str, target_id: &str) -> Result<(), sqlx::Error> {
-        let now = Utc::now();
+        let now = stamp_now();
         sqlx::query(
             "INSERT OR REPLACE INTO following (actor_id, target_id, requested_at, accepted) \
              VALUES (?1, ?2, ?3, 0)",
@@ -403,14 +473,14 @@ impl Store {
         .bind(sender)
         .bind(actor_id)
         .bind(&body)
-        .bind(Utc::now())
+        .bind(stamp_now())
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() > 0)
     }
 
     pub async fn get_inbox(&self, id: &str) -> Result<Option<InboxRow>, sqlx::Error> {
-        let row: Option<(String, String, String, DateTime<Utc>)> =
+        let row: Option<(String, String, String, Stamp)> =
             sqlx::query_as("SELECT id, actor_id, activity, received_at FROM inbox WHERE id = ?1")
                 .bind(id)
                 .fetch_optional(&self.pool)
@@ -419,7 +489,7 @@ impl Store {
             id,
             actor_id,
             activity: serde_json::from_str(&activity).unwrap_or(serde_json::Value::Null),
-            received_at,
+            received_at: received_at.0,
         }))
     }
 
@@ -450,7 +520,7 @@ impl Store {
         .bind(&id)
         .bind(actor_id)
         .bind(&body)
-        .bind(Utc::now())
+        .bind(stamp_now())
         .execute(&self.pool)
         .await?;
         Ok(id)
@@ -485,7 +555,7 @@ impl Store {
         )
         .bind(activity_id)
         .bind(inbox_url)
-        .bind(Utc::now())
+        .bind(stamp_now())
         .bind(host_of(inbox_url))
         .execute(&self.pool)
         .await?;
@@ -531,7 +601,7 @@ impl Store {
             "SELECT id, activity_id, inbox_url, attempts, last_error FROM delivery_queue \
              WHERE next_retry <= ?1 ORDER BY id ASC LIMIT 1",
         )
-        .bind(Utc::now())
+        .bind(stamp_now())
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(
@@ -558,7 +628,7 @@ impl Store {
             "SELECT id, activity_id, inbox_url, attempts, last_error FROM delivery_queue \
              WHERE next_retry <= ",
         );
-        q.push_bind(Utc::now());
+        q.push_bind(stamp_now());
         for (col, n) in [("id", skip_ids.len()), ("host", skip_hosts.len())] {
             if n > 0 {
                 q.push(format!(" AND {col} NOT IN ("));
@@ -603,7 +673,7 @@ impl Store {
         delay_secs: i64,
         error: &str,
     ) -> Result<u64, sqlx::Error> {
-        let next_retry = Utc::now() + chrono::Duration::seconds(delay_secs.max(0));
+        let next_retry = stamp(timestamp::now() + Duration::seconds(delay_secs.max(0)));
         let res = sqlx::query(
             "UPDATE delivery_queue \
              SET attempts = attempts + 1, next_retry = ?1, last_error = ?2 \
@@ -623,7 +693,7 @@ impl Store {
     /// re-fetches update `fetched_at` to the current timestamp.
     ///
     /// The `fetched_at` column is always written as an ISO 8601 UTC
-    /// string via `chrono::Utc::now()` — this matches the JSS v0.0.66
+    /// string via [`stamp`] — this matches the JSS v0.0.66
     /// fix that ensures consistent `datetime('now')`-compatible
     /// timestamps in the actors table.
     pub async fn cache_actor(
@@ -632,7 +702,7 @@ impl Store {
         data: &serde_json::Value,
     ) -> Result<(), sqlx::Error> {
         let body = serde_json::to_string(data).unwrap_or_else(|_| "{}".into());
-        let now = Utc::now();
+        let now = stamp_now();
         sqlx::query("INSERT OR REPLACE INTO actors (id, data, fetched_at) VALUES (?1, ?2, ?3)")
             .bind(actor_id)
             .bind(&body)
@@ -646,15 +716,15 @@ impl Store {
     pub async fn get_cached_actor(
         &self,
         actor_id: &str,
-    ) -> Result<Option<(serde_json::Value, DateTime<Utc>)>, sqlx::Error> {
-        let row: Option<(String, DateTime<Utc>)> =
+    ) -> Result<Option<(serde_json::Value, OffsetDateTime)>, sqlx::Error> {
+        let row: Option<(String, Stamp)> =
             sqlx::query_as("SELECT data, fetched_at FROM actors WHERE id = ?1")
                 .bind(actor_id)
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.map(|(data, fetched_at)| {
             let parsed = serde_json::from_str(&data).unwrap_or(serde_json::Value::Null);
-            (parsed, fetched_at)
+            (parsed, fetched_at.0)
         }))
     }
 
@@ -662,18 +732,18 @@ impl Store {
     /// `max_age`). Returns `true` if the cache entry exists and its
     /// `fetched_at` timestamp is within the given duration of now.
     ///
-    /// This uses `chrono::DateTime` comparison — all timestamps are
+    /// This compares instants (not text) — all timestamps are
     /// stored and compared as ISO 8601 UTC, avoiding the
     /// `datetime('now')` vs bare-string mismatch that JSS v0.0.66
     /// fixed.
     pub async fn is_actor_cache_fresh(
         &self,
         actor_id: &str,
-        max_age: chrono::Duration,
+        max_age: Duration,
     ) -> Result<bool, sqlx::Error> {
         match self.get_cached_actor(actor_id).await? {
             Some((_data, fetched_at)) => {
-                let cutoff = Utc::now() - max_age;
+                let cutoff = timestamp::now() - max_age;
                 Ok(fetched_at >= cutoff)
             }
             None => Ok(false),
@@ -732,7 +802,7 @@ impl Store {
         actor_id: &str,
         limit: i64,
     ) -> Result<Vec<OutboxRow>, sqlx::Error> {
-        let rows: Vec<(String, String, String, DateTime<Utc>, String)> = sqlx::query_as(
+        let rows: Vec<(String, String, String, Stamp, String)> = sqlx::query_as(
             "SELECT id, actor_id, activity, created_at, delivery_state FROM outbox \
              WHERE actor_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
         )
@@ -747,7 +817,7 @@ impl Store {
                     id,
                     actor_id,
                     activity: serde_json::from_str(&activity).unwrap_or(serde_json::Value::Null),
-                    created_at,
+                    created_at: created_at.0,
                     delivery_state,
                 },
             )
@@ -927,8 +997,8 @@ mod tests {
         let (cached, fetched_at) = s.get_cached_actor(actor_id).await.unwrap().unwrap();
         assert_eq!(cached["name"], "Remote");
         // fetched_at should be very recent (within 5 seconds).
-        let age = Utc::now() - fetched_at;
-        assert!(age.num_seconds() < 5, "fetched_at too old: {age}");
+        let age = timestamp::now() - fetched_at;
+        assert!(age.whole_seconds() < 5, "fetched_at too old: {age}");
     }
 
     #[tokio::test]
@@ -940,21 +1010,18 @@ mod tests {
 
         // Should be fresh within a 1-hour window.
         assert!(s
-            .is_actor_cache_fresh(actor_id, chrono::Duration::hours(1))
+            .is_actor_cache_fresh(actor_id, Duration::hours(1))
             .await
             .unwrap());
 
         // Should NOT be fresh within a 0-second window (it was cached
         // at least a microsecond ago).
-        // Note: chrono::Duration::zero() would make it always fresh
+        // Note: Duration::ZERO would make it always fresh
         // since fetched_at >= cutoff. Use a negative duration trick
         // is not valid, so we rely on the insertion delay.
         // Instead, just verify uncached actors are not fresh.
         assert!(!s
-            .is_actor_cache_fresh(
-                "https://never-cached.example/actor",
-                chrono::Duration::hours(1)
-            )
+            .is_actor_cache_fresh("https://never-cached.example/actor", Duration::hours(1))
             .await
             .unwrap());
     }
@@ -988,17 +1055,8 @@ mod tests {
             .fetch_one(s.pool())
             .await
             .unwrap();
-        // chrono serialises to ISO 8601: "2026-05-06T12:34:56.123456789Z"
-        // or "2026-05-06 12:34:56 UTC". Either way it must parse back.
-        let parsed = chrono::DateTime::parse_from_rfc3339(&raw).or_else(|_| {
-            // sqlx may store in "YYYY-MM-DD HH:MM:SS" form.
-            chrono::NaiveDateTime::parse_from_str(&raw, "%Y-%m-%d %H:%M:%S%.f")
-                .map(|ndt| ndt.and_utc().fixed_offset())
-                .or_else(|_| {
-                    chrono::NaiveDateTime::parse_from_str(&raw, "%Y-%m-%dT%H:%M:%S%.f")
-                        .map(|ndt| ndt.and_utc().fixed_offset())
-                })
-        });
+        // The store writes RFC 3339 with a `+00:00` offset; it must parse back.
+        let parsed = timestamp::parse_rfc3339(&raw);
         assert!(parsed.is_ok(), "fetched_at is not a valid datetime: {raw}");
     }
 

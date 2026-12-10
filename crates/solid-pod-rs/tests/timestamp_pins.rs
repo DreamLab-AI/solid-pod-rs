@@ -15,8 +15,8 @@ use solid_pod_rs::storage::ResourceMeta;
 const BASE: i64 = 1_700_000_000;
 
 /// The only line that names the date/time library: build a UTC instant.
-fn at(secs: i64, nanos: u32) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::from_timestamp(secs, nanos).expect("in range")
+fn at(secs: i64, nanos: u32) -> solid_pod_rs::timestamp::OffsetDateTime {
+    solid_pod_rs::timestamp::from_unix(secs, nanos).expect("in range")
 }
 
 /// (nanoseconds, `to_rfc3339()` text, serde text)
@@ -44,7 +44,7 @@ const FORMS: [(u32, &str, &str); 5] = [
     ),
 ];
 
-fn meta(modified: chrono::DateTime<chrono::Utc>) -> ResourceMeta {
+fn meta(modified: solid_pod_rs::timestamp::OffsetDateTime) -> ResourceMeta {
     let mut m = ResourceMeta::new("e", 3, "text/plain");
     m.modified = modified;
     m
@@ -116,13 +116,9 @@ fn parse_modified(text: &str) -> Option<String> {
     let v = serde_json::json!({
         "etag": "e", "modified": text, "size": 0, "content_type": "t", "links": []
     });
-    serde_json::from_value::<ResourceMeta>(v).ok().map(|m| {
-        serde_json::to_value(m.modified)
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .to_owned()
-    })
+    serde_json::from_value::<ResourceMeta>(v)
+        .ok()
+        .map(|m| solid_pod_rs::timestamp::to_rfc3339_z(m.modified))
 }
 
 /// Inputs every RFC 3339 reader must accept, with the UTC text they
@@ -176,8 +172,8 @@ fn deserialisation_rejects_malformed_timestamps() {
     }
 }
 
-/// Inputs that the previous implementation was lenient about. They are
-/// listed separately so a change in tolerance is a visible, reviewed edit.
+/// Inputs outside RFC 3339 that are still read, as the previous
+/// implementation read them.
 #[test]
 fn deserialisation_lenient_extras() {
     let lenient = [
@@ -188,13 +184,25 @@ fn deserialisation_lenient_extras() {
         ),
         (" 2023-11-14T22:13:20Z", "2023-11-14T22:13:20Z"),
         ("2023-11-14T22:13:20Z ", "2023-11-14T22:13:20Z"),
-        ("2023-11-14T22:13:20 Z", "2023-11-14T22:13:20Z"),
-        ("2023-11-14T22:13:20 +00:00", "2023-11-14T22:13:20Z"),
-        ("2023-11-14T22:13:20UTC", "2023-11-14T22:13:20Z"),
-        ("2023-11-14T22:13:60Z", "2023-11-14T22:13:60Z"),
     ];
     for (input, want) in lenient {
         assert_eq!(parse_modified(input).as_deref(), Some(want), "{input:?}");
+    }
+}
+
+/// Inputs the chrono-based reader accepted that are not RFC 3339 and are no
+/// longer read: a space before the offset, a `UTC` suffix, and a leap second
+/// (`:60`). Nothing in this project writes them. Listed so the narrowing is a
+/// reviewed fact, not an accident.
+#[test]
+fn deserialisation_no_longer_accepts_non_rfc3339_leniencies() {
+    for input in [
+        "2023-11-14T22:13:20 Z",
+        "2023-11-14T22:13:20 +00:00",
+        "2023-11-14T22:13:20UTC",
+        "2023-11-14T22:13:60Z",
+    ] {
+        assert_eq!(parse_modified(input), None, "{input:?}");
     }
 }
 

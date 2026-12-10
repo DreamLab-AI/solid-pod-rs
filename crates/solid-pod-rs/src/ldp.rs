@@ -1043,7 +1043,7 @@ fn read_literal(input: &str) -> Result<(Term, &str), String> {
 /// `stat:size`, and for containers `ldp:contains` entries).
 pub fn server_managed_triples(
     resource_iri: &str,
-    modified: chrono::DateTime<chrono::Utc>,
+    modified: crate::timestamp::OffsetDateTime,
     size: u64,
     is_container_flag: bool,
     contained: &[String],
@@ -1054,7 +1054,7 @@ pub fn server_managed_triples(
     g.insert(Triple::new(
         subject.clone(),
         Term::iri(iri::DCTERMS_MODIFIED),
-        Term::typed_literal(modified.to_rfc3339(), iri::XSD_DATETIME),
+        Term::typed_literal(crate::timestamp::to_rfc3339(modified), iri::XSD_DATETIME),
     ));
     g.insert(Triple::new(
         subject.clone(),
@@ -1064,7 +1064,7 @@ pub fn server_managed_triples(
     g.insert(Triple::new(
         subject.clone(),
         Term::iri(iri::STAT_MTIME),
-        Term::typed_literal(modified.timestamp().to_string(), iri::XSD_INTEGER),
+        Term::typed_literal(modified.unix_timestamp().to_string(), iri::XSD_INTEGER),
     ));
 
     if is_container_flag {
@@ -2596,7 +2596,7 @@ mod tests {
 
     #[test]
     fn server_managed_triples_include_ldp_contains() {
-        let now = chrono::Utc::now();
+        let now = crate::timestamp::now();
         let members = vec!["a.txt".to_string(), "sub/".to_string()];
         let g = server_managed_triples("http://x/y/", now, 42, true, &members);
         let nt = g.to_ntriples();

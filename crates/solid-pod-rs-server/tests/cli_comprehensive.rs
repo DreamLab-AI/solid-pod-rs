@@ -102,12 +102,12 @@ async fn invite_create_with_30s_expiry() {
         "30s expiry must produce an expires_at timestamp"
     );
     let expires = invite.expires_at.unwrap();
-    let now = chrono::Utc::now();
+    let now = solid_pod_rs::timestamp::now();
     // The expiry should be within [now, now+60s] (generous window for
     // test execution latency).
-    let diff = expires.signed_duration_since(now);
+    let diff = expires - now;
     assert!(
-        diff.num_seconds() > 0 && diff.num_seconds() <= 60,
+        diff.whole_seconds() > 0 && diff.whole_seconds() <= 60,
         "30s expiry should be ~30s in the future, got {diff}"
     );
 }

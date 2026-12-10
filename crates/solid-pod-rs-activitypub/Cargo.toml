@@ -27,7 +27,6 @@ tokio = { version = "1", features = ["rt", "macros", "sync", "time", "fs", "net"
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-chrono = { version = "0.4", features = ["serde"] }
 url = "2.5.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 thiserror = "1"
@@ -36,7 +35,7 @@ tracing = "0.1"
 # SQLite persistence for followers/following/inbox/outbox/delivery_queue.
 # Match workspace version of rusqlite via sqlx's bundled backend to avoid
 # pulling a second native SQLite symbol set.
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "chrono", "json"] }
+sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "json"] }
 
 # HTTP Signatures (draft-cavage v12 + RFC 9421 superset) — AP
 # federation uses RSA-SHA256 signatures over the Digest/Signature header

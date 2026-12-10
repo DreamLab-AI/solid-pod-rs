@@ -91,7 +91,7 @@ impl Storage for BTreeBackend {
         let path = Self::normalize(path);
         let meta = ResourceMeta {
             etag: Self::etag(&body),
-            modified: chrono::Utc::now(),
+            modified: solid_pod_rs::timestamp::now(),
             size: body.len() as u64,
             content_type: content_type.to_string(),
             links: Vec::new(),

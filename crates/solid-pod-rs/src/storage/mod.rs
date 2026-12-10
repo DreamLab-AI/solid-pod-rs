@@ -28,7 +28,8 @@ pub struct ResourceMeta {
     /// Strong ETag (typically hex-encoded SHA-256).
     pub etag: String,
     /// Last modification time, UTC.
-    pub modified: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "crate::timestamp::serde_rfc3339")]
+    pub modified: crate::timestamp::OffsetDateTime,
     /// Size of the body in bytes.
     pub size: u64,
     /// MIME type, e.g. `"application/ld+json"`.
@@ -45,7 +46,7 @@ impl ResourceMeta {
     pub fn new(etag: impl Into<String>, size: u64, content_type: impl Into<String>) -> Self {
         ResourceMeta {
             etag: etag.into(),
-            modified: chrono::Utc::now(),
+            modified: crate::timestamp::now(),
             size,
             content_type: content_type.into(),
             links: Vec::new(),

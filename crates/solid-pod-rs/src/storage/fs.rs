@@ -723,17 +723,17 @@ impl FsBackend {
         result
     }
 
-    fn modified_time(metadata: &cap_std::fs::Metadata) -> chrono::DateTime<chrono::Utc> {
+    fn modified_time(metadata: &cap_std::fs::Metadata) -> crate::timestamp::OffsetDateTime {
         metadata
             .modified()
             .ok()
             .map(cap_std::time::SystemTime::into_std)
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| {
-                chrono::DateTime::from_timestamp(d.as_secs() as i64, d.subsec_nanos())
-                    .unwrap_or_else(chrono::Utc::now)
+                crate::timestamp::from_unix(d.as_secs() as i64, d.subsec_nanos())
+                    .unwrap_or_else(crate::timestamp::now)
             })
-            .unwrap_or_else(chrono::Utc::now)
+            .unwrap_or_else(crate::timestamp::now)
     }
 
     fn read_meta(
@@ -741,7 +741,7 @@ impl FsBackend {
         path: &str,
         body_len: u64,
         etag: String,
-        modified: chrono::DateTime<chrono::Utc>,
+        modified: crate::timestamp::OffsetDateTime,
     ) -> Result<ResourceMeta, PodError> {
         let data_path = Self::relative(path)?;
         let meta_path = Self::meta_path(&data_path);
@@ -845,7 +845,7 @@ impl Storage for FsBackend {
         .map_err(|e| PodError::Backend(format!("filesystem write task failed: {e}")))??;
         Ok(ResourceMeta {
             etag,
-            modified: chrono::Utc::now(),
+            modified: crate::timestamp::now(),
             size: body.len() as u64,
             content_type: content_type.to_string(),
             links: Vec::new(),

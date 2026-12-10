@@ -439,9 +439,12 @@ where
         Some(spec) => {
             let dur = solid_pod_rs_idp::parse_invite_duration(spec)
                 .map_err(|e| anyhow::anyhow!("--expires-in {spec:?}: {e}"))?;
-            let chrono_dur = chrono::Duration::from_std(dur)
+            let span = solid_pod_rs::timestamp::Duration::try_from(dur)
                 .map_err(|e| anyhow::anyhow!("--expires-in {spec:?} out of range: {e}"))?;
-            Some(chrono::Utc::now() + chrono_dur)
+            let at = solid_pod_rs::timestamp::now()
+                .checked_add(span)
+                .ok_or_else(|| anyhow::anyhow!("--expires-in {spec:?} out of range"))?;
+            Some(at)
         }
         None => None,
     };
@@ -494,8 +497,8 @@ pub async fn dispatch(cmd: OperatorCommand) -> anyhow::Result<()> {
 }
 
 /// The expiry column of the invite commands: RFC 3339 or `never`.
-fn render_expiry(expires_at: Option<chrono::DateTime<chrono::Utc>>) -> String {
-    expires_at.map_or("never".to_string(), |t| t.to_rfc3339())
+fn render_expiry(expires_at: Option<solid_pod_rs::timestamp::OffsetDateTime>) -> String {
+    expires_at.map_or("never".to_string(), solid_pod_rs::timestamp::to_rfc3339)
 }
 
 /// One line of `invite list`: id, uses, creation date, expiry.
@@ -508,7 +511,7 @@ fn render_list_row(r: &InviteRow) -> String {
         r.id,
         r.uses,
         cap,
-        r.created.format("%Y-%m-%d"),
+        solid_pod_rs::timestamp::ymd(r.created),
         render_expiry(r.expires_at)
     )
 }
@@ -562,9 +565,9 @@ pub async fn run_invite_command(root: &std::path::Path, cmd: InviteCommand) -> a
 mod timestamp_pins {
     use super::*;
 
-    /// The only lines that name the date/time library.
-    fn at(secs: i64, nanos: u32) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::from_timestamp(secs, nanos).expect("in range")
+    /// Build an instant from Unix seconds and nanoseconds.
+    fn at(secs: i64, nanos: u32) -> solid_pod_rs::timestamp::OffsetDateTime {
+        solid_pod_rs::timestamp::from_unix(secs, nanos).expect("in range")
     }
 
     #[test]

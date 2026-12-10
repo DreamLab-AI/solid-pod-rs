@@ -51,7 +51,6 @@ solid-pod-rs-idp = { version = "0.5.0-alpha.27", path = "../solid-pod-rs-idp" }
 # absolute expiry timestamps. Kept here rather than transitively
 # through solid-pod-rs so the server binary can build invite URLs
 # independently.
-chrono = { version = "0.4", features = ["clock"] }
 
 # HTTP transport.
 actix-web = { version = "4", default-features = false, features = ["macros"] }

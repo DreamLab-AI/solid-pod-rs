@@ -120,7 +120,7 @@ Why hex, not base64?
 ```rust
 pub struct ResourceMeta {
     pub etag:         String,
-    pub modified:     chrono::DateTime<chrono::Utc>,
+    pub modified:     solid_pod_rs::timestamp::OffsetDateTime,
     pub size:         u64,
     pub content_type: String,
     pub links:        Vec<String>,  // pre-composed

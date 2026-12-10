@@ -7,25 +7,21 @@
 //! silently mis-order.
 
 use serde_json::json;
+use solid_pod_rs::timestamp::{self, Duration, OffsetDateTime};
 use solid_pod_rs_activitypub::store::OutboxRow;
 use solid_pod_rs_activitypub::Store;
 
 /// 2023-11-14T22:13:20Z.
 const BASE: i64 = 1_700_000_000;
 
-/// The only line that names the date/time library: build a UTC instant.
-fn at(secs: i64, nanos: u32) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::from_timestamp(secs, nanos).expect("in range")
+/// Build an instant from Unix seconds and nanoseconds.
+fn at(secs: i64, nanos: u32) -> OffsetDateTime {
+    timestamp::from_unix(secs, nanos).expect("in range")
 }
 
-/// Render an instant in the serde / JSON-LD form (`Z`, 0/3/6/9 fraction
-/// digits).
-fn show(dt: chrono::DateTime<chrono::Utc>) -> String {
-    serde_json::to_value(dt)
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_owned()
+/// The serde / JSON-LD text of an instant (`Z`, 0/3/6/9 fraction digits).
+fn show(dt: OffsetDateTime) -> String {
+    timestamp::to_rfc3339_z(dt)
 }
 
 /// (nanoseconds, text the store binds)
@@ -42,7 +38,7 @@ async fn bound_instants_are_stored_as_rfc3339_with_plus_00_00() {
     let s = Store::in_memory().await.unwrap();
     for (nanos, want) in BOUND {
         let (text, ty): (String, String) = sqlx::query_as("SELECT ?1, typeof(?1)")
-            .bind(at(BASE, nanos))
+            .bind(timestamp::to_rfc3339(at(BASE, nanos)))
             .fetch_one(s.pool())
             .await
             .unwrap();
@@ -249,7 +245,7 @@ async fn actor_cache_freshness_window() {
     let s = Store::in_memory().await.unwrap();
     s.cache_actor("a", &json!({})).await.unwrap();
     assert!(s
-        .is_actor_cache_fresh("a", chrono::Duration::hours(1))
+        .is_actor_cache_fresh("a", Duration::hours(1))
         .await
         .unwrap());
     // An entry from 2023 is stale against a one-hour window.
@@ -258,7 +254,7 @@ async fn actor_cache_freshness_window() {
         .await
         .unwrap();
     assert!(!s
-        .is_actor_cache_fresh("a", chrono::Duration::hours(1))
+        .is_actor_cache_fresh("a", Duration::hours(1))
         .await
         .unwrap());
 }

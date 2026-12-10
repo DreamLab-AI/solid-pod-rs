@@ -745,7 +745,7 @@ async fn retain_refund(
         "did": did,
         "amount_sats": amount,
         "error": reason,
-        "at": chrono::Utc::now().to_rfc3339(),
+        "at": solid_pod_rs::timestamp::to_rfc3339(solid_pod_rs::timestamp::now()),
     }));
     let body = serde_json::to_vec(&owed).map_err(|e| e.to_string())?;
     storage

@@ -179,7 +179,7 @@ async fn invite_store_snapshot_returns_all_invites() {
 #[tokio::test]
 async fn invite_store_with_expiry() {
     let store = InMemoryInviteStore::new();
-    let expires = chrono::Utc::now() + chrono::Duration::hours(1);
+    let expires = solid_pod_rs::timestamp::now() + solid_pod_rs::timestamp::Duration::hours(1);
     let inv = Invite {
         token: "expiring-token".into(),
         max_uses: Some(1),

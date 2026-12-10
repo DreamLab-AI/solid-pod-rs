@@ -1075,9 +1075,8 @@ fn ttl_escape(s: &str) -> String {
 
 /// Render `secs` (Unix seconds) as an `xsd:dateTime` literal in UTC.
 ///
-/// Pure, allocation-light, and wasm-safe — avoids dragging `chrono`'s
-/// formatting into the pure surface (the crate already depends on `chrono`
-/// but we keep this self-contained and deterministic for the golden test).
+/// Pure, allocation-light, and wasm-safe — it needs no clock and no date/time
+/// crate, and stays deterministic for the golden test.
 fn xsd_datetime(secs: u64) -> String {
     // Civil-from-days (Howard Hinnant's algorithm) — exact, no leap tables.
     let days = (secs / 86_400) as i64;

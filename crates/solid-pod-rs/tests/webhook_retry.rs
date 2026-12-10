@@ -19,7 +19,7 @@ fn sample_note(object: &str) -> ChangeNotification {
         id: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         kind: "Create".into(),
         object: object.into(),
-        published: chrono::Utc::now().to_rfc3339(),
+        published: solid_pod_rs::timestamp::to_rfc3339(solid_pod_rs::timestamp::now()),
     }
 }
 

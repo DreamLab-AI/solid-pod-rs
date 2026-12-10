@@ -123,7 +123,7 @@ impl Storage for MemoryBackend {
         let etag = Self::compute_etag(&body);
         let meta = ResourceMeta {
             etag,
-            modified: chrono::Utc::now(),
+            modified: crate::timestamp::now(),
             size: body.len() as u64,
             content_type: content_type.to_string(),
             links: Vec::new(),

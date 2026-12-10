@@ -6,6 +6,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- `chrono` is gone from every manifest in this workspace (RUSTSEC-2026-0543, unmaintained; the advisory names `time` and
+  `jiff`). The workspace uses `time` 0.3, already in the tree through actix-web. Public items whose type changes from
+  `chrono::DateTime<chrono::Utc>` to `solid_pod_rs::timestamp::OffsetDateTime` (a re-export of `time::OffsetDateTime`, always UTC):
+  - `solid-pod-rs`: `ResourceMeta::modified`; `ldp::server_managed_triples` (the `modified` parameter);
+    `export::PodExportEntry::{created, modified}` and `export::PodExportBundle::generated_at`.
+  - `solid-pod-rs-activitypub`: `OutboxRow::created_at`, `InboxRow::received_at`, `Store::get_cached_actor` (the returned
+    instant) and `Store::is_actor_cache_fresh` (`max_age` is now `solid_pod_rs::timestamp::Duration`, was `chrono::Duration`).
+  - `solid-pod-rs-idp`: `Invite::expires_at`.
+  - `solid-pod-rs-server`: `cli::InviteRow::{created, expires_at}`.
+  Custom `Storage` backends that build `ResourceMeta` replace `chrono::Utc::now()` with `solid_pod_rs::timestamp::now()`.
+  No compatibility shim re-exports chrono.
+- Wire formats are unchanged and pinned by tests (`tests/timestamp_pins.rs` in each crate): `+00:00` RFC 3339 for
+  `xsd:dateTime` literals, SQLite text and CLI/MCP output; `Z` RFC 3339 in JSON, with a 0, 3, 6 or 9 digit fraction;
+  whole-second `Z` for ActivityStreams `published`. The activitypub store binds its timestamps as text itself, so sqlx's
+  `chrono` feature is no longer enabled, and rows written by earlier releases read back unchanged (RFC 3339, SQLite
+  `CURRENT_TIMESTAMP` text, integer Unix seconds, real Julian days).
+- Timestamp text read from JSON, invite files and SQLite no longer accepts three spellings that are not RFC 3339 and that
+  chrono tolerated: a space before the offset (`… 22:13:20 Z`), a `UTC` suffix, and a leap second (`:60`). Nothing in this
+  project writes them. Years outside 0000–9999 are no longer representable.
+
+### Added
+
+- `solid_pod_rs::timestamp`: the one place instants are spelled on the wire. `now`, `from_unix`, `to_rfc3339`,
+  `to_rfc3339_z`, `to_rfc3339_secs_z`, `ymd`, `parse_rfc3339`, `parse_sqlite_text`, the `serde_rfc3339` (and `::option`)
+  `serde(with)` adapters, and re-exports of `time::{OffsetDateTime, Duration}`. Pure, compiled under `core`.
+- `time`'s `wasm-bindgen` feature is enabled on `wasm32-unknown-unknown`, so `timestamp::now` reads the JavaScript clock
+  as chrono's `wasmbind` did.
+
+### Security
+
+- `chrono` is no longer reachable from `solid-pod-rs` built with `--features core`. Builds with `oidc` still resolve it
+  through `openidconnect` 4.1 / `oauth2` 5.0, which this workspace does not control; the RUSTSEC-2026-0543 ignore stays
+  for that path.
+
 ## [0.5.0-alpha.27] — 2026-12-10
 
 Summary: new pods get a plain JSON-LD WebID profile at `profile/card.jsonld` (WebID `…/profile/card.jsonld#me`, with an

@@ -98,7 +98,7 @@ impl ChangeNotification {
             id: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             kind: kind.to_string(),
             object,
-            published: chrono::Utc::now().to_rfc3339(),
+            published: crate::timestamp::to_rfc3339(crate::timestamp::now()),
         }
     }
 }
@@ -889,7 +889,7 @@ mod tests {
                 id: "urn:uuid:test".into(),
                 kind: "Update".into(),
                 object: "/public/x".into(),
-                published: chrono::Utc::now().to_rfc3339(),
+                published: crate::timestamp::to_rfc3339(crate::timestamp::now()),
             },
         )
         .await

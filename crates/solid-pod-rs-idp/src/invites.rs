@@ -16,10 +16,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use rand::rngs::OsRng;
 use rand::RngCore;
+use solid_pod_rs::timestamp::OffsetDateTime;
 use thiserror::Error;
 
 /// Persisted invite record.
@@ -31,7 +31,7 @@ pub struct Invite {
     /// JSS's "no `-u`" semantic.
     pub max_uses: Option<u32>,
     /// Optional expiry timestamp. `None` means no expiry.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 /// Errors surfaced by [`InviteStore`].

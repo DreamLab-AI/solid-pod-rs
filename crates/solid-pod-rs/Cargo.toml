@@ -37,7 +37,10 @@ subtle = "2.6"
 hex = "0.4"
 js-sys = { version = "0.3", optional = true }
 url = "2.5.9"
-chrono = { version = "0.4", features = ["serde"] }
+# Date and time. Replaces `chrono` (RUSTSEC-2026-0543, unmaintained); already in
+# the tree through actix-web. `solid_pod_rs::timestamp` is the one place that
+# fixes the wire format, so every crate in the workspace spells instants alike.
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "std"] }
 base64 = "0.22"
 notify = { version = "6", optional = true }
 cap-std = { version = "3.4.4", optional = true }
@@ -115,6 +118,11 @@ rand = { version = "0.8", optional = true }
 # Gated behind `config-loader`.
 serde_norway = { version = "0.9", optional = true }
 toml = { version = "0.8", optional = true }
+
+# `OffsetDateTime::now_utc` panics on wasm32-unknown-unknown unless the clock
+# comes from the JS host; this is what chrono's default `wasmbind` did.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+time = { version = "0.3", features = ["wasm-bindgen"] }
 
 [features]
 # `default` preserves the surface from 0.4.0-alpha.2: filesystem +

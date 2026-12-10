@@ -24,7 +24,6 @@
 //! shapes as ABI.
 
 use bytes::Bytes;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -242,7 +241,7 @@ fn render_privkey_jsonld(outcome: &KeyProvisioningOutcome) -> String {
         "nostr:nsec": &outcome.nsec,
         "nostr:pubkeyHex": &outcome.pubkey_hex,
         "nostr:keyAlgorithm": "schnorr-secp256k1",
-        "nostr:createdAt": Utc::now().to_rfc3339(),
+        "nostr:createdAt": solid_pod_rs::timestamp::to_rfc3339(solid_pod_rs::timestamp::now()),
     });
     serde_json::to_string_pretty(&body).expect("static JSON always serialises")
 }

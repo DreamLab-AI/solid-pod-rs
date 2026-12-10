@@ -7,7 +7,6 @@
 //! `Promise.allSettled` inline; we queue with retry so restarts don't
 //! drop signed deliveries.
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::{actor::Actor, error::OutboxError, store::Store};
@@ -114,7 +113,7 @@ pub async fn handle_outbox(
 fn wrap_note_in_create(actor: &Actor, note: serde_json::Value) -> serde_json::Value {
     let base = actor.id.trim_end_matches("#me");
     let activity_id = format!("{base}/activities/{}", uuid::Uuid::new_v4());
-    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = solid_pod_rs::timestamp::to_rfc3339_secs_z(solid_pod_rs::timestamp::now());
 
     // Ensure the Note itself has an id.
     let mut note = note;

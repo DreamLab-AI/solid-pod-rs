@@ -240,7 +240,7 @@ async fn list_resources_with(args: &Value, state: &AppState, ctx: &McpCtx, rt: &
             "path": child,
             "isContainer": is_container,
             "size": meta.as_ref().map(|m| m.size).map(Value::from).unwrap_or(Value::Null),
-            "modified": meta.as_ref().map(|m| m.modified.to_rfc3339()).map(Value::from).unwrap_or(Value::Null),
+            "modified": meta.as_ref().map(|m| solid_pod_rs::timestamp::to_rfc3339(m.modified)).map(Value::from).unwrap_or(Value::Null),
         }));
     }
     #[cfg(feature = "jev")]
@@ -581,7 +581,7 @@ async fn head_resource(args: &Value, state: &AppState, ctx: &McpCtx) -> Value {
         "path": path,
         "isContainer": path.ends_with('/'),
         "size": meta.size,
-        "modified": meta.modified.to_rfc3339(),
+        "modified": solid_pod_rs::timestamp::to_rfc3339(meta.modified),
     }))
 }
 
