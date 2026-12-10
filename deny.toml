@@ -79,10 +79,10 @@ ignore = [
     # - None of this workspace's manifests depends on chrono any more: the
     #   public types moved to `time` (`solid_pod_rs::timestamp`), and the
     #   activitypub crate no longer enables sqlx's `chrono` feature. A
-    #   `--features core` (wasm32 / Workers) build and the default build contain
-    #   no chrono.
-    # - It remains only through `solid-pod-rs`'s `oidc` feature (and what
-    #   enables it: the IdP, the server): `openidconnect` 4.1.0 -> `oauth2`
+    #   `--features core` (wasm32 / Workers) build and `solid-pod-rs`'s default
+    #   build contain no chrono.
+    # - It remains only through `solid-pod-rs`'s `oidc` feature (which the IdP
+    #   crate enables unconditionally, so the IdP and the server carry it too): `openidconnect` 4.1.0 -> `oauth2`
     #   5.0.0 both depend on chrono non-optionally, and 4.1.0 / 5.0.0 are the
     #   latest releases. Exit: an openidconnect release that drops chrono.
     #   Review no later than 2026-12-20.

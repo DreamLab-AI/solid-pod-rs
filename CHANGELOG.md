@@ -24,9 +24,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   whole-second `Z` for ActivityStreams `published`. The activitypub store binds its timestamps as text itself, so sqlx's
   `chrono` feature is no longer enabled, and rows written by earlier releases read back unchanged (RFC 3339, SQLite
   `CURRENT_TIMESTAMP` text, integer Unix seconds, real Julian days).
-- Timestamp text read from JSON, invite files and SQLite no longer accepts three spellings that are not RFC 3339 and that
-  chrono tolerated: a space before the offset (`… 22:13:20 Z`), a `UTC` suffix, and a leap second (`:60`). Nothing in this
-  project writes them. Years outside 0000–9999 are no longer representable.
+- Timestamp text read from JSON, invite files and SQLite no longer accepts what `time` cannot represent: a leap second
+  (`:60`, which chrono read and wrote back as `:60Z`) and years outside 0000–9999 (chrono wrote `+10000` and `-0001`).
+  Nothing in this project writes them. Every other spelling chrono's reader took is still read (`Z`/`z`, `±HH:MM`,
+  `±HHMM`, `T`/`t`/space, fractions of any length up to nine digits, surrounding whitespace, a space before the offset, a
+  `UTC` suffix).
 
 ### Added
 

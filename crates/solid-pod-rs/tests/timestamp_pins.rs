@@ -184,23 +184,26 @@ fn deserialisation_lenient_extras() {
         ),
         (" 2023-11-14T22:13:20Z", "2023-11-14T22:13:20Z"),
         ("2023-11-14T22:13:20Z ", "2023-11-14T22:13:20Z"),
+        ("2023-11-14T22:13:20 Z", "2023-11-14T22:13:20Z"),
+        ("2023-11-14T22:13:20 +00:00", "2023-11-14T22:13:20Z"),
+        ("2023-11-14T22:13:20UTC", "2023-11-14T22:13:20Z"),
     ];
     for (input, want) in lenient {
         assert_eq!(parse_modified(input).as_deref(), Some(want), "{input:?}");
     }
 }
 
-/// Inputs the chrono-based reader accepted that are not RFC 3339 and are no
-/// longer read: a space before the offset, a `UTC` suffix, and a leap second
-/// (`:60`). Nothing in this project writes them. Listed so the narrowing is a
-/// reviewed fact, not an accident.
+/// Inputs the chrono-based reader accepted that the `time`-based reader
+/// does not: a leap second (`:60`, which `time` cannot represent) and years
+/// outside `0000`..=`9999` (chrono wrote `+10000` and `-0001`). Nothing in
+/// this project writes them. Listed so the narrowing is a reviewed fact, not
+/// an accident.
 #[test]
-fn deserialisation_no_longer_accepts_non_rfc3339_leniencies() {
+fn deserialisation_no_longer_accepts_what_time_cannot_represent() {
     for input in [
-        "2023-11-14T22:13:20 Z",
-        "2023-11-14T22:13:20 +00:00",
-        "2023-11-14T22:13:20UTC",
         "2023-11-14T22:13:60Z",
+        "+10000-01-01T00:00:00Z",
+        "-0001-01-01T00:00:00Z",
     ] {
         assert_eq!(parse_modified(input), None, "{input:?}");
     }

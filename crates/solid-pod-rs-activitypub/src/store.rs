@@ -44,7 +44,7 @@ fn stamp_now() -> String {
 /// An instant read from a `DATETIME` column.
 ///
 /// Reads every spelling this store has ever left in one: the RFC 3339 text
-/// written by [`stamp`], the `YYYY-MM-DD HH:MM:SS` text SQLite's
+/// written by `stamp` (RFC 3339 with a `+00:00` offset), the `YYYY-MM-DD HH:MM:SS` text SQLite's
 /// `CURRENT_TIMESTAMP` default produces (and the other forms
 /// [`timestamp::parse_sqlite_text`] accepts), an integer as Unix seconds, and
 /// a real as a Julian day number, all read as UTC.
@@ -693,7 +693,7 @@ impl Store {
     /// re-fetches update `fetched_at` to the current timestamp.
     ///
     /// The `fetched_at` column is always written as an ISO 8601 UTC
-    /// string via [`stamp`] — this matches the JSS v0.0.66
+    /// string via `timestamp::to_rfc3339` — this matches the JSS v0.0.66
     /// fix that ensures consistent `datetime('now')`-compatible
     /// timestamps in the actors table.
     pub async fn cache_actor(

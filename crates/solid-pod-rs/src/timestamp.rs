@@ -115,14 +115,16 @@ pub fn ymd(at: OffsetDateTime) -> String {
 
 /// Parse an RFC 3339 timestamp, normalised to UTC.
 ///
-/// Accepts `Z` or `z` or a numeric offset (`+05:30`, `-00:00`, and the
-/// colon-less `+0530`), `T`, `t` or a space between date and time, a fraction
-/// of any length up to nanoseconds, and surrounding whitespace.
+/// Accepts `Z` or `z` or a numeric offset (`+05:30`, `-00:00`, the colon-less
+/// `+0530`), `T`, `t` or a space between date and time, a fraction of up to
+/// nine digits, surrounding whitespace, a space before the `Z` or the offset,
+/// and a `UTC` suffix. Years are `0000` to `9999`.
 ///
 /// # Errors
 ///
 /// [`time::error::Parse`] when `text` is not such a timestamp, or names an
-/// instant that does not exist (month 13, 30 February, 24:00, a leap second).
+/// instant that does not exist (month 13, 30 February, 24:00, a leap second
+/// such as `:60`).
 ///
 /// ```
 /// use solid_pod_rs::timestamp::{parse_rfc3339, to_rfc3339_z};
@@ -131,17 +133,39 @@ pub fn ymd(at: OffsetDateTime) -> String {
 /// assert!(parse_rfc3339("2023-11-14").is_err());
 /// ```
 pub fn parse_rfc3339(text: &str) -> Result<OffsetDateTime, time::error::Parse> {
-    const COMPACT_OFFSET: &[BorrowedFormatItem<'static>] = fd!(
-        "[year]-[month]-[day][first [T][t][ ]][hour]:[minute]:[second][optional [.[subsecond]]][offset_hour sign:mandatory][offset_minute]"
-    );
     let text = text.trim();
-    match OffsetDateTime::parse(text, &Rfc3339) {
-        Ok(at) => Ok(at.to_offset(UtcOffset::UTC)),
-        Err(first) => OffsetDateTime::parse(text, COMPACT_OFFSET)
-            .map(|at| at.to_offset(UtcOffset::UTC))
-            .map_err(|_| first),
+    let first = match OffsetDateTime::parse(text, &Rfc3339) {
+        Ok(at) => return Ok(at.to_offset(UtcOffset::UTC)),
+        Err(first) => first,
+    };
+    for format in LENIENT_OFFSET_FORMATS {
+        if let Ok(at) = OffsetDateTime::parse(text, format) {
+            return Ok(at.to_offset(UtcOffset::UTC));
+        }
     }
+    for format in LENIENT_UTC_FORMATS {
+        if let Ok(at) = PrimitiveDateTime::parse(text, format) {
+            return Ok(at.assume_utc());
+        }
+    }
+    Err(first)
 }
+
+/// Offsets [`Rfc3339`] does not accept but earlier readers did: no colon
+/// (`+0530`) or a space before the offset (`22:13:20 +05:30`).
+const LENIENT_OFFSET_FORMATS: &[&[BorrowedFormatItem<'static>]] = &[
+    fd!("[year]-[month]-[day][first [T][t][ ]][hour]:[minute]:[second][optional [.[subsecond]]][offset_hour sign:mandatory][offset_minute]"),
+    fd!("[year]-[month]-[day][first [T][t][ ]][hour]:[minute]:[second][optional [.[subsecond]]] [offset_hour sign:mandatory]:[offset_minute]"),
+    fd!("[year]-[month]-[day][first [T][t][ ]][hour]:[minute]:[second][optional [.[subsecond]]] [offset_hour sign:mandatory][offset_minute]"),
+];
+
+/// UTC spellings [`Rfc3339`] does not accept but earlier readers did: a space
+/// before the `Z`, or a `UTC` suffix.
+const LENIENT_UTC_FORMATS: &[&[BorrowedFormatItem<'static>]] = &[
+    fd!("[year]-[month]-[day][first [T][t][ ]][hour]:[minute]:[second][optional [.[subsecond]]] [first [Z][z]]"),
+    fd!("[year]-[month]-[day][first [T][t][ ]][hour]:[minute]:[second][optional [.[subsecond]]]UTC"),
+    fd!("[year]-[month]-[day][first [T][t][ ]][hour]:[minute]:[second][optional [.[subsecond]]] UTC"),
+];
 
 /// Parse a timestamp as SQLite stores one in a `DATETIME` column, normalised
 /// to UTC.
