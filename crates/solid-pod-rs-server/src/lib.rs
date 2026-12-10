@@ -3696,29 +3696,91 @@ async fn handle_create_account(
     state: web::Data<AppState>,
     body: web::Json<CreateAccountRequest>,
 ) -> Result<HttpResponse, ActixError> {
-    if let Some(response) = provisioning_gate(&req, &state, &body.username).await {
+    let proved = proved_nostr_key(&req).await;
+    if let Some(response) = provisioning_gate(&req, &state, &body.username, proved.as_deref()).await
+    {
         return Ok(response);
     }
     let pod_root = format!("/{}/", body.username);
     // Hold the pod root's lock across the check and the provisioning, so
-    // two creations of one name cannot both pass the check. A failed probe
-    // is not evidence the name is free: provisioning would overwrite an
-    // existing pod's ACL tree.
+    // two creations of one name cannot both pass the check.
     let _write_guard = lock_resource(&*state.storage, &pod_root).await?;
-    if state.storage.exists(&pod_root).await.map_err(to_actix)? {
-        return Ok(
-            HttpResponse::Conflict().json(serde_json::json!({"error": "account already exists"}))
-        );
-    }
+    let resume = match named_pod_slot(&state, &body.username).await? {
+        NamedPodSlot::Fresh => false,
+        NamedPodSlot::Resume => true,
+        NamedPodSlot::Taken => {
+            return Ok(HttpResponse::Conflict()
+                .json(serde_json::json!({"error": "account already exists"})));
+        }
+    };
 
     let base_uri = state.nodeinfo.base_url.trim_end_matches('/');
-    let outcome =
-        provision_named_pod(&state, &body.username, body.name.as_deref(), base_uri).await?;
+    let outcome = provision_named_pod(
+        &state,
+        &body.username,
+        body.name.as_deref(),
+        base_uri,
+        proved.as_deref(),
+        resume,
+    )
+    .await?;
     Ok(HttpResponse::Created().json(serde_json::json!({
         "webid": outcome.webid,
         "pod_root": outcome.pod_uri,
         "username": body.username,
     })))
+}
+
+/// `true` for exactly 64 ASCII hex digits in any case.
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The x-only key the caller proved control of with a verified NIP-98 token on
+/// this request, in lower case. Anything that is not a 64-hex key (a bearer
+/// token's subject, say) proves no key.
+async fn proved_nostr_key(req: &HttpRequest) -> Option<String> {
+    extract_pubkey(req)
+        .await
+        .filter(|pk| is_hex64(pk))
+        .map(|pk| pk.to_ascii_lowercase())
+}
+
+/// Whether `POST /.pods` / `POST /api/accounts/new` may create `name` now.
+enum NamedPodSlot {
+    /// Nothing is there.
+    Fresh,
+    /// A previous creation recorded the pod and was interrupted.
+    Resume,
+    /// A pod (finished, or from before the layout record) holds the name.
+    Taken,
+}
+
+async fn named_pod_slot(state: &AppState, name: &str) -> Result<NamedPodSlot, ActixError> {
+    use solid_pod_rs::webid::{read_layout_record, LayoutRecord};
+    let prefix = format!("/{name}");
+    match read_layout_record(&*state.storage, &prefix).await {
+        // A damaged record is never "free": 503, and the operator repairs it.
+        Err(error) => Err(actix_web::error::ErrorServiceUnavailable(error.to_string())),
+        Ok(Some(LayoutRecord::JsonLdProvisioning)) => Ok(NamedPodSlot::Resume),
+        Ok(Some(LayoutRecord::JsonLd)) => Ok(NamedPodSlot::Taken),
+        Ok(None) => {
+            // A failed probe is not evidence the name is free: provisioning
+            // would overwrite an existing pod's ACL tree.
+            let root = format!("{prefix}/");
+            let occupied = state.storage.exists(&root).await.map_err(to_actix)?
+                || match state.storage.list(&root).await {
+                    Ok(entries) => !entries.is_empty(),
+                    Err(solid_pod_rs::PodError::NotFound(_)) => false,
+                    Err(e) => return Err(to_actix(e)),
+                };
+            if occupied {
+                Ok(NamedPodSlot::Taken)
+            } else {
+                Ok(NamedPodSlot::Fresh)
+            }
+        }
+    }
 }
 
 struct NamedPodOutcome {
@@ -3732,10 +3794,19 @@ async fn provisioning_gate(
     req: &HttpRequest,
     state: &AppState,
     name: &str,
+    proved_key: Option<&str>,
 ) -> Option<HttpResponse> {
     if !valid_pod_name(name) {
         return Some(HttpResponse::BadRequest().json(serde_json::json!({
             "error": "Invalid pod name. Use alphanumeric, dash, or underscore only; names the server uses itself are reserved."
+        })));
+    }
+    // A 64-hex name reads as a Nostr key, so only the holder of that key may
+    // take it (spelled in lower case): otherwise anyone could register a pod
+    // named for somebody else's key, or an upper-case variant of it.
+    if is_hex64(name) && proved_key != Some(name) {
+        return Some(HttpResponse::Forbidden().json(serde_json::json!({
+            "error": "A 64-hex pod name is a Nostr public key: sign the request with that key (NIP-98) and spell the name in lower case."
         })));
     }
 
@@ -3871,84 +3942,109 @@ fn named_pod_acls(name: &str, webid: &str, layout: wac::AclLayout) -> Vec<(Strin
     acls
 }
 
+/// Write `key` only when nothing is there, so a resumed creation never
+/// replaces what an earlier, interrupted run (or the owner) already wrote.
+async fn put_named_if_absent(
+    state: &AppState,
+    key: &str,
+    body: Vec<u8>,
+    content_type: &str,
+) -> Result<(), ActixError> {
+    if state.storage.exists(key).await.map_err(to_actix)? {
+        return Ok(());
+    }
+    state
+        .storage
+        .put(key, Bytes::from(body), content_type)
+        .await
+        .map_err(to_actix)?;
+    Ok(())
+}
+
 /// Provision only below `/{name}/`; the core `provision_pod` helper expects a
 /// pod-scoped storage view and must not be called with the server's global
 /// storage backend.
+///
+/// `proved_key` is the key the caller showed control of with NIP-98 on this
+/// request. It is the **only** source of a DID link or key material in the
+/// card: the pod name is a name, never a key. `resume` completes a creation an
+/// earlier call recorded and did not finish; the card then carries no key,
+/// because the resuming caller is not necessarily the one who began it.
 async fn provision_named_pod(
     state: &AppState,
     name: &str,
     display_name: Option<&str>,
     base_uri: &str,
+    proved_key: Option<&str>,
+    resume: bool,
 ) -> Result<NamedPodOutcome, ActixError> {
     let base_uri = base_uri.trim_end_matches('/');
     let pod_uri = format!("{base_uri}/{name}/");
     let canonical_prefix = format!("{base_uri}/pods/{name}/");
-    // Pods created here are JSON-LD pods (JSS v0.0.231 layout); the choice is
-    // recorded below, in the server-owned record no HTTP request can write.
+    // Pods created here are JSON-LD pods (JSS v0.0.231 layout).
     let webid = format!("{pod_uri}profile/card.jsonld#me");
+    let prefix = format!("/{name}");
 
-    // The ACL tree goes in first, before the `.meta` documents and any
-    // content, so no resource of the new pod is ever governed by the
-    // operator's root ACL (which may grant the public more than an owner
-    // would). The pod root's ACL is the first write.
+    // The record comes first, in its interrupted state: any crash after this
+    // leaves a pod a repeat of the request completes, and `account delete`
+    // recognises. It is marked complete as the very last step.
+    solid_pod_rs::webid::begin_layout_record(&*state.storage, &prefix)
+        .await
+        .map_err(to_actix)?;
+
+    // The ACL tree goes in before the `.meta` documents and any content, so
+    // no resource of the new pod is ever governed by the operator's root ACL
+    // (which may grant the public more than an owner would). The pod root's
+    // ACL is the first write after the record.
     for (key, body) in named_pod_acls(name, &webid, state.acl_layout) {
-        state
-            .storage
-            .put(&key, Bytes::from(body), "text/turtle")
-            .await
-            .map_err(to_actix)?;
+        put_named_if_absent(state, &key, body.into_bytes(), "text/turtle").await?;
     }
 
-    // Record the layout before the card exists, so a crash between the two
-    // leaves a JSON-LD pod with no card yet, never a Legacy WebID that points
-    // at nothing.
-    solid_pod_rs::webid::record_layout(
-        &*state.storage,
-        &format!("/{name}"),
-        solid_pod_rs::webid::Layout::JsonLd,
+    // The card follows at once, so a key the caller proved is bound in the
+    // same breath as the ACL that names the card's WebID.
+    let card_key = if resume { None } else { proved_key };
+    let profile = solid_pod_rs::webid::generate_webid_jsonld_string(
+        name,
+        card_key,
+        display_name,
+        base_uri,
+        None,
     )
-    .await
-    .map_err(to_actix)?;
+    .replace(&canonical_prefix, &pod_uri);
+    put_named_if_absent(
+        state,
+        &format!("{prefix}/profile/card.jsonld"),
+        profile.into_bytes(),
+        "application/ld+json",
+    )
+    .await?;
 
     for container in ["", "profile", "inbox", "public", "private", "settings"] {
         let path = if container.is_empty() {
-            format!("/{name}")
+            prefix.clone()
         } else {
-            format!("/{name}/{container}")
+            format!("{prefix}/{container}")
         };
-        state
-            .storage
-            .put(
-                &format!("{path}.meta"),
-                Bytes::from_static(b"{}"),
-                "application/ld+json",
-            )
-            .await
-            .map_err(to_actix)?;
-    }
-    // The documents the card links to (preferences, type indexes and the public
-    // type index's ACL) come first, then the card (JSS write order).
-    for doc in solid_pod_rs::provision::settings_seed(&pod_uri, &webid) {
-        state
-            .storage
-            .put(
-                &format!("/{name}{}", doc.path),
-                Bytes::from(doc.body.into_bytes()),
-                doc.content_type,
-            )
-            .await
-            .map_err(to_actix)?;
-    }
-    let profile =
-        solid_pod_rs::webid::generate_webid_jsonld_string(name, display_name, base_uri, None)
-            .replace(&canonical_prefix, &pod_uri);
-    state
-        .storage
-        .put(
-            &format!("/{name}/profile/card.jsonld"),
-            Bytes::from(profile.into_bytes()),
+        put_named_if_absent(
+            state,
+            &format!("{path}.meta"),
+            b"{}".to_vec(),
             "application/ld+json",
         )
+        .await?;
+    }
+    // The documents the card links to: preferences, type indexes and the
+    // public type index's ACL.
+    for doc in solid_pod_rs::provision::settings_seed(&pod_uri, &webid) {
+        put_named_if_absent(
+            state,
+            &format!("{prefix}{}", doc.path),
+            doc.body.into_bytes(),
+            doc.content_type,
+        )
+        .await?;
+    }
+    solid_pod_rs::webid::complete_layout_record(&*state.storage, &prefix)
         .await
         .map_err(to_actix)?;
 
@@ -3968,24 +4064,35 @@ async fn handle_create_pod(
     state: web::Data<AppState>,
     body: web::Json<CreatePodRequest>,
 ) -> Result<HttpResponse, ActixError> {
-    if let Some(response) = provisioning_gate(&req, &state, &body.name).await {
+    let proved = proved_nostr_key(&req).await;
+    if let Some(response) = provisioning_gate(&req, &state, &body.name, proved.as_deref()).await {
         return Ok(response);
     }
 
     let pod_root = format!("/{}/", body.name);
     // Hold the pod root's lock across the check and the provisioning, so
-    // two creations of one name cannot both pass the check. A failed probe
-    // is not evidence the name is free: provisioning would overwrite an
-    // existing pod's ACL tree.
+    // two creations of one name cannot both pass the check.
     let _write_guard = lock_resource(&*state.storage, &pod_root).await?;
-    if state.storage.exists(&pod_root).await.map_err(to_actix)? {
-        return Ok(
-            HttpResponse::Conflict().json(serde_json::json!({"error": "Pod already exists"}))
-        );
-    }
+    let resume = match named_pod_slot(&state, &body.name).await? {
+        NamedPodSlot::Fresh => false,
+        NamedPodSlot::Resume => true,
+        NamedPodSlot::Taken => {
+            return Ok(
+                HttpResponse::Conflict().json(serde_json::json!({"error": "Pod already exists"}))
+            );
+        }
+    };
 
     let base_uri = scheme::request_origin(&req);
-    let outcome = provision_named_pod(&state, &body.name, None, &base_uri).await?;
+    let outcome = provision_named_pod(
+        &state,
+        &body.name,
+        None,
+        &base_uri,
+        proved.as_deref(),
+        resume,
+    )
+    .await?;
 
     Ok(HttpResponse::Created()
         .insert_header(("Location", outcome.pod_uri.clone()))

@@ -86,7 +86,9 @@ async fn a_new_named_pod_is_a_jsonld_pod_with_a_public_card() {
     assert!(ct.starts_with("application/ld+json"), "content type {ct}");
     let card: serde_json::Value = test::read_body_json(resp).await;
     assert_eq!(card["@id"], webid);
-    assert_eq!(card["owl:sameAs"]["@id"], "did:nostr:alice");
+    // An anonymous creation proves no key, so the card names none.
+    assert!(card.get("owl:sameAs").is_none());
+    assert!(card.get("verificationMethod").is_none());
 
     // Every document the card links to exists in the pod.
     for key in ["preferencesFile", "publicTypeIndex", "privateTypeIndex"] {

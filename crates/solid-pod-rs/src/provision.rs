@@ -39,8 +39,8 @@ use crate::ldp::is_container;
 use crate::storage::Storage;
 use crate::wac::{acl_advertised_key, AclDocument, AclLayout};
 use crate::webid::{
-    generate_webid_html, generate_webid_jsonld_string, pod_root_url, profile_layout, record_layout,
-    webid_url_for, Layout, JSONLD_CARD_PATH, LEGACY_CARD_PATH,
+    begin_layout_record, complete_layout_record, generate_webid_html, generate_webid_jsonld_string,
+    pod_root_url, read_layout_record, webid_url_for, Layout, LayoutRecord,
 };
 
 /// Seed plan applied to a fresh pod.
@@ -311,15 +311,81 @@ pub async fn provision_pod<S: Storage + ?Sized>(
     provision_pod_with_acl_layout(storage, plan, AclLayout::default()).await
 }
 
+/// What a provisioning call does with the pod it is handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disposition {
+    /// A JSON-LD pod whose first provisioning finished: write nothing.
+    Complete,
+    /// A JSON-LD pod being provisioned for the first time, or resumed after an
+    /// interruption: write whatever is missing, then mark it complete.
+    Provision,
+    /// A pod that existed before the layout record: keep its WebID.
+    Legacy,
+}
+
+/// Decide a pod's disposition. The decision turns on the record and on the
+/// store being **empty**, never on whether a card file exists: an owner who
+/// deletes a legacy pod's `profile/card` must not move its WebID.
+async fn disposition<S: Storage + ?Sized>(storage: &S) -> Result<Disposition, PodError> {
+    Ok(match read_layout_record(storage, "").await? {
+        Some(LayoutRecord::JsonLd) => Disposition::Complete,
+        Some(LayoutRecord::JsonLdProvisioning) => Disposition::Provision,
+        None => {
+            if store_is_empty(storage).await? {
+                Disposition::Provision
+            } else {
+                Disposition::Legacy
+            }
+        }
+    })
+}
+
+/// `true` when nothing at all is stored in the pod-scoped view.
+async fn store_is_empty<S: Storage + ?Sized>(storage: &S) -> Result<bool, PodError> {
+    match storage.list("/").await {
+        Ok(entries) => Ok(entries.is_empty()),
+        Err(PodError::NotFound(_)) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// The WebID [`provision_pod`] will give the pod `plan` describes on `storage`.
+///
+/// Build [`ProvisionPlan::root_acl`] from this, **not** from
+/// [`webid_url`](crate::webid::webid_url): the layout is only known once the
+/// store has been looked at, and a root ACL that names `…/profile/card#me` on a
+/// new JSON-LD pod (WebID `…/profile/card.jsonld#me`) would lock the owner out.
+///
+/// The answer is the recorded layout, or JSON-LD for an empty store, or the
+/// legacy layout for any other store that has no record.
+///
+/// # Errors
+///
+/// A storage failure or a damaged layout record.
+pub async fn planned_webid<S: Storage + ?Sized>(
+    storage: &S,
+    plan: &ProvisionPlan,
+) -> Result<String, PodError> {
+    let layout = match disposition(storage).await? {
+        Disposition::Legacy => Layout::Legacy,
+        Disposition::Complete | Disposition::Provision => Layout::JsonLd,
+    };
+    Ok(webid_url_for(&plan.pod_base, &plan.pubkey, layout))
+}
+
 /// Seed a pod on the provided storage.
 ///
 /// * Decides the pod's WebID [`Layout`] **once** and records it in the
-///   server-owned layout record ([`crate::webid::LAYOUT_RECORD_PATH`]) before anything else
-///   is written. An existing record is honoured and never rewritten. With no
-///   record, a store that already holds `/profile/card` or
-///   `/profile/card.jsonld` is a pre-existing pod and stays
-///   [`Layout::Legacy`] (WebID `…/profile/card#me`); an empty one is new and
-///   gets [`Layout::JsonLd`].
+///   server-owned layout record ([`crate::webid::LAYOUT_RECORD_PATH`]) before
+///   anything else is written. With no record, an **empty** store is a new
+///   pod and gets [`Layout::JsonLd`]; any other store (a pod that existed
+///   before the record, whether or not its `profile/card` is still there) is
+///   [`Layout::Legacy`] (WebID `…/profile/card#me`): nothing is recorded and
+///   no public-read `profile/` ACL is added.
+/// * Writes **nothing** for a pod whose record says its provisioning
+///   finished, so documents or ACLs the owner has since deleted stay deleted.
+///   A pod whose record is the interrupted state is completed: every missing
+///   file is written, then the record is marked complete.
 /// * Creates every container in `plan.containers` (idempotent — the
 ///   function treats `AlreadyExists` as success), plus `/`, `/profile/` and
 ///   `/settings/`.
@@ -332,35 +398,49 @@ pub async fn provision_pod<S: Storage + ?Sized>(
 ///   pod**: a pre-existing Legacy pod's access rules are left alone.
 /// * Writes the profile card last: `profile/card.jsonld` (JSON-LD) for a
 ///   [`Layout::JsonLd`] pod, `profile/card` (HTML) for a [`Layout::Legacy`]
-///   one.
-/// * Writes a root ACL document if `plan.root_acl` is supplied.
+///   one. The JSON-LD card asserts `did:nostr:<plan.pubkey>`, so `plan.pubkey`
+///   must be a key the caller owns the pod for, not a pod name.
+/// * Writes a root ACL document if `plan.root_acl` is supplied. Build it from
+///   [`planned_webid`].
 ///
-/// Every file except the root ACL is written only if absent, so repeating the
-/// call repairs a half-provisioned pod without touching anything the owner
-/// has edited.
+/// # Errors
+///
+/// A storage failure, or a layout record that exists but is not exactly a
+/// recognised value (it is never read as Legacy, and nothing is written).
 pub async fn provision_pod_with_acl_layout<S: Storage + ?Sized>(
     storage: &S,
     plan: &ProvisionPlan,
     acl_layout: AclLayout,
 ) -> Result<ProvisionOutcome, PodError> {
     let pod_root = pod_root_url(&plan.pod_base, &plan.pubkey);
-
-    // Decide and record the layout first: a crash after this point leaves a
-    // JsonLd pod without a card (repaired by repeating), never a Legacy WebID
-    // pointing at nothing.
-    let layout = match profile_layout(storage, "").await? {
-        Layout::JsonLd => Layout::JsonLd,
-        Layout::Legacy => {
-            let pre_existing =
-                storage.exists(LEGACY_CARD_PATH).await? || storage.exists(JSONLD_CARD_PATH).await?;
-            if pre_existing {
-                Layout::Legacy
-            } else {
-                record_layout(storage, "", Layout::JsonLd).await?
-            }
-        }
+    let disposition = disposition(storage).await?;
+    let layout = match disposition {
+        Disposition::Legacy => Layout::Legacy,
+        Disposition::Complete | Disposition::Provision => Layout::JsonLd,
     };
     let webid = webid_url_for(&plan.pod_base, &plan.pubkey, layout);
+    let profile_acl_key = acl_advertised_key("/profile/", acl_layout);
+
+    if disposition == Disposition::Complete {
+        return Ok(ProvisionOutcome {
+            webid,
+            layout,
+            pod_root,
+            containers_created: Vec::new(),
+            quota_bytes: plan.quota_bytes,
+            public_type_index: PUBLIC_TYPE_INDEX_PATH.to_string(),
+            private_type_index: PRIVATE_TYPE_INDEX_PATH.to_string(),
+            public_type_index_acl: PUBLIC_TYPE_INDEX_ACL_PATH.to_string(),
+            profile_acl: profile_acl_key,
+        });
+    }
+
+    // Record first: a crash after this point leaves a JSON-LD pod marked
+    // interrupted (repeating the call finishes it), never a Legacy WebID
+    // pointing at nothing.
+    if disposition == Disposition::Provision {
+        begin_layout_record(storage, "").await?;
+    }
 
     // Ensure the pod root + default containers exist.
     let mut all_containers: Vec<String> = plan.containers.to_vec();
@@ -392,9 +472,19 @@ pub async fn provision_pod_with_acl_layout<S: Storage + ?Sized>(
     // Write root ACL if supplied.
     if let Some(acl) = &plan.root_acl {
         let body = serde_json::to_vec(acl)?;
-        storage
-            .put("/.acl", Bytes::from(body), "application/ld+json")
+        if layout == Layout::Legacy {
+            storage
+                .put("/.acl", Bytes::from(body), "application/ld+json")
+                .await?;
+        } else {
+            put_if_absent(
+                storage,
+                "/.acl",
+                String::from_utf8_lossy(&body).into_owned(),
+                "application/ld+json",
+            )
             .await?;
+        }
     }
 
     // -------------------------------------------------------------------
@@ -413,7 +503,6 @@ pub async fn provision_pod_with_acl_layout<S: Storage + ?Sized>(
     // creating: a pre-existing (Legacy) pod is left alone, because a public
     // `acl:default` here would widen read access that its own ACL tree (or a
     // stricter ancestor) deliberately restricts.
-    let profile_acl_key = acl_advertised_key("/profile/", acl_layout);
     if layout == Layout::JsonLd {
         let profile_target = if profile_acl_key == "/profile/.acl" {
             "./"
@@ -433,6 +522,7 @@ pub async fn provision_pod_with_acl_layout<S: Storage + ?Sized>(
     let card = match layout {
         Layout::JsonLd => generate_webid_jsonld_string(
             &plan.pubkey,
+            Some(&plan.pubkey),
             plan.display_name.as_deref(),
             &plan.pod_base,
             None,
@@ -448,6 +538,10 @@ pub async fn provision_pod_with_acl_layout<S: Storage + ?Sized>(
         layout.card_content_type(),
     )
     .await?;
+
+    if disposition == Disposition::Provision {
+        complete_layout_record(storage, "").await?;
+    }
 
     Ok(ProvisionOutcome {
         webid,
@@ -878,7 +972,10 @@ mod tests {
     mod webid_layout {
         use super::*;
         use crate::storage::memory::MemoryBackend;
-        use crate::webid::{extract_nostr_pubkey, LAYOUT_RECORD_PATH};
+        use crate::webid::{
+            extract_nostr_pubkey, profile_layout, record_layout, JSONLD_CARD_PATH,
+            LAYOUT_RECORD_JSONLD_PROVISIONING, LAYOUT_RECORD_PATH, LEGACY_CARD_PATH,
+        };
         use serde_json::Value;
 
         fn plan() -> ProvisionPlan {
@@ -998,14 +1095,15 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(profile_layout(&new, "").await.unwrap(), Layout::JsonLd);
-            // Repeating provisioning repairs the missing card, as JsonLd.
-            let repaired = provision_pod(&new, &plan()).await.unwrap();
-            assert_eq!(repaired.layout, Layout::JsonLd);
-            assert!(new.exists(JSONLD_CARD_PATH).await.unwrap());
+            // Repeating provisioning on a finished pod writes nothing: the
+            // owner's deletion stands, and the layout is still JsonLd.
+            let again = provision_pod(&new, &plan()).await.unwrap();
+            assert_eq!(again.layout, Layout::JsonLd);
+            assert!(!new.exists(JSONLD_CARD_PATH).await.unwrap());
         }
 
         #[tokio::test]
-        async fn the_record_is_written_once_and_an_unrecognised_value_reads_as_legacy() {
+        async fn the_record_is_written_once() {
             let pod = MemoryBackend::new();
             assert_eq!(
                 record_layout(&pod, "", Layout::JsonLd).await.unwrap(),
@@ -1016,18 +1114,202 @@ mod tests {
                 record_layout(&pod, "", Layout::Legacy).await.unwrap(),
                 Layout::JsonLd
             );
-            let junk = MemoryBackend::new();
-            junk.put(
+        }
+
+        /// Every damaged form of the record is an error everywhere, and
+        /// provisioning writes nothing on top of it.
+        #[tokio::test]
+        async fn a_damaged_record_is_an_error_never_legacy() {
+            let forms: [&[u8]; 9] = [
+                b"",
+                b"json-ld\n",
+                b"jsonld\0",
+                b"\xEF\xBB\xBFjsonld\n",
+                b"jsonld\r\n",
+                b"jsonld\n\n",
+                b"JSONLD\n",
+                b"jsonld\nprovisioning\nextra",
+                b"\xff\xfe",
+            ];
+            for junk in forms {
+                let pod = MemoryBackend::new();
+                pod.put(
+                    LAYOUT_RECORD_PATH,
+                    Bytes::copy_from_slice(junk),
+                    "text/plain",
+                )
+                .await
+                .unwrap();
+                // A card beside it must not change the answer.
+                pod.put(
+                    JSONLD_CARD_PATH,
+                    Bytes::from_static(b"{}"),
+                    "application/ld+json",
+                )
+                .await
+                .unwrap();
+                assert!(profile_layout(&pod, "").await.is_err(), "{junk:?}");
+                assert!(record_layout(&pod, "", Layout::JsonLd).await.is_err());
+                assert!(provision_pod(&pod, &plan()).await.is_err(), "{junk:?}");
+                assert!(planned_webid(&pod, &plan()).await.is_err());
+                assert!(
+                    !pod.exists(LEGACY_CARD_PATH).await.unwrap(),
+                    "no legacy card is written over a damaged record: {junk:?}"
+                );
+                let (body, _) = pod.get(LAYOUT_RECORD_PATH).await.unwrap();
+                assert_eq!(&body[..], junk, "the record is left for the operator");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_accepted_record_spellings_are_exact() {
+            for ok in [
+                &b"jsonld"[..],
+                b"jsonld\n",
+                b"jsonld\nprovisioning",
+                b"jsonld\nprovisioning\n",
+            ] {
+                let pod = MemoryBackend::new();
+                pod.put(LAYOUT_RECORD_PATH, Bytes::copy_from_slice(ok), "text/plain")
+                    .await
+                    .unwrap();
+                assert_eq!(profile_layout(&pod, "").await.unwrap(), Layout::JsonLd);
+            }
+        }
+
+        /// The reviewer's H1 sequence: a pod from before the record, whose
+        /// owner deletes `profile/card`, then provisioning repeated.
+        #[tokio::test]
+        async fn a_legacy_pod_whose_card_was_deleted_keeps_its_webid() {
+            let pod = MemoryBackend::new();
+            pod.put(
+                LEGACY_CARD_PATH,
+                Bytes::from_static(b"<html/>"),
+                "text/html",
+            )
+            .await
+            .unwrap();
+            pod.put("/private/diary.txt", Bytes::from_static(b"x"), "text/plain")
+                .await
+                .unwrap();
+            pod.put("/.meta", Bytes::from_static(b"{}"), "application/ld+json")
+                .await
+                .unwrap();
+            let first = provision_pod(&pod, &plan()).await.unwrap();
+            assert_eq!(first.layout, Layout::Legacy);
+
+            pod.delete(LEGACY_CARD_PATH).await.unwrap();
+            let again = provision_pod(&pod, &plan()).await.unwrap();
+            assert_eq!(again.layout, Layout::Legacy);
+            assert_eq!(again.webid, "https://pod.example/pods/ab01/profile/card#me");
+            assert!(
+                !pod.exists(LAYOUT_RECORD_PATH).await.unwrap(),
+                "no record appears"
+            );
+            assert!(
+                !pod.exists("/profile.acl").await.unwrap(),
+                "no profile ACL appears"
+            );
+            assert!(!pod.exists(JSONLD_CARD_PATH).await.unwrap());
+            assert_eq!(profile_layout(&pod, "").await.unwrap(), Layout::Legacy);
+        }
+
+        #[tokio::test]
+        async fn a_non_empty_store_without_any_card_is_legacy_too() {
+            let pod = MemoryBackend::new();
+            pod.put("/notes/a.txt", Bytes::from_static(b"x"), "text/plain")
+                .await
+                .unwrap();
+            let out = provision_pod(&pod, &plan()).await.unwrap();
+            assert_eq!(out.layout, Layout::Legacy);
+            assert!(!pod.exists(LAYOUT_RECORD_PATH).await.unwrap());
+        }
+
+        #[tokio::test]
+        async fn repeating_provisioning_does_not_restore_what_the_owner_deleted() {
+            let pod = MemoryBackend::new();
+            provision_pod(&pod, &plan()).await.unwrap();
+            let (rec, _) = pod.get(LAYOUT_RECORD_PATH).await.unwrap();
+            assert_eq!(
+                &rec[..],
+                b"jsonld\n",
+                "provisioning ends in the complete state"
+            );
+            for gone in ["/profile.acl", "/settings/publicTypeIndex.jsonld.acl"] {
+                pod.delete(gone).await.unwrap();
+            }
+            let again = provision_pod(&pod, &plan()).await.unwrap();
+            assert!(again.containers_created.is_empty());
+            for gone in ["/profile.acl", "/settings/publicTypeIndex.jsonld.acl"] {
+                assert!(!pod.exists(gone).await.unwrap(), "{gone} came back");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_interrupted_first_provisioning_is_completed_by_a_repeat() {
+            let pod = MemoryBackend::new();
+            // A crash right after the record: nothing else exists.
+            pod.put(
                 LAYOUT_RECORD_PATH,
-                Bytes::from_static(b"\xff\xfe"),
+                Bytes::from_static(LAYOUT_RECORD_JSONLD_PROVISIONING.as_bytes()),
                 "text/plain",
             )
             .await
             .unwrap();
-            assert_eq!(profile_layout(&junk, "").await.unwrap(), Layout::Legacy);
+            // ...and one document the owner already edited.
+            pod.put(
+                PREFS_PATH,
+                Bytes::from_static(b"{\"mine\":1}"),
+                "application/ld+json",
+            )
+            .await
+            .unwrap();
+            let out = provision_pod(&pod, &plan()).await.unwrap();
+            assert_eq!(out.layout, Layout::JsonLd);
+            for path in [JSONLD_CARD_PATH, "/profile.acl", PUBLIC_TYPE_INDEX_PATH] {
+                assert!(pod.exists(path).await.unwrap(), "{path} not completed");
+            }
+            assert_eq!(&pod.get(PREFS_PATH).await.unwrap().0[..], b"{\"mine\":1}");
+            let (rec, _) = pod.get(LAYOUT_RECORD_PATH).await.unwrap();
+            assert_eq!(&rec[..], b"jsonld\n", "marked complete");
+        }
+
+        #[tokio::test]
+        async fn a_new_pods_root_acl_built_from_planned_webid_names_the_jsonld_card() {
+            let pod = MemoryBackend::new();
+            let webid = planned_webid(&pod, &plan()).await.unwrap();
             assert_eq!(
-                record_layout(&junk, "", Layout::JsonLd).await.unwrap(),
-                Layout::Legacy
+                webid,
+                "https://pod.example/pods/ab01/profile/card.jsonld#me"
+            );
+            let mut p = plan();
+            p.root_acl = Some(
+                serde_json::from_value(serde_json::json!({
+                    "@graph": [{
+                        "@id": "#owner",
+                        "acl:agent": { "@id": webid },
+                        "acl:accessTo": { "@id": "/" },
+                        "acl:mode": [{ "@id": "acl:Read" }]
+                    }]
+                }))
+                .unwrap(),
+            );
+            let out = provision_pod(&pod, &p).await.unwrap();
+            assert_eq!(out.webid, webid);
+            let (body, _) = pod.get("/.acl").await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("profile/card.jsonld#me"));
+            // A pod that existed before keeps planning the legacy WebID.
+            let old = MemoryBackend::new();
+            old.put(
+                LEGACY_CARD_PATH,
+                Bytes::from_static(b"<html/>"),
+                "text/html",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                planned_webid(&old, &plan()).await.unwrap(),
+                "https://pod.example/pods/ab01/profile/card#me"
             );
         }
 

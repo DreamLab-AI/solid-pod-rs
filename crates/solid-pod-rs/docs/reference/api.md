@@ -540,14 +540,21 @@ pub fn validate_webid_html(data: &[u8]) -> Result<(), String>;
 `solid:privateTypeIndex`, `solid:publicTypeIndex`, and `schema:identifier`
 (= `did:nostr:{pubkey}`). Its output is unchanged and it is not deprecated.
 
-`generate_webid_jsonld(pubkey, name, pod_base, oidc_issuer) -> serde_json::Value`
+`generate_webid_jsonld(pod_segment, proved_key, name, pod_base, oidc_issuer) -> serde_json::Value`
 (and `generate_webid_jsonld_string`) emits the current JSS shape: plain JSON-LD
-for `profile/card.jsonld`, WebID `…/profile/card.jsonld#me`, with
-`"owl:sameAs": {"@id": "did:nostr:{pubkey}"}`, the JSS context, `storage`,
-`inbox`, `preferencesFile` and the two type indexes (the `.jsonld` files
-provisioning creates). `Layout`, `webid_url_for`, `profile_layout` and
-`record_layout` choose between the two: a pod's layout is recorded once in the
-server-owned `/.webid-layout` record, and a missing record means `Legacy`.
+for `profile/card.jsonld`, WebID `…/profile/card.jsonld#me`, with the JSS
+context, `storage`, `inbox`, `preferencesFile` and the two type indexes (the
+`.jsonld` files provisioning creates). `pod_segment` only names the pod in the
+URLs. The DID link (`"owl:sameAs": {"@id": "did:nostr:{key}"}`) and the
+`feb<key>` verification method are written **only** when `proved_key` is
+`Some`, so a pod name can never become a DID. `Layout`, `webid_url_for`,
+`profile_layout` and `record_layout` choose between the two layouts: a pod's
+layout is recorded once in the server-owned `/.webid-layout` record, and only an
+**absent** record means `Legacy`; a record that exists but is not exactly
+`jsonld` (one optional trailing newline; or the interrupted-provisioning form
+`jsonld\nprovisioning`) is an error (`PodError::Backend`; the server answers 503).
+`provision::planned_webid(storage, plan)` returns the WebID `provision_pod` will
+give a pod: build `ProvisionPlan::root_acl` from it, not from `webid_url`.
 `validate_webid_jsonld` checks a plain JSON-LD profile (UTF-8, at most 64 KiB,
 a JSON object).
 

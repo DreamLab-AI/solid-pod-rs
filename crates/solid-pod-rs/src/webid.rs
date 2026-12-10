@@ -45,9 +45,17 @@ pub const JSONLD_CARD_PATH: &str = "/profile/card.jsonld";
 /// Storage path of the legacy HTML profile card in a pod-scoped view.
 pub const LEGACY_CARD_PATH: &str = "/profile/card";
 
-/// The only value ever written to the layout record. A pod with no record is
-/// [`Layout::Legacy`], so that layout is never written.
+/// Layout record of a JSON-LD pod whose provisioning is complete. This is also
+/// exactly what an operator writes by hand when importing a JSS data tree.
+/// A pod with no record is [`Layout::Legacy`], so that layout is never written.
 pub const LAYOUT_RECORD_JSONLD: &str = "jsonld\n";
+
+/// Layout record of a JSON-LD pod whose provisioning has started but not
+/// finished. [`provision_pod`](crate::provision::provision_pod) writes it
+/// before anything else and replaces it with [`LAYOUT_RECORD_JSONLD`] as its
+/// last step, so a repeat call can tell "interrupted, finish the job" from
+/// "complete, write nothing" (an owner may have deleted documents on purpose).
+pub const LAYOUT_RECORD_JSONLD_PROVISIONING: &str = "jsonld\nprovisioning\n";
 
 /// Which profile shape (and therefore which WebID) a pod uses.
 ///
@@ -94,21 +102,74 @@ impl Layout {
         }
     }
 
-    /// Read a layout record. Anything other than the exact `jsonld` token
-    /// (after trimming white space) is [`Layout::Legacy`]: an unreadable or
-    /// unrecognised record can never move a WebID.
+    /// Read a layout record. `None` means the bytes are not a recognised
+    /// record; see [`LayoutRecord::parse`] for the exact accepted forms.
     ///
     /// ```
     /// use solid_pod_rs::webid::Layout;
-    /// assert_eq!(Layout::from_record(b"jsonld\n"), Layout::JsonLd);
-    /// assert_eq!(Layout::from_record(b"JSONLD"), Layout::Legacy);
-    /// assert_eq!(Layout::from_record(b""), Layout::Legacy);
+    /// assert_eq!(Layout::from_record(b"jsonld\n"), Some(Layout::JsonLd));
+    /// assert_eq!(Layout::from_record(b"JSONLD"), None);
+    /// assert_eq!(Layout::from_record(b""), None);
     /// ```
-    pub fn from_record(bytes: &[u8]) -> Layout {
-        match std::str::from_utf8(bytes).map(str::trim) {
-            Ok("jsonld") => Layout::JsonLd,
-            _ => Layout::Legacy,
+    pub fn from_record(bytes: &[u8]) -> Option<Layout> {
+        LayoutRecord::parse(bytes).map(LayoutRecord::layout)
+    }
+}
+
+/// A parsed layout record: the layout plus whether the provisioning that wrote
+/// it finished.
+///
+/// # Examples
+///
+/// ```
+/// use solid_pod_rs::webid::{Layout, LayoutRecord};
+///
+/// let done = LayoutRecord::parse(b"jsonld\n").unwrap();
+/// assert_eq!(done, LayoutRecord::JsonLd);
+/// assert_eq!(done.layout(), Layout::JsonLd);
+/// assert!(!done.is_interrupted());
+///
+/// let part = LayoutRecord::parse(b"jsonld\nprovisioning\n").unwrap();
+/// assert!(part.is_interrupted());
+///
+/// // Exact match only: no BOM, no CR, no other text, no empty record.
+/// for bad in [&b""[..], b"json-ld\n", b"jsonld\0", b"\xEF\xBB\xBFjsonld\n", b"jsonld\r\n", b"jsonld\n\n"] {
+///     assert_eq!(LayoutRecord::parse(bad), None);
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutRecord {
+    /// `jsonld`: a JSON-LD pod, provisioning complete.
+    JsonLd,
+    /// `jsonld` then `provisioning`: a JSON-LD pod whose first provisioning
+    /// was interrupted and may be resumed.
+    JsonLdProvisioning,
+}
+
+impl LayoutRecord {
+    /// Parse a record **exactly**. One optional trailing `\n` is allowed and
+    /// nothing else: the accepted bodies are `jsonld`, `jsonld\n`,
+    /// `jsonld\nprovisioning` and `jsonld\nprovisioning\n`. Anything else
+    /// (empty, a byte-order mark, a NUL, different spelling or case, `\r\n`,
+    /// non-UTF-8) is `None`, which readers must treat as a damaged record and
+    /// refuse, never as [`Layout::Legacy`].
+    pub fn parse(bytes: &[u8]) -> Option<LayoutRecord> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        match text.strip_suffix('\n').unwrap_or(text) {
+            "jsonld" => Some(LayoutRecord::JsonLd),
+            "jsonld\nprovisioning" => Some(LayoutRecord::JsonLdProvisioning),
+            _ => None,
         }
+    }
+
+    /// The layout the record fixes.
+    pub fn layout(self) -> Layout {
+        Layout::JsonLd
+    }
+
+    /// `true` when the first provisioning of the pod did not finish.
+    pub fn is_interrupted(self) -> bool {
+        self == LayoutRecord::JsonLdProvisioning
     }
 }
 
@@ -396,19 +457,27 @@ fn jsonld_context() -> Value {
 /// Build a plain JSON-LD WebID profile card, the shape current JSS writes at
 /// `profile/card.jsonld` (WebID `…/profile/card.jsonld#me`).
 ///
-/// Compared with JSS `generateProfileJsonLd` it adds:
+/// `pod_segment` names the pod in the URLs (`{pod_base}/pods/{pod_segment}/`);
+/// it is **never** turned into a key. `proved_key` is the x-only hex key the
+/// caller has shown control of (a NIP-98 signature over this request, or the
+/// key an embedder owns the pod for). Only `Some` writes the DID link and key
+/// material, so a pod name can never flow into a `did:nostr`:
 ///
-/// * `"owl:sameAs": {"@id": "did:nostr:<pubkey>"}`, the link JSS's own
-///   `did:nostr` back-link check reads (raw top-level key, no context
-///   processing), so JSS accepts these cards; and
-/// * the `feb<pubkey>` `Multikey` verification method, unchanged from the
-///   legacy generator (ADR-124 D-2): it is the encoding the NIP-98 elevation
-///   path matches. JSS decodes only `fe70102…`, so its key-based route does not
-///   fire for this method; the `owl:sameAs` route does.
+/// * `"owl:sameAs": {"@id": "did:nostr:<key>"}`, the link JSS's own `did:nostr`
+///   back-link check reads (raw top-level key, no context processing), so JSS
+///   accepts these cards; and
+/// * the `feb<key>` `Multikey` verification method, with `authentication` and
+///   `assertionMethod`, unchanged from the legacy generator (ADR-124 D-2): it
+///   is the encoding the NIP-98 elevation path matches. JSS decodes only
+///   `fe70102…`, so its key-based route does not fire for this method; the
+///   `owl:sameAs` route does.
 ///
-/// It drops two members the legacy generator wrote, `schema:identifier`
-/// (replaced by `owl:sameAs`) and `solid:account` (JSS writes `storage`):
-/// a repository-wide search found no reader of either.
+/// With `None` the card carries no DID link and no key material at all.
+///
+/// Compared with JSS `generateProfileJsonLd` it adds those two; it drops two
+/// members the legacy generator wrote, `schema:identifier` (replaced by
+/// `owl:sameAs`) and `solid:account` (JSS writes `storage`): a repository-wide
+/// search found no reader of either.
 ///
 /// The type-index and preferences links name the `.jsonld` files that
 /// [`provision_pod`](crate::provision::provision_pod) creates.
@@ -418,30 +487,34 @@ fn jsonld_context() -> Value {
 /// ```
 /// use solid_pod_rs::webid::generate_webid_jsonld;
 ///
+/// let key = "ab".repeat(32);
 /// let card = generate_webid_jsonld(
-///     "ab",
+///     &key,
+///     Some(&key),
 ///     Some("Alice"),
 ///     "https://pods.example.org",
 ///     Some("https://op.example.org"),
 /// );
-/// assert_eq!(card["@id"], "https://pods.example.org/pods/ab/profile/card.jsonld#me");
-/// assert_eq!(card["owl:sameAs"]["@id"], "did:nostr:ab");
+/// assert_eq!(card["owl:sameAs"]["@id"], format!("did:nostr:{key}"));
 /// assert_eq!(card["oidcIssuer"], "https://op.example.org");
+///
+/// // A pod named `alice` with no proved key asserts no identity at all.
+/// let anon = generate_webid_jsonld("alice", None, None, "https://pods.example.org", None);
+/// assert_eq!(anon["@id"], "https://pods.example.org/pods/alice/profile/card.jsonld#me");
+/// assert!(anon.get("owl:sameAs").is_none());
+/// assert!(anon.get("verificationMethod").is_none());
 /// ```
 pub fn generate_webid_jsonld(
-    pubkey: &str,
+    pod_segment: &str,
+    proved_key: Option<&str>,
     name: Option<&str>,
     pod_base: &str,
     oidc_issuer: Option<&str>,
 ) -> Value {
-    let pod_url = pod_root_url(pod_base, pubkey);
-    let webid = webid_jsonld_url(pod_base, pubkey);
-    let doc_url = webid_jsonld_document_url(pod_base, pubkey);
+    let pod_url = pod_root_url(pod_base, pod_segment);
+    let webid = webid_jsonld_url(pod_base, pod_segment);
+    let doc_url = webid_jsonld_document_url(pod_base, pod_segment);
     let key_id = format!("{doc_url}#nostr-key");
-
-    // `feb<hex>` stays the WebID-side encoding; see the rationale in
-    // `generate_webid_html_with_issuer_legacy` (ADR-124 D-2).
-    let pubkey_multibase = format!("feb{pubkey}");
 
     let mut body = Map::new();
     body.insert("@context".into(), jsonld_context());
@@ -451,10 +524,12 @@ pub fn generate_webid_jsonld(
     body.insert("isPrimaryTopicOf".into(), json!(""));
     body.insert("mainEntityOfPage".into(), json!(""));
     body.insert("controller".into(), json!(&webid));
-    body.insert(
-        "owl:sameAs".into(),
-        json!({ "@id": format!("did:nostr:{pubkey}") }),
-    );
+    if let Some(key) = proved_key {
+        body.insert(
+            "owl:sameAs".into(),
+            json!({ "@id": format!("did:nostr:{key}") }),
+        );
+    }
     body.insert("inbox".into(), json!(format!("{pod_url}inbox/")));
     body.insert("storage".into(), json!(&pod_url));
     body.insert(
@@ -480,17 +555,21 @@ pub fn generate_webid_jsonld(
             }]),
         );
     }
-    body.insert(
-        "verificationMethod".into(),
-        json!([{
-            "@id": &key_id,
-            "@type": "Multikey",
-            "controller": &webid,
-            "publicKeyMultibase": &pubkey_multibase
-        }]),
-    );
-    body.insert("authentication".into(), json!([&key_id]));
-    body.insert("assertionMethod".into(), json!([&key_id]));
+    if let Some(key) = proved_key {
+        // `feb<hex>` stays the WebID-side encoding; see the rationale in
+        // `generate_webid_html_with_issuer_legacy` (ADR-124 D-2).
+        body.insert(
+            "verificationMethod".into(),
+            json!([{
+                "@id": &key_id,
+                "@type": "Multikey",
+                "controller": &webid,
+                "publicKeyMultibase": format!("feb{key}")
+            }]),
+        );
+        body.insert("authentication".into(), json!([&key_id]));
+        body.insert("assertionMethod".into(), json!([&key_id]));
+    }
     Value::Object(body)
 }
 
@@ -500,17 +579,24 @@ pub fn generate_webid_jsonld(
 ///
 /// ```
 /// use solid_pod_rs::webid::generate_webid_jsonld_string;
-/// let text = generate_webid_jsonld_string("ab", None, "https://pods.example.org", None);
+/// let text = generate_webid_jsonld_string("ab", Some("ab"), None, "https://pods.example.org", None);
 /// assert!(text.starts_with("{\n  \""));
 /// ```
 pub fn generate_webid_jsonld_string(
-    pubkey: &str,
+    pod_segment: &str,
+    proved_key: Option<&str>,
     name: Option<&str>,
     pod_base: &str,
     oidc_issuer: Option<&str>,
 ) -> String {
-    serde_json::to_string_pretty(&generate_webid_jsonld(pubkey, name, pod_base, oidc_issuer))
-        .expect("serde_json::Value always serialises")
+    serde_json::to_string_pretty(&generate_webid_jsonld(
+        pod_segment,
+        proved_key,
+        name,
+        pod_base,
+        oidc_issuer,
+    ))
+    .expect("serde_json::Value always serialises")
 }
 
 /// Parse a WebID profile in either shape: a plain JSON-LD document (first
@@ -657,7 +743,7 @@ pub fn extract_cid_openid_provider(data: &[u8]) -> Result<Option<String>, String
 ///
 /// ```
 /// use solid_pod_rs::webid::{generate_webid_jsonld_string, validate_webid_jsonld};
-/// let card = generate_webid_jsonld_string("ab", None, "https://pods.example.org", None);
+/// let card = generate_webid_jsonld_string("ab", Some("ab"), None, "https://pods.example.org", None);
 /// assert!(validate_webid_jsonld(card.as_bytes()).is_ok());
 /// assert!(validate_webid_jsonld(b"[]").is_err());
 /// assert!(validate_webid_jsonld(b"not json").is_err());
@@ -691,54 +777,134 @@ pub fn validate_webid_html(data: &[u8]) -> Result<(), String> {
 
 // ─── Recorded layout ───────────────────────────────────────────────────────
 
-/// Read a pod's recorded [`Layout`] from a storage view.
+/// Read a pod's layout record from a storage view: `None` when there is no
+/// record (the pod is [`Layout::Legacy`]).
 ///
 /// `pod_prefix` is `""` for a pod-scoped storage view (the record is at
 /// `/.webid-layout`) or `"/name"` for a global storage that holds the pod
-/// under `/name/`. A missing record is [`Layout::Legacy`] for ever: the layout
-/// is never inferred from whether `card` or `card.jsonld` exists, so a legacy
-/// owner who later PUTs `card.jsonld` keeps their WebID, and deleting
-/// `card.jsonld` from a JSON-LD pod does not move it.
+/// under `/name/`.
 ///
 /// # Errors
 ///
-/// A storage error other than not-found is returned rather than read as
-/// Legacy: a transient failure must not report a JSON-LD pod's WebID as
-/// `card#me`.
+/// A storage error other than not-found is returned, and so is a record that
+/// exists but is not exactly one of the forms [`LayoutRecord::parse`]
+/// accepts. A damaged record is never read as Legacy: that would silently
+/// move a JSON-LD pod's WebID.
+#[cfg(feature = "tokio-runtime")]
+pub async fn read_layout_record<S: crate::storage::Storage + ?Sized>(
+    storage: &S,
+    pod_prefix: &str,
+) -> Result<Option<LayoutRecord>, crate::error::PodError> {
+    let key = layout_record_key(pod_prefix);
+    match storage.get(&key).await {
+        Ok((body, _)) => LayoutRecord::parse(&body).map(Some).ok_or_else(|| {
+            crate::error::PodError::Backend(format!(
+                "damaged WebID layout record at {key}: expected `jsonld`, refusing to guess"
+            ))
+        }),
+        Err(crate::error::PodError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(feature = "tokio-runtime")]
+fn layout_record_key(pod_prefix: &str) -> String {
+    format!("{}{LAYOUT_RECORD_PATH}", pod_prefix.trim_end_matches('/'))
+}
+
+/// Read a pod's recorded [`Layout`] from a storage view.
+///
+/// Only an **absent** record is [`Layout::Legacy`], for ever: the layout is
+/// never inferred from whether `card` or `card.jsonld` exists, so a legacy
+/// owner who later PUTs `card.jsonld` keeps their WebID, and deleting
+/// `card.jsonld` from a JSON-LD pod does not move it. See
+/// [`read_layout_record`] for `pod_prefix`.
+///
+/// # Errors
+///
+/// A storage error other than not-found, or a damaged record, is returned
+/// rather than read as Legacy: neither may report a JSON-LD pod's WebID as
+/// `card#me`. HTTP handlers answer 503.
 #[cfg(feature = "tokio-runtime")]
 pub async fn profile_layout<S: crate::storage::Storage + ?Sized>(
     storage: &S,
     pod_prefix: &str,
 ) -> Result<Layout, crate::error::PodError> {
-    let key = format!("{}{LAYOUT_RECORD_PATH}", pod_prefix.trim_end_matches('/'));
-    match storage.get(&key).await {
-        Ok((body, _)) => Ok(Layout::from_record(&body)),
-        Err(crate::error::PodError::NotFound(_)) => Ok(Layout::Legacy),
-        Err(e) => Err(e),
+    Ok(read_layout_record(storage, pod_prefix)
+        .await?
+        .map_or(Layout::Legacy, LayoutRecord::layout))
+}
+
+/// Write the layout record of a pod that has none, in the *interrupted* state
+/// ([`LAYOUT_RECORD_JSONLD_PROVISIONING`]). Returns the state now in force: an
+/// existing record is returned untouched and never overwritten.
+///
+/// # Errors
+///
+/// As [`read_layout_record`]: a damaged record is an error.
+#[cfg(feature = "tokio-runtime")]
+pub async fn begin_layout_record<S: crate::storage::Storage + ?Sized>(
+    storage: &S,
+    pod_prefix: &str,
+) -> Result<LayoutRecord, crate::error::PodError> {
+    if let Some(existing) = read_layout_record(storage, pod_prefix).await? {
+        return Ok(existing);
+    }
+    storage
+        .put(
+            &layout_record_key(pod_prefix),
+            bytes::Bytes::from_static(LAYOUT_RECORD_JSONLD_PROVISIONING.as_bytes()),
+            "text/plain",
+        )
+        .await?;
+    Ok(LayoutRecord::JsonLdProvisioning)
+}
+
+/// Mark a pod's provisioning complete: rewrite an interrupted record as
+/// [`LAYOUT_RECORD_JSONLD`]. A complete record is left alone; a missing or
+/// damaged one is an error (completion without a beginning is a bug).
+#[cfg(feature = "tokio-runtime")]
+pub async fn complete_layout_record<S: crate::storage::Storage + ?Sized>(
+    storage: &S,
+    pod_prefix: &str,
+) -> Result<(), crate::error::PodError> {
+    match read_layout_record(storage, pod_prefix).await? {
+        Some(LayoutRecord::JsonLd) => Ok(()),
+        Some(LayoutRecord::JsonLdProvisioning) => {
+            storage
+                .put(
+                    &layout_record_key(pod_prefix),
+                    bytes::Bytes::from_static(LAYOUT_RECORD_JSONLD.as_bytes()),
+                    "text/plain",
+                )
+                .await?;
+            Ok(())
+        }
+        None => Err(crate::error::PodError::NotFound(layout_record_key(
+            pod_prefix,
+        ))),
     }
 }
 
-/// Record a pod's [`Layout`] **once**. Returns the layout now in force: the
-/// existing record if there is one (it is never overwritten), otherwise
-/// `layout` after writing it. Recording [`Layout::Legacy`] writes nothing,
-/// because a missing record already means Legacy.
-///
-/// Callers hold the pod's creation lock; two racing first writes both write
-/// the same value.
+/// Record a complete JSON-LD layout for a pod that has no record. Used by
+/// embedders and tests that create a JSON-LD pod without
+/// [`provision_pod`](crate::provision::provision_pod). Returns the layout now
+/// in force; an existing record is never overwritten.
 #[cfg(feature = "tokio-runtime")]
 pub async fn record_layout<S: crate::storage::Storage + ?Sized>(
     storage: &S,
     pod_prefix: &str,
     layout: Layout,
 ) -> Result<Layout, crate::error::PodError> {
-    let existing = profile_layout(storage, pod_prefix).await?;
-    let key = format!("{}{LAYOUT_RECORD_PATH}", pod_prefix.trim_end_matches('/'));
-    if existing == Layout::JsonLd || layout == Layout::Legacy || storage.exists(&key).await? {
-        return Ok(existing);
+    if let Some(existing) = read_layout_record(storage, pod_prefix).await? {
+        return Ok(existing.layout());
+    }
+    if layout == Layout::Legacy {
+        return Ok(Layout::Legacy);
     }
     storage
         .put(
-            &key,
+            &layout_record_key(pod_prefix),
             bytes::Bytes::from_static(LAYOUT_RECORD_JSONLD.as_bytes()),
             "text/plain",
         )
@@ -952,6 +1118,7 @@ mod tests {
     fn jsonld_card_matches_the_jss_shape() {
         let card = generate_webid_jsonld(
             "ab01",
+            Some("ab01"),
             Some("Alice"),
             "https://pods.example.org/",
             Some("https://op.example.org"),
@@ -1033,7 +1200,7 @@ mod tests {
 
     #[test]
     fn jsonld_card_without_an_issuer_omits_oidc_members() {
-        let card = generate_webid_jsonld("ab", None, "https://p.example.org", None);
+        let card = generate_webid_jsonld("ab", Some("ab"), None, "https://p.example.org", None);
         assert!(card.get("oidcIssuer").is_none());
         assert!(card.get("service").is_none());
         assert_eq!(card["foaf:name"], "Solid Pod User");
@@ -1042,7 +1209,7 @@ mod tests {
     #[test]
     fn jss_back_link_check_accepts_the_jsonld_card_and_rejects_the_legacy_page() {
         let pk = "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-        let card = generate_webid_jsonld(pk, None, "https://p.example.org", None);
+        let card = generate_webid_jsonld(pk, Some(pk), None, "https://p.example.org", None);
         assert!(jss_check_same_as_link(&card, pk));
         assert!(jss_check_same_as_link(&card, &pk.to_uppercase()));
         assert!(!jss_check_same_as_link(&card, "00"));
@@ -1057,14 +1224,21 @@ mod tests {
         // `auth/nip98.rs::try_elevate` searches the profile text for
         // `feb<hex>` (ADR-124 D-2/D-3); the plain JSON-LD body must carry it.
         let pk = "ab".repeat(32);
-        let text = generate_webid_jsonld_string(&pk, None, "https://p.example.org", None);
+        let text =
+            generate_webid_jsonld_string(&pk, Some(&pk), None, "https://p.example.org", None);
         assert!(text.contains(&format!("\"publicKeyMultibase\": \"feb{pk}\"")));
     }
 
     #[test]
     fn parsers_accept_both_shapes() {
         let issuer = Some("https://op.example.org");
-        let jsonld = generate_webid_jsonld_string("ab", Some("A"), "https://p.example.org", issuer);
+        let jsonld = generate_webid_jsonld_string(
+            "ab",
+            Some("ab"),
+            Some("A"),
+            "https://p.example.org",
+            issuer,
+        );
         let html =
             generate_webid_html_with_issuer("ab", Some("A"), "https://p.example.org", issuer);
         for body in [jsonld.as_bytes(), html.as_bytes()] {
@@ -1133,22 +1307,36 @@ mod tests {
         );
     }
 
+    /// Golden bytes. The fixtures were produced by `origin/main`'s
+    /// `generate_webid_html` / `generate_webid_html_with_issuer` (before the
+    /// JSON-LD layout existed) for these exact inputs, so neither the old
+    /// unsuffixed helpers nor the new `_legacy` ones can drift unnoticed.
     #[test]
-    fn the_legacy_generator_output_is_unchanged() {
-        // Downstream live pods depend on the exact legacy shape.
-        let html = generate_webid_html_with_issuer("ab", Some("A"), "https://p.example.org", None);
+    fn the_legacy_generator_output_is_byte_identical_to_main() {
+        let pk = "ab".repeat(32);
+        let plain = include_str!("../tests/fixtures/webid/legacy-card-plain.html");
+        let issuer = include_str!("../tests/fixtures/webid/legacy-card-issuer.html");
+        let base = "https://pods.example.org";
+        assert_eq!(generate_webid_html(&pk, Some("Alice"), base), plain);
+        assert_eq!(generate_webid_html_legacy(&pk, Some("Alice"), base), plain);
         assert_eq!(
-            html,
-            generate_webid_html_with_issuer_legacy("ab", Some("A"), "https://p.example.org", None)
+            generate_webid_html_with_issuer(&pk, None, base, Some("https://op.example.org")),
+            issuer
         );
-        let body = json_ld_body(&html);
-        assert_eq!(body["@id"], "https://p.example.org/pods/ab/profile/card#me");
-        assert_eq!(body["schema:identifier"], "did:nostr:ab");
-        assert_eq!(body["solid:account"], "https://p.example.org/pods/ab/");
         assert_eq!(
-            body["solid:publicTypeIndex"],
-            "https://p.example.org/pods/ab/settings/publicTypeIndex"
+            generate_webid_html_with_issuer_legacy(&pk, None, base, Some("https://op.example.org")),
+            issuer
         );
+        assert_eq!(
+            webid_url(base, &pk),
+            format!("{base}/pods/{pk}/profile/card#me")
+        );
+        assert_eq!(
+            webid_document_url(base, &pk),
+            format!("{base}/pods/{pk}/profile/card")
+        );
+        let body = json_ld_body(plain);
+        assert_eq!(body["schema:identifier"], format!("did:nostr:{pk}"));
         assert!(body.get("owl:sameAs").is_none());
     }
 }

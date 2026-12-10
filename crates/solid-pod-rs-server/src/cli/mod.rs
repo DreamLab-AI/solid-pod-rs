@@ -338,11 +338,18 @@ fn resolve_pod_dir(root: &std::path::Path, name: &str) -> anyhow::Result<std::pa
         anyhow::bail!("{} is not a pod directory", dir.display());
     }
     // A pod made by this server has a card in either layout: `profile/card.jsonld`
-    // (current) or `profile/card` (pods created before the JSON-LD layout).
+    // (current) or `profile/card` (pods created before the JSON-LD layout). A
+    // creation that crashed before it wrote the card has the layout record
+    // (`.webid-layout`), which only this server writes, and is recognised too.
     let profile = dir.join("profile");
-    if !profile.join("card.jsonld").is_file() && !profile.join("card").is_file() {
+    let record = dir.join(solid_pod_rs::webid::LAYOUT_RECORD_NAME);
+    let record_is_file = std::fs::symlink_metadata(&record)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    if !profile.join("card.jsonld").is_file() && !profile.join("card").is_file() && !record_is_file
+    {
         anyhow::bail!(
-            "{} has no profile/card or profile/card.jsonld: not a pod created by this server",
+            "{} has no profile/card, profile/card.jsonld or layout record: not a pod created by this server",
             dir.display()
         );
     }

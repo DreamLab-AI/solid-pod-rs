@@ -176,3 +176,30 @@ async fn nip05_endpoint_ignores_a_card_jsonld_on_a_pod_with_no_recorded_layout()
     let json: serde_json::Value = test::call_and_read_body_json(&app, req).await;
     assert!(json["names"].as_object().unwrap().is_empty());
 }
+
+#[actix_web::test]
+async fn a_damaged_layout_record_answers_503_on_every_endpoint_that_reads_it() {
+    // Only an absent record is Legacy. A record that exists but is not exactly
+    // `jsonld` must not silently turn the pod's WebID into `card#me`.
+    for junk in [&b""[..], b"json-ld\n", b"\xEF\xBB\xBFjsonld\n", b"jsonld\0"] {
+        let storage = Arc::new(MemoryBackend::new());
+        for record in ["/alice/.webid-layout", "/.webid-layout"] {
+            storage
+                .put(record, Bytes::copy_from_slice(junk), "text/plain")
+                .await
+                .unwrap();
+        }
+        let app = test::init_service(build_app(AppState::new(storage))).await;
+        let did = format!("/.well-known/did/nostr/{SAMPLE_PUBKEY}.json");
+        for uri in [
+            "/.well-known/nostr.json?name=alice",
+            "/.well-known/nostr.json?name=_",
+            "/.well-known/webfinger?resource=acct:anon@localhost",
+            did.as_str(),
+        ] {
+            let req = test::TestRequest::get().uri(uri).to_request();
+            let status = test::call_service(&app, req).await.status().as_u16();
+            assert_eq!(status, 503, "{uri} with record {junk:?}");
+        }
+    }
+}

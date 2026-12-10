@@ -168,8 +168,13 @@ async fn provision_pod_keys_patches_the_plain_jsonld_card_of_a_jsonld_pod() {
     record_layout(store.as_ref(), "", Layout::JsonLd)
         .await
         .unwrap();
-    let card =
-        generate_webid_jsonld_string("seed-pubkey", Some("Alice"), "https://pod.example", None);
+    let card = generate_webid_jsonld_string(
+        "seed-pubkey",
+        None,
+        Some("Alice"),
+        "https://pod.example",
+        None,
+    );
     store
         .put(
             JSONLD_CARD_PATH,

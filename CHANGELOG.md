@@ -12,19 +12,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (JSS, v0.0.231) writes at `profile/card.jsonld`, WebID `…/profile/card.jsonld#me`. New builders `webid_jsonld_document_url`,
   `webid_jsonld_url`, `webid_legacy_document_url`, `webid_legacy_url`; generators `generate_webid_jsonld` (a `serde_json::Value`)
   and `generate_webid_jsonld_string`; `generate_webid_html_legacy` and `generate_webid_html_with_issuer_legacy`. The card
-  carries `"owl:sameAs": {"@id": "did:nostr:<pk>"}`, the link JSS's `did:nostr` back-link check reads, so JSS accepts
-  solid-pod-rs cards. Its verification method stays `feb<hex>` (ADR-124 D-2).
+  carries `"owl:sameAs": {"@id": "did:nostr:<key>"}`, the link JSS's `did:nostr` back-link check reads, so JSS accepts
+  solid-pod-rs cards. Its verification method stays `feb<hex>` (ADR-124 D-2). The generator takes the pod's URL segment
+  and the **proved key** as separate arguments (`generate_webid_jsonld(pod_segment, proved_key: Option<&str>, …)`): with
+  `None` the card carries no DID link, no verification method and no key material at all, so a pod name can never flow
+  into a `did:nostr`.
 - `webid::validate_webid_jsonld` (UTF-8, at most 64 KiB, a JSON object) and `MAX_PROFILE_BYTES`.
-- `webid::profile_layout` and `record_layout`: a pod's layout is recorded **once**, at provision time, in a server-owned
-  record (`/.webid-layout`, pod-relative) that no HTTP request to `solid-pod-rs-server` can write; a missing record means
-  Legacy for ever and file presence never decides it. The dotfile policy (`DotfileAllowlist::is_allowed`, `is_path_allowed`)
+- `webid::profile_layout`, `record_layout`, `read_layout_record`, `begin_layout_record`, `complete_layout_record` and
+  `LayoutRecord`: a pod's layout is recorded **once**, at provision time, in a server-owned record (`/.webid-layout`,
+  pod-relative) that no HTTP request to `solid-pod-rs-server` can write; a missing record means Legacy for ever and file
+  presence never decides it. Only an **absent** record is Legacy: a record that exists but is not exactly `jsonld`
+  (one optional trailing newline allowed; or the server's interrupted-provisioning form `jsonld`, newline,
+  `provisioning`) is an error. `profile_layout` returns `Err`, the server's WebFinger, `did:nostr`, NIP-05 and pod-creation
+  routes answer 503, and provisioning refuses to write anything over it. An empty file, `json-ld`, a BOM, a NUL or a
+  carriage return are all damaged. `Layout::from_record` now returns `Option<Layout>`. The dotfile policy (`DotfileAllowlist::is_allowed`, `is_path_allowed`)
   refuses the name whatever the operator's allow-list says, so a PUT, PATCH, DELETE, POST `Slug` or COPY cannot create,
   change, read or remove it, and the server's container listing and the library `export` walk never show it (a raw
   `Storage::list` does). The server refuses `git-receive-pack` altogether (ER-28); an embedder that mounts
   `solid_pod_rs_git::GitHttpService` itself with `updateInstead` writes the working tree directly and must refuse this name in
   its `with_push_guard` classifier. The record is not carried by a data-tree copy that skips dotfiles: such a pod reads as
   Legacy, which fails safe.
-- `provision::settings_seed`, `provision_pod_with_acl_layout`, `ProvisionOutcome::layout` and `ProvisionOutcome::profile_acl`.
+- `provision::settings_seed`, `provision_pod_with_acl_layout`, `ProvisionOutcome::layout` and `ProvisionOutcome::profile_acl`,
+  and `provision::planned_webid(storage, plan)`: the WebID `provision_pod` will give the pod. Build
+  `ProvisionPlan::root_acl` from it. `webid_url` (unchanged, legacy) would name `…/card#me` in the root ACL of a new pod whose
+  WebID is `…/card.jsonld#me`, and lock the owner out.
 - Provisioning writes `settings/prefs.jsonld` and a JSON-LD ACL for the public type index (JSS `generateOwnerAcl` shape), and,
   for a **new** (JSON-LD) pod only, a public-read ACL on the `profile/` container so the card can be read for WebID
   verification. A pre-existing pod's access rules are left alone: nothing is added to its `profile/`.
@@ -35,16 +46,50 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Breaking:** `provision_pod` and `POST /.pods` create a JSON-LD pod: `profile/card.jsonld` (`application/ld+json`) and
   a recorded layout, `ProvisionOutcome::webid` is `…/profile/card.jsonld#me` for a new pod, and the type-index ACL is
-  JSON-LD instead of Turtle. A store that already holds `profile/card` or `profile/card.jsonld` and has no record is a
-  pre-existing pod and stays Legacy (WebID `…/profile/card#me`).
-- **Breaking:** provisioning writes each document only when absent. It no longer replaces an existing card, type index or
-  type-index ACL on a repeat call, so a repeat repairs a half-provisioned pod without discarding an owner's edits.
-- `ProvisionOutcome` gains `layout` and `profile_acl` (construct it with the provisioning functions, not a literal).
+  JSON-LD instead of Turtle. "New" means the pod's store is **empty** (nothing at all under the pod, apart from what the
+  call itself writes). A non-empty store with no record is a pre-existing pod and stays Legacy (WebID
+  `…/profile/card#me`, nothing recorded, no public-read `profile/` ACL added), whether or not its `profile/card` is still
+  there: an owner who deletes the card does not move the WebID.
+- **Breaking:** provisioning is write-once. Each document is written only when absent (it no longer replaces an existing
+  card, type index or type-index ACL), and a pod whose record says its first provisioning finished is **left untouched** by
+  a repeat call, so a document or ACL the owner deleted stays deleted. Only an interrupted first provisioning (the record
+  holds the interim `jsonld` + `provisioning` form, replaced by `jsonld` as the last step) is completed by a repeat. A
+  legacy pod's repeat call still writes the files it lacks, as before.
+- **Breaking:** `ProvisionOutcome` gains the public fields `layout` and `profile_acl`. The struct is not
+  `#[non_exhaustive]`, so a struct literal or an exhaustive destructuring of it stops compiling; construct it with the
+  provisioning functions.
+- **Breaking:** `POST /.pods` and `POST /api/accounts/new` write a DID link, verification method and key material into
+  the new pod's card only when the request is NIP-98-signed, and then only for the signing key. Before, the pod **name**
+  was written as if it were the key (`feb<name>` on `main`, and under the first form of this change a JSS-verifiable
+  `owl:sameAs did:nostr:<name>`), so an anonymous caller could mint a card that asserted somebody else's `did:nostr` by
+  naming a pod after their key. A pod name of exactly 64 hex characters (any case) is now refused with 403 unless the request
+  is signed by that key and the name is its lower-case spelling. Pods created anonymously have a card without any key,
+  so the key-based elevation (`try_elevate`) does not apply to them.
+- A creation that crashed after recording the layout (`POST /.pods` now writes the record first, in its interrupted form)
+  is completed by repeating the request instead of answering 409, and `account delete` accepts a pod directory that holds
+  the record but no card yet. A resumed card carries no key, because the retrying caller is not necessarily the one who
+  began the creation. A damaged record answers 503.
+- **Behaviour change:** `DotfileAllowlist::is_allowed` and `is_path_allowed` refuse any path segment whose case-folded form
+  starts with `.webid-layout` (so `.webid-layouts` too, the same prefix match `.meta.json` has), even when an operator
+  allow-list names it.
+- **Behaviour change:** `extract_oidc_issuer`, `extract_nostr_pubkey`, `extract_cid_openid_provider` and
+  `validate_webid_html` now also accept a body that starts with `{` (a plain JSON-LD card); `extract_oidc_issuer` also
+  reads the bare `oidcIssuer` term. A card that uses `@graph` still yields `None`.
+- The JSON-LD card does not carry `schema:identifier` or `solid:account`, which the legacy card writes. A search of this
+  repository, Stratum and nostr-rust-forum found no reader of either.
 - The server's cross-identity resolver, WebFinger, `did:nostr` document, NIP-05 endpoint and `account delete`, and the IdP's
   `provision_pod_keys`, follow the pod's recorded layout instead of assuming `/profile/card`. `provision_pod_keys`
   patches the plain JSON-LD card directly for a JSON-LD pod.
 - Unchanged and not deprecated: `webid_url`, `webid_document_url`, `generate_webid_html` and
   `generate_webid_html_with_issuer` keep their exact output; they are the legacy layout's helpers.
+
+### Known limits
+
+- `/_admin/provision` (`/pods/<hex>/`, the forum flow) writes no layout record and no card: admin-provisioned pods are
+  Legacy, and no HTTP route can make one JSON-LD. A client of that route that moves to `card.jsonld` must also have the
+  operator write the record (see the migration guide).
+- The git control panel (`/pods/<hex>/_git/{add,commit,diff,discard}`) works on the working tree outside the dotfile policy,
+  so the owner can stage and read the record; its value is not sensitive and no path writes it.
 
 ### Documented divergences from JSS
 

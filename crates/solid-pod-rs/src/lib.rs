@@ -249,21 +249,23 @@ pub use wac::{
     GroupMembership, InvalidPolicyReason, Origin, OriginDecision, OriginPattern, PolicyOutcome,
     PolicyRead, PolicyStep, StaticGroupMembership,
 };
+#[cfg(feature = "tokio-runtime")]
+pub use webid::{
+    begin_layout_record, complete_layout_record, profile_layout, read_layout_record, record_layout,
+};
 pub use webid::{
     extract_nostr_pubkey, extract_oidc_issuer, generate_webid_html,
     generate_webid_html_with_issuer, generate_webid_jsonld, generate_webid_jsonld_string,
-    validate_webid_html, validate_webid_jsonld, webid_url_for, Layout,
+    validate_webid_html, validate_webid_jsonld, webid_url_for, Layout, LayoutRecord,
 };
-#[cfg(feature = "tokio-runtime")]
-pub use webid::{profile_layout, record_layout};
 
 // ---------------------------------------------------------------------------
 // `tokio-runtime`-gated re-exports.
 // ---------------------------------------------------------------------------
 #[cfg(feature = "tokio-runtime")]
 pub use provision::{
-    check_admin_override, provision_pod, provision_pod_with_acl_layout, AdminOverride,
-    ProvisionOutcome, ProvisionPlan, QuotaTracker,
+    check_admin_override, planned_webid, provision_pod, provision_pod_with_acl_layout,
+    AdminOverride, ProvisionOutcome, ProvisionPlan, QuotaTracker,
 };
 #[cfg(feature = "quota")]
 pub use quota::FsQuotaStore;

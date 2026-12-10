@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Alice</title>
+  <script type="application/ld+json">
+{
+  "@context": {
+    "JsonWebKey": "cid:JsonWebKey",
+    "Multikey": "cid:Multikey",
+    "assertionMethod": {
+      "@container": "@set",
+      "@id": "cid:assertionMethod"
+    },
+    "authentication": {
+      "@container": "@set",
+      "@id": "cid:authentication"
+    },
+    "cid": "https://www.w3.org/ns/cid/v1#",
+    "controller": {
+      "@id": "cid:controller",
+      "@type": "@id"
+    },
+    "foaf": "http://xmlns.com/foaf/0.1/",
+    "isPrimaryTopicOf": {
+      "@id": "foaf:isPrimaryTopicOf",
+      "@type": "@id"
+    },
+    "lws": "https://www.w3.org/ns/lws#",
+    "mainEntityOfPage": {
+      "@id": "schema:mainEntityOfPage",
+      "@type": "@id"
+    },
+    "publicKeyJwk": "cid:publicKeyJwk",
+    "publicKeyMultibase": "cid:publicKeyMultibase",
+    "schema": "http://schema.org/",
+    "service": {
+      "@container": "@set",
+      "@id": "cid:service"
+    },
+    "serviceEndpoint": {
+      "@id": "cid:serviceEndpoint",
+      "@type": "@id"
+    },
+    "solid": "http://www.w3.org/ns/solid/terms#",
+    "verificationMethod": {
+      "@container": "@set",
+      "@id": "cid:verificationMethod"
+    }
+  },
+  "@id": "https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/profile/card#me",
+  "@type": "foaf:Person",
+  "assertionMethod": [
+    "https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/profile/card#nostr-key"
+  ],
+  "authentication": [
+    "https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/profile/card#nostr-key"
+  ],
+  "controller": "https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/profile/card#me",
+  "foaf:isPrimaryTopicOf": "",
+  "foaf:name": "Alice",
+  "schema:identifier": "did:nostr:abababababababababababababababababababababababababababababababab",
+  "schema:mainEntityOfPage": "",
+  "solid:account": "https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/",
+  "solid:privateTypeIndex": "https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/settings/privateTypeIndex",
+  "solid:publicTypeIndex": "https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/settings/publicTypeIndex",
+  "verificationMethod": [
+    {
+      "@id": "https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/profile/card#nostr-key",
+      "@type": "Multikey",
+      "controller": "https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/profile/card#me",
+      "publicKeyMultibase": "febabababababababababababababababababababababababababababababababab"
+    }
+  ]
+}
+  </script>
+</head>
+<body>
+  <h1>Alice</h1>
+  <p>WebID: <a href="https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/profile/card#me">https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/profile/card#me</a></p>
+  <p>Pod: <a href="https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/">https://pods.example.org/pods/abababababababababababababababababababababababababababababababab/</a></p>
+</body>
+</html>
