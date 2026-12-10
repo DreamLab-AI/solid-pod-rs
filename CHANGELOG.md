@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- **Behaviour change: the NIP-98 verifier refuses an event whose `pubkey`, `id` or `sig` is not lower-case hex of the
+  NIP-01 length (64, 64 and 128 characters).** Before, the verifier only hex-decoded these fields, and the event id is
+  hashed over the `pubkey` string as written, so one key holder could sign an event with an upper-case or mixed-case
+  `pubkey` and be accepted as `did:nostr:<UPPER>`: a second agent string for ACL matching, quota, ledger and rate-limit
+  keys. NIP-01 and the did:nostr method specification fix the spelling as lower-case hex. The check runs before any
+  signature work, in `verify_at_with_policy` (so every `verify*` entry point) and in the public
+  `verify_schnorr_signature`; the error is `PodError::Nip98`. The event-id comparison is now exact rather than
+  case-insensitive. Clients that mint tokens through `nip98::mint` or any conforming Nostr library are unaffected.
+- `solid_pod_rs_nostr::relay::Event::verify`, the relay's own NIP-01 verifier, applies the same rule (`pubkey`, `id` and
+  `sig` must be lower-case hex), because it keys replaceable events on the author string and an upper-case spelling
+  would have been a second author for one key. The error is `RelayError::InvalidEvent`.
+
 ## [0.5.0-alpha.27] — 2026-12-10
 
 Summary: new pods get a plain JSON-LD WebID profile at `profile/card.jsonld` (WebID `…/profile/card.jsonld#me`, with an
