@@ -46,6 +46,7 @@ async fn account_route_validates_names_before_touching_storage() {
         400
     );
     assert!(!storage.exists("/escape/profile/card").await.unwrap());
+    assert!(!storage.exists("/escape/profile/card.jsonld").await.unwrap());
 }
 
 #[actix_web::test]
@@ -86,7 +87,10 @@ async fn admin_key_overrides_closed_registration_without_root_pollution() {
         test::call_service(&app, account).await.status().as_u16(),
         201
     );
-    assert!(storage.exists("/alice/profile/card").await.unwrap());
+    assert!(storage.exists("/alice/profile/card.jsonld").await.unwrap());
+    assert!(storage.exists("/alice/.webid-layout").await.unwrap());
+    assert!(!storage.exists("/profile/card.jsonld").await.unwrap());
+    assert!(!storage.exists("/.webid-layout").await.unwrap());
     assert!(!storage.exists("/profile/card").await.unwrap());
 }
 

@@ -198,7 +198,7 @@ async fn server_post_pods_creates_pod_and_returns_jss_shape() {
         .get("webId")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .ends_with("/alice/profile/card#me"));
+        .ends_with("/alice/profile/card.jsonld#me"));
 }
 
 #[actix_web::test]

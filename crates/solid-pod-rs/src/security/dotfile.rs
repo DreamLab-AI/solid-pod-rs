@@ -31,6 +31,14 @@ pub enum DotfileError {
     NotAllowed,
 }
 
+/// Whether `segment` names the server-owned WebID layout record
+/// ([`crate::webid::LAYOUT_RECORD_NAME`]) or a sidecar of it (`.acl`, `.meta`).
+/// Compared case-folded, because a case-insensitive filesystem would otherwise
+/// reach the record through `.WebID-Layout`.
+fn is_reserved_layout_record(segment: &str) -> bool {
+    fold_case(segment).starts_with(crate::webid::LAYOUT_RECORD_NAME)
+}
+
 /// Dotfile allowlist (aggregate root).
 ///
 /// Immutable after construction. Matching is by exact component
@@ -117,6 +125,13 @@ impl DotfileAllowlist {
                             return false;
                         }
                     };
+                    // The WebID layout record is server-owned state: refused
+                    // whatever the operator allow-list says (it is not a
+                    // choice an allow-list entry may re-admit).
+                    if is_reserved_layout_record(s) {
+                        self.record_deny();
+                        return false;
+                    }
                     if s.starts_with('.') && !self.allowed.iter().any(|a| a == s) {
                         self.record_deny();
                         return false;
@@ -244,7 +259,10 @@ pub fn is_path_allowed(path: &str) -> Result<(), DotfilePathError> {
         // it does not start with `.`, so without this it would slip the
         // dotfile rule below and let an HTTP writer hide or content-type-
         // poison a sibling resource. See `DotfileAllowlist::is_allowed`.
-        if fold_case(segment).ends_with(".meta.json") || is_non_canonical_guarded(segment) {
+        if fold_case(segment).ends_with(".meta.json")
+            || is_non_canonical_guarded(segment)
+            || is_reserved_layout_record(segment)
+        {
             return Err(DotfilePathError::NotAllowed {
                 segment: segment.to_string(),
                 path: path.to_string(),
@@ -346,6 +364,28 @@ fn normalise_entry(entry: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_webid_layout_record_is_refused_even_when_the_operator_allows_it() {
+        for allow in [
+            DotfileAllowlist::with_defaults(),
+            DotfileAllowlist::new(vec![".webid-layout".into(), ".acl".into()]),
+        ] {
+            for path in [
+                "/.webid-layout",
+                "/alice/.webid-layout",
+                "/.WebID-Layout",
+                "/.webid-layout.acl",
+                "/.webid-layout/x",
+            ] {
+                assert!(!allow.is_allowed(Path::new(path)), "{path}");
+            }
+            assert!(allow.is_allowed(Path::new("/profile/card.jsonld")));
+        }
+        for path in ["/.webid-layout", "/a/.WEBID-LAYOUT", "/.webid-layout.meta"] {
+            assert!(is_path_allowed(path).is_err(), "{path}");
+        }
+    }
     use super::*;
     use std::path::PathBuf;
 

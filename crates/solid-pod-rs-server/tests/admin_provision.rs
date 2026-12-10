@@ -104,6 +104,28 @@ async fn provision_requires_admin_key() {
 }
 
 #[actix_web::test]
+async fn provision_refuses_an_upper_case_key_as_its_error_text_says() {
+    let (state, tmp) = fs_state().await;
+    let app = test::init_service(build_app(state)).await;
+    let pk = xonly(OWNER_SK);
+    let upper = pk.to_uppercase();
+    assert_ne!(pk, upper, "the fixture key has letters");
+    let req = test::TestRequest::post()
+        .uri(&format!("/_admin/provision/{upper}"))
+        .insert_header(("x-pod-admin-key", ADMIN_KEY))
+        .to_request();
+    let rsp = test::call_service(&app, req).await;
+    assert_eq!(rsp.status().as_u16(), 400);
+    assert!(!tmp.path().join("pods").join(&upper).exists());
+    // The lower-case spelling still provisions.
+    let req = test::TestRequest::post()
+        .uri(&format!("/_admin/provision/{pk}"))
+        .insert_header(("x-pod-admin-key", ADMIN_KEY))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status().as_u16(), 200);
+}
+
+#[actix_web::test]
 async fn provision_writes_pod_into_pods_namespace_with_sibling_acl() {
     let (state, tmp) = fs_state().await;
     let root = tmp.path().to_path_buf();

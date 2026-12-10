@@ -155,3 +155,84 @@ async fn nondeterministic_provisioning_produces_unique_keypairs() {
     assert_ne!(a.npub, b.npub);
     assert_ne!(a.nsec, b.nsec);
 }
+
+/// A pod whose recorded layout is JSON-LD has its plain JSON-LD card patched
+/// directly (no HTML island), and the extractors read the triple back.
+#[tokio::test]
+async fn provision_pod_keys_patches_the_plain_jsonld_card_of_a_jsonld_pod() {
+    use solid_pod_rs::webid::{
+        generate_webid_jsonld_string, record_layout, Layout, JSONLD_CARD_PATH,
+    };
+
+    let store = Arc::new(MemoryBackend::new());
+    record_layout(store.as_ref(), "", Layout::JsonLd)
+        .await
+        .unwrap();
+    let card = generate_webid_jsonld_string(
+        "seed-pubkey",
+        None,
+        Some("Alice"),
+        "https://pod.example",
+        None,
+    );
+    store
+        .put(
+            JSONLD_CARD_PATH,
+            Bytes::from(card.into_bytes()),
+            "application/ld+json",
+        )
+        .await
+        .unwrap();
+
+    let plan = KeyProvisioningPlan {
+        webid: "https://pod.example/pods/seed-pubkey/profile/card.jsonld#me".into(),
+        pod_base: "https://pod.example/pods/seed-pubkey/".into(),
+        deterministic_entropy: Some([0x42; 32]),
+    };
+    let storage_ref: &dyn Storage = store.as_ref();
+    let outcome = provision_pod_keys(storage_ref, &plan).await.unwrap();
+
+    let (body, meta) = store.get(JSONLD_CARD_PATH).await.unwrap();
+    assert_eq!(
+        meta.content_type, "application/ld+json",
+        "stored type is kept"
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&body).expect("still plain JSON-LD");
+    assert_eq!(doc["nostr:pubkey"], outcome.pubkey_hex);
+    assert_eq!(doc["@context"]["nostr"], "https://nostr.org/ns#");
+    assert_eq!(
+        extract_nostr_pubkey(&body).unwrap().as_deref(),
+        Some(outcome.pubkey_hex.as_str())
+    );
+    // The legacy path was not created.
+    assert!(!store.exists("/profile/card").await.unwrap());
+}
+
+/// With no recorded layout, a `card.jsonld` that merely exists is not the
+/// pod's card: provisioning keys patches the legacy `profile/card`.
+#[tokio::test]
+async fn provision_pod_keys_ignores_a_stray_card_jsonld_on_a_legacy_pod() {
+    let store = fresh_pod_with_profile().await;
+    store
+        .put(
+            "/profile/card.jsonld",
+            Bytes::from_static(b"{\"@context\":{}}"),
+            "application/ld+json",
+        )
+        .await
+        .unwrap();
+    let plan = KeyProvisioningPlan {
+        webid: "https://pod.example/alice/profile/card#me".into(),
+        pod_base: "https://pod.example/alice/".into(),
+        deterministic_entropy: Some([0x07; 32]),
+    };
+    let storage_ref: &dyn Storage = store.as_ref();
+    let outcome = provision_pod_keys(storage_ref, &plan).await.unwrap();
+    let (legacy, _) = store.get("/profile/card").await.unwrap();
+    assert_eq!(
+        extract_nostr_pubkey(&legacy).unwrap().as_deref(),
+        Some(outcome.pubkey_hex.as_str())
+    );
+    let (stray, _) = store.get("/profile/card.jsonld").await.unwrap();
+    assert_eq!(&stray[..], b"{\"@context\":{}}");
+}

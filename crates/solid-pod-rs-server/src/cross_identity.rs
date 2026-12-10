@@ -75,12 +75,17 @@ impl PodCrossIdentity {
     }
 
     async fn local(&self, pubkey: &str) -> Option<String> {
-        let (body, _) = self.storage.get("/profile/card").await.ok()?;
+        // The card lives where the pod's recorded layout says: plain JSON-LD at
+        // `/profile/card.jsonld`, or the legacy HTML at `/profile/card`.
+        let layout = solid_pod_rs::webid::profile_layout(&*self.storage, "")
+            .await
+            .ok()?;
+        let (body, _) = self.storage.get(layout.card_path()).await.ok()?;
         let owner = solid_pod_rs::webid::extract_nostr_pubkey(&body)
             .ok()
             .flatten()?;
         if owner.eq_ignore_ascii_case(pubkey) {
-            Some(format!("{}/profile/card#me", self.base_url))
+            Some(format!("{}{}#me", self.base_url, layout.card_path()))
         } else {
             None
         }
@@ -153,6 +158,44 @@ mod tests {
         );
         let other = "ef".repeat(32);
         assert_eq!(r.linked_web_id(&other).await, None);
+    }
+
+    #[tokio::test]
+    async fn local_jsonld_profile_link_resolves_for_a_recorded_jsonld_pod() {
+        let st = Arc::new(MemoryBackend::new());
+        solid_pod_rs::webid::record_layout(&*st, "", solid_pod_rs::webid::Layout::JsonLd)
+            .await
+            .unwrap();
+        let card = format!(r##"{{"@id":"#me","nostr:pubkey":"{PK}"}}"##);
+        st.put(
+            "/profile/card.jsonld",
+            Bytes::from(card),
+            "application/ld+json",
+        )
+        .await
+        .unwrap();
+        let r = PodCrossIdentity::new(st, "https://pod.example/");
+        assert_eq!(
+            r.linked_web_id(PK).await.as_deref(),
+            Some("https://pod.example/profile/card.jsonld#me")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_pod_ignores_a_card_jsonld_that_merely_exists() {
+        // File presence never moves a WebID: a legacy pod that received a
+        // `card.jsonld` still resolves through its legacy card only.
+        let st = Arc::new(MemoryBackend::new());
+        let card = format!(r##"{{"@id":"#me","nostr:pubkey":"{PK}"}}"##);
+        st.put(
+            "/profile/card.jsonld",
+            Bytes::from(card),
+            "application/ld+json",
+        )
+        .await
+        .unwrap();
+        let r = PodCrossIdentity::new(st, "https://pod.example/");
+        assert_eq!(r.linked_web_id(PK).await, None);
     }
 
     #[tokio::test]

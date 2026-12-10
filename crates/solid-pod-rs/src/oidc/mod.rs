@@ -941,7 +941,10 @@ pub fn verify_access_token_with_policy(
     // Resolve a DecodingKey based on (alg, keyset).
     let key = match (alg, keyset) {
         // Symmetric test path.
-        (Algorithm::HS256, TokenVerifyKey::Symmetric(secret)) => DecodingKey::from_secret(secret),
+        (Algorithm::HS256, TokenVerifyKey::Symmetric(secret)) => {
+            DecodingKey::from_secret(secret)
+                .map_err(|e| PodError::Nip98(format!("HS256 secret rejected: {e}")))?
+        }
         (Algorithm::HS256, TokenVerifyKey::Asymmetric(_)) => {
             return Err(PodError::Nip98(
                 "HS256 not permitted for external OIDC — asymmetric keyset required".into(),
@@ -1348,7 +1351,7 @@ mod tests {
         encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(secret),
+            &EncodingKey::from_secret(secret).expect("HS256 secret accepted"),
         )
         .unwrap()
     }
@@ -1392,7 +1395,7 @@ mod tests {
         encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(secret),
+            &EncodingKey::from_secret(secret).expect("HS256 secret accepted"),
         )
         .unwrap()
     }
@@ -1553,7 +1556,7 @@ mod tests {
             encode(
                 &Header::new(Algorithm::HS256),
                 &claims,
-                &EncodingKey::from_secret(secret),
+                &EncodingKey::from_secret(secret).expect("HS256 secret accepted"),
             )
             .unwrap()
         };

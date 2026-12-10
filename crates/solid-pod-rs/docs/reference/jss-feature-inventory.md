@@ -202,6 +202,7 @@ SSRF validation (`src/idp/provider.js:22–85, 429–452`).
 - Default multi-user: `/:podName/profile/card#me` or `/:podName/#me` (README
   `Pod Structure`).
 - Single-user root pod: `/profile/card#me` (`server.js:480`).
+- *Update (JSS v0.0.231):* a fresh pod's WebID is `…/profile/card.jsonld#me` (plain JSON-LD); `profile/card` remains for existing pods. solid-pod-rs records the layout per pod (`PARITY-CHECKLIST.md` rows 307-310). The lines above describe the older JSS this inventory was taken from.
 - NIP-98: `did:nostr:<hex>` returned when no WebID link; resolved to WebID via
   `alsoKnownAs` when the did:nostr DID Document links back (`did-nostr.js:41–80`,
   `nostr.js:245–266`).

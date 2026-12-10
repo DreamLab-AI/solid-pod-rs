@@ -129,7 +129,7 @@ async fn public_surfaces_match_jss_and_private_ones_stay_private() {
     let _ = status!(&app, "PUT", "/alice/public/note.ttl", Some(owner.as_str()));
 
     // WebID verification needs the profile to be world-readable.
-    let code = status!(&app, "GET", "/alice/profile/card", None);
+    let code = status!(&app, "GET", "/alice/profile/card.jsonld", None);
     assert!(ok(code), "anonymous GET of the profile card gave {code}");
     let code = status!(&app, "GET", "/alice/public/note.ttl", None);
     assert!(ok(code), "anonymous GET under public/ gave {code}");

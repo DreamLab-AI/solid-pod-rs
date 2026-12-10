@@ -392,10 +392,10 @@ async fn provision_pod_creates_webid_and_containers() {
         provision_keys: false,
     };
     let outcome = provision_pod(&pod, &plan).await.unwrap();
-    assert!(outcome.webid.contains("/profile/card#me"));
+    assert!(outcome.webid.ends_with("/profile/card.jsonld#me"));
     assert_eq!(outcome.quota_bytes, Some(10_000));
-    // WebID profile exists.
-    assert!(pod.exists("/profile/card").await.unwrap());
+    // WebID profile exists (a fresh pod is a JSON-LD pod).
+    assert!(pod.exists("/profile/card.jsonld").await.unwrap());
 }
 
 #[test]

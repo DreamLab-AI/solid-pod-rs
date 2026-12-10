@@ -10,8 +10,9 @@
 //!   secp256k1, encodes NIP-19 bech32 (`npub1…` / `nsec1…`), writes
 //!   `pods/<webid>/private/privkey.jsonld`, WAC-locks the resource to
 //!   the pod owner via `acl:owner`, and seeds the `nostr:pubkey` triple
-//!   into `profile/card` so downstream NIP-05 / NIP-07 / did:nostr
-//!   resolvers can discover the pod's identity.
+//!   into the profile card (`profile/card.jsonld`, or the legacy
+//!   `profile/card`, per the pod's recorded layout) so downstream
+//!   NIP-05 / NIP-07 / did:nostr resolvers can discover the pod's identity.
 //!
 //! Parity row **196**. Smoke test:
 //! [`tests/key_provisioning_smoke.rs`](../../tests/key_provisioning_smoke.rs).
@@ -46,9 +47,15 @@ pub const POD_PRIVKEY_PATH: &str = "/private/privkey.jsonld";
 /// Sibling ACL path that owner-only-locks the privkey document.
 pub const POD_PRIVKEY_ACL_PATH: &str = "/private/privkey.jsonld.acl";
 
-/// Storage path of the WebID profile/card seeded with the
-/// `nostr:pubkey` triple.
+/// Storage path of the **legacy** (HTML data island) WebID profile card.
+///
+/// [`provision_pod_keys`] patches the card at the path the pod's recorded
+/// layout names (`solid_pod_rs::webid::Layout::card_path`): this one for a
+/// legacy pod, `/profile/card.jsonld` for a JSON-LD pod.
 pub const POD_PROFILE_CARD_PATH: &str = "/profile/card";
+
+/// Storage path of the plain JSON-LD WebID profile card.
+pub const POD_PROFILE_JSONLD_PATH: &str = "/profile/card.jsonld";
 
 /// JSON-LD `@context` namespace used inside `privkey.jsonld`. Stable
 /// across releases — NRF and dreamlab-overlay parsers anchor on this
@@ -264,6 +271,20 @@ fn patch_webid_with_nostr_pubkey(html: &str, pubkey_hex: &str) -> Result<String,
         .ok_or_else(|| PodError::BadRequest("profile/card data island has no </script>".into()))?;
     let json_str = html[json_start..json_start + script_end_rel].trim();
 
+    let new_json = patch_profile_json(json_str, pubkey_hex)?;
+
+    let mut out = String::with_capacity(html.len() + new_json.len());
+    out.push_str(&html[..json_start]);
+    out.push('\n');
+    out.push_str(&new_json);
+    out.push('\n');
+    out.push_str(&html[json_start + script_end_rel..]);
+    Ok(out)
+}
+
+/// Add the `nostr` prefix and the `nostr:pubkey` triple to a profile's JSON-LD
+/// text (the whole document of a JSON-LD pod, or the island of a legacy one).
+fn patch_profile_json(json_str: &str, pubkey_hex: &str) -> Result<String, PodError> {
     let mut value: Value = serde_json::from_str(json_str).map_err(|e| {
         PodError::BadRequest(format!(
             "profile/card data island is not valid JSON-LD: {e}"
@@ -287,16 +308,8 @@ fn patch_webid_with_nostr_pubkey(html: &str, pubkey_hex: &str) -> Result<String,
         .ok_or_else(|| PodError::BadRequest("profile/card root is not a JSON object".into()))?;
     obj.insert("nostr:pubkey".into(), Value::String(pubkey_hex.into()));
 
-    let new_json = serde_json::to_string_pretty(&value)
-        .map_err(|e| PodError::BadRequest(format!("failed to serialise patched WebID: {e}")))?;
-
-    let mut out = String::with_capacity(html.len() + new_json.len());
-    out.push_str(&html[..json_start]);
-    out.push('\n');
-    out.push_str(&new_json);
-    out.push('\n');
-    out.push_str(&html[json_start + script_end_rel..]);
-    Ok(out)
+    serde_json::to_string_pretty(&value)
+        .map_err(|e| PodError::BadRequest(format!("failed to serialise patched WebID: {e}")))
 }
 
 /// Generate a Schnorr secp256k1 keypair, write `/private/privkey.jsonld`
@@ -314,9 +327,9 @@ fn patch_webid_with_nostr_pubkey(html: &str, pubkey_hex: &str) -> Result<String,
 ///
 /// # Errors
 ///
-/// - [`PodError::BadRequest`] when the existing `/profile/card` cannot
+/// - [`PodError::BadRequest`] when the existing profile card cannot
 ///   be patched (missing data island, malformed JSON-LD, etc.).
-/// - [`PodError::NotFound`] when `/profile/card` is absent. Call
+/// - [`PodError::NotFound`] when the profile card is absent. Call
 ///   `provision_pod` first.
 /// - Backend errors propagated from `Storage::put`.
 pub async fn provision_pod_keys(
@@ -373,14 +386,21 @@ pub async fn provision_pod_keys(
         )
         .await?;
 
-    // 4. Patch the WebID profile/card with the `nostr:pubkey` triple.
-    let (existing_card, meta) = storage.get(POD_PROFILE_CARD_PATH).await?;
-    let html = std::str::from_utf8(&existing_card)
-        .map_err(|_| PodError::BadRequest("profile/card is not valid UTF-8".into()))?;
-    let patched = patch_webid_with_nostr_pubkey(html, &pubkey_hex)?;
+    // 4. Patch the WebID profile card with the `nostr:pubkey` triple, at the
+    //    path the pod's recorded layout names: the whole document for a
+    //    JSON-LD pod, the HTML data island for a legacy one.
+    let layout = solid_pod_rs::webid::profile_layout(storage, "").await?;
+    let card_path = layout.card_path();
+    let (existing_card, meta) = storage.get(card_path).await?;
+    let text = std::str::from_utf8(&existing_card)
+        .map_err(|_| PodError::BadRequest("profile card is not valid UTF-8".into()))?;
+    let patched = match layout {
+        solid_pod_rs::webid::Layout::JsonLd => patch_profile_json(text, &pubkey_hex)?,
+        solid_pod_rs::webid::Layout::Legacy => patch_webid_with_nostr_pubkey(text, &pubkey_hex)?,
+    };
     storage
         .put(
-            POD_PROFILE_CARD_PATH,
+            card_path,
             Bytes::from(patched.into_bytes()),
             &meta.content_type,
         )

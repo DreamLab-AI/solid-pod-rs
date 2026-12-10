@@ -101,6 +101,27 @@ JSS data layout (default filesystem store):
 └── ...
 ```
 
+**WebID layout of migrated pods.** A JSS v0.0.231 pod stores its profile at
+`profile/card.jsonld` (WebID `…/profile/card.jsonld#me`); older JSS pods keep
+`profile/card`. solid-pod-rs does not infer which from the files present
+(a later PUT or DELETE of either file would then move the WebID). Each pod
+carries a one-line, server-owned record, `.webid-layout`, at its root: the
+single word `jsonld` for a JSON-LD pod, and no record at all for a legacy
+one. After copying a JSS data tree, write
+`printf 'jsonld\n' > <pod>/.webid-layout` for every pod whose WebID is
+`…/profile/card.jsonld#me`. The HTTP server refuses to read or write that name,
+so it can only be set on disk.
+
+Write it exactly. The accepted contents are `jsonld` or `jsonld` plus a single
+trailing newline (and the server's own interrupted-provisioning forms,
+`jsonld`, newline, `provisioning`, optionally newline and a 64-digit lower-case hex key; never write these by hand). A different spelling or case (`json-ld`,
+`JSONLD`), an empty file, a byte-order mark, a carriage return, a NUL byte or
+any extra text makes the record **damaged**. The server does not guess: a
+damaged record is an error, every endpoint that needs the layout (WebFinger,
+`did:nostr`, NIP-05, pod creation) answers `503 Service Unavailable`, and
+provisioning refuses to write anything over it. Fix or delete the record to
+recover; only deleting it (no record) makes the pod a legacy pod.
+
 solid-pod-rs layout:
 
 ```

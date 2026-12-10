@@ -66,7 +66,7 @@ fn issue_hs256_token(
     encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(secret),
+        &EncodingKey::from_secret(secret).expect("HS256 secret accepted"),
     )
     .expect("HS256 token encodes")
 }

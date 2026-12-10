@@ -907,6 +907,34 @@ impl Storage for FsBackend {
         .map_err(|e| PodError::Backend(format!("filesystem list task failed: {e}")))?
     }
 
+    async fn holds_nothing(&self, container: &str) -> Result<bool, PodError> {
+        let _guard = self.operations.read().await;
+        let mut container_path = Self::relative(container)?;
+        if container_path.as_os_str().is_empty() {
+            container_path = PathBuf::from(".");
+        }
+        let dir = self.dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let entries = match dir.read_dir(&container_path) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+                Err(e) => return Err(PodError::Io(e)),
+            };
+            for entry in entries {
+                let name = entry?.file_name().to_string_lossy().to_string();
+                // Only this backend's lock directory and half-written temp
+                // files are not content; a `.meta.json` sidecar is.
+                if name.contains(".solid-pod-tmp-") || name == LOCK_DIR {
+                    continue;
+                }
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .await
+        .map_err(|e| PodError::Backend(format!("filesystem holds_nothing task failed: {e}")))?
+    }
+
     async fn head(&self, path: &str) -> Result<ResourceMeta, PodError> {
         let _guard = self.operations.read().await;
         let data_path = Self::relative(path)?;

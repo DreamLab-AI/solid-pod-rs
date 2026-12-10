@@ -81,7 +81,7 @@ fn mint_hs256(claims: &serde_json::Value) -> String {
     encode(
         &Header::new(Algorithm::HS256),
         claims,
-        &EncodingKey::from_secret(SECRET),
+        &EncodingKey::from_secret(SECRET).expect("HS256 secret accepted"),
     )
     .expect("HS256 token encodes")
 }

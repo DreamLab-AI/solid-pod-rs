@@ -53,7 +53,7 @@ async fn a_pod_created_through_pods_is_private_in_every_layout() {
         s.put("/alice/private/x", Bytes::from("secret"), "text/plain")
             .await
             .unwrap();
-        for uri in ["/alice/private/x", "/alice/profile/card"] {
+        for uri in ["/alice/private/x", "/alice/profile/card.jsonld"] {
             let r = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
             let want_private = uri.contains("private");
             if want_private {

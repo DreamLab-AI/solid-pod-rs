@@ -263,7 +263,7 @@ crates/
 | Profile generation | `src/webid.rs` | `generate_webid_html`, `generate_webid_html_with_issuer` | `src/webid/profile.js` | `webid::tests` (inline) | 84 |
 | Profile validation | `src/webid.rs` | `validate_webid_html` | inline in JSS | `webid::tests` | 85 |
 | `solid:oidcIssuer` discovery | `src/webid.rs` | `extract_oidc_issuer` | inline | `webid::tests` | 86 |
-| Multi-user discovery path | `src/provision.rs` | `provision_pod` seeds `/:pod/profile/card#me` | README §"Pod Structure" | `provision::tests` | 87 |
+| Multi-user discovery path | `src/provision.rs` | `provision_pod` seeds `/:pod/profile/card.jsonld#me` (new pods; a pod with no recorded layout keeps `/:pod/profile/card#me`) | README §"Pod Structure" | `provision::tests` | 87 |
 | Single-user root pod | `src/provision.rs` | `provision_pod` with `pod_base="/"` | `src/server.js:480` | `provision::tests` | 88 |
 | did:nostr DID-Doc publish | `src/interop.rs::did_nostr` (feature `did-nostr`) | `did_nostr_document`, `did_nostr_well_known_url`, `DidNostrResolver` | JSS has `src/auth/did-nostr.js` (resolver shape differs) | `tests/did_nostr_resolver.rs` | 89, 90 (partial — resolver landed, publish endpoint reserved for v0.5.0 sibling) |
 | CID service entry (LWS 1.0) | `src/webid.rs` | `generate_webid_html_with_issuer` emits `service[@type=lws:OpenIdProvider]` | `src/webid/profile.js:44-72` | `webid::tests` | 154 |

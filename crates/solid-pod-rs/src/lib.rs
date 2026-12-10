@@ -71,7 +71,7 @@
 //! | [`storage`] | `Storage` trait + filesystem and memory backends. |
 //! | [`ldp`] | Resources, containers, content negotiation, PATCH, `Prefer`. |
 //! | [`wac`] | Access control evaluator + WAC 2.0 conditions framework. |
-//! | [`webid`] | WebID profile documents (emits `solid:oidcIssuer` + CID). |
+//! | [`webid`] | WebID profile documents: plain JSON-LD at `profile/card.jsonld` (JSS) or the legacy HTML island, chosen per pod by a recorded layout. |
 //! | [`mashlib`] | SolidOS data-browser HTML wrapper + data-island embed.    |
 //! | [`auth`] | NIP-98 HTTP auth (unconditional fail-closed Schnorr verify + single-use replay guard) + LWS-CID self-signed JWT verifier. |
 //! | [`payments`] | HTTP 402, Web Ledgers, multi-chain TXO, payment store. |
@@ -249,9 +249,14 @@ pub use wac::{
     GroupMembership, InvalidPolicyReason, Origin, OriginDecision, OriginPattern, PolicyOutcome,
     PolicyRead, PolicyStep, StaticGroupMembership,
 };
+#[cfg(feature = "tokio-runtime")]
+pub use webid::{
+    begin_layout_record, complete_layout_record, profile_layout, read_layout_record, record_layout,
+};
 pub use webid::{
     extract_nostr_pubkey, extract_oidc_issuer, generate_webid_html,
-    generate_webid_html_with_issuer, validate_webid_html,
+    generate_webid_html_with_issuer, generate_webid_jsonld, generate_webid_jsonld_string,
+    validate_webid_html, validate_webid_jsonld, webid_url_for, Layout, LayoutRecord,
 };
 
 // ---------------------------------------------------------------------------
@@ -259,8 +264,8 @@ pub use webid::{
 // ---------------------------------------------------------------------------
 #[cfg(feature = "tokio-runtime")]
 pub use provision::{
-    check_admin_override, provision_pod, AdminOverride, ProvisionOutcome, ProvisionPlan,
-    QuotaTracker,
+    check_admin_override, planned_webid, provision_pod, provision_pod_with_acl_layout,
+    AdminOverride, ProvisionOutcome, ProvisionPlan, QuotaTracker,
 };
 #[cfg(feature = "quota")]
 pub use quota::FsQuotaStore;

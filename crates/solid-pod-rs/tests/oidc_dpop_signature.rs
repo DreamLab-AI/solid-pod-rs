@@ -264,9 +264,11 @@ async fn oidc_dpop_rejects_hs256_with_ec_jwk() {
 #[tokio::test]
 async fn oidc_dpop_eddsa_valid_proof_authenticates() {
     use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
-    use rand::rngs::OsRng;
 
-    let ed_sk = EdSigningKey::generate(&mut OsRng);
+    // ed25519-dalek 3 takes a rand_core 0.10 RNG; a random seed from rand 0.8 is
+    // equivalent and keeps this test independent of that pairing.
+    let seed: [u8; 32] = rand::random();
+    let ed_sk = EdSigningKey::from_bytes(&seed);
     let ed_pk = ed_sk.verifying_key();
     let jwk = Jwk {
         kty: "OKP".into(),
