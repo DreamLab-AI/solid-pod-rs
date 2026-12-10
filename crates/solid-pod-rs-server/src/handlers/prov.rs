@@ -785,6 +785,29 @@ mod tests {
     use solid_pod_rs::provenance::{BlockTrailAnchor, ProvenanceError};
     use solid_pod_rs::storage::memory::MemoryBackend;
 
+    /// `retain_refund` stamps `at` as RFC 3339 with a `+00:00` offset and
+    /// 0, 3, 6 or 9 fraction digits.
+    #[tokio::test]
+    async fn pending_refund_stamp_is_rfc3339_plus_00_00() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryBackend::new());
+        retain_refund(&storage, "did:nostr:x", 7, "why")
+            .await
+            .unwrap();
+        let (bytes, _) = storage.get(PENDING_REFUNDS_PATH).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let at = v[0]["at"].as_str().unwrap();
+        let body = at.strip_suffix("+00:00").unwrap_or_else(|| panic!("{at}"));
+        let (secs, frac) = match body.split_once('.') {
+            Some((s, f)) => (s, Some(f)),
+            None => (body, None),
+        };
+        assert_eq!(secs.len(), 19, "{at}");
+        assert_eq!(&secs[10..11], "T", "{at}");
+        if let Some(f) = frac {
+            assert!(matches!(f.len(), 3 | 6 | 9), "{at}");
+        }
+    }
+
     /// An anchorer that must never be reached (the epoch never fills).
     struct Unreachable;
     #[async_trait::async_trait(?Send)]

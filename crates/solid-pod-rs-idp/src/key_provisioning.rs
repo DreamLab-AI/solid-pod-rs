@@ -413,6 +413,31 @@ pub async fn provision_pod_keys(
 mod tests {
     use super::*;
 
+    /// `nostr:createdAt` is RFC 3339 with a `+00:00` offset and 0, 3, 6 or 9
+    /// fraction digits.
+    #[test]
+    fn created_at_stamp_is_rfc3339_plus_00_00() {
+        let outcome = KeyProvisioningOutcome {
+            npub: "npub".into(),
+            nsec: "nsec".into(),
+            pubkey_hex: "00".into(),
+            privkey_path: "/p".into(),
+            webid: "https://x/#me".into(),
+        };
+        let v: serde_json::Value = serde_json::from_str(&render_privkey_jsonld(&outcome)).unwrap();
+        let at = v["nostr:createdAt"].as_str().unwrap();
+        let body = at.strip_suffix("+00:00").unwrap_or_else(|| panic!("{at}"));
+        let (secs, frac) = match body.split_once('.') {
+            Some((s, f)) => (s, Some(f)),
+            None => (body, None),
+        };
+        assert_eq!(secs.len(), 19, "{at}");
+        assert_eq!(&secs[10..11], "T", "{at}");
+        if let Some(f) = frac {
+            assert!(matches!(f.len(), 3 | 6 | 9), "{at}");
+        }
+    }
+
     /// NIP-19 test vector (NIP-19 §"Examples"): 32-byte zero pubkey
     /// must encode to a stable npub string. We exercise structural
     /// properties (prefix, length) rather than the exact spec vector

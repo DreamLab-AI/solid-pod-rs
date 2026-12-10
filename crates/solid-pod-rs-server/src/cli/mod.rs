@@ -493,6 +493,26 @@ pub async fn dispatch(cmd: OperatorCommand) -> anyhow::Result<()> {
     }
 }
 
+/// The expiry column of the invite commands: RFC 3339 or `never`.
+fn render_expiry(expires_at: Option<chrono::DateTime<chrono::Utc>>) -> String {
+    expires_at.map_or("never".to_string(), |t| t.to_rfc3339())
+}
+
+/// One line of `invite list`: id, uses, creation date, expiry.
+fn render_list_row(r: &InviteRow) -> String {
+    let cap = r
+        .max_uses
+        .map_or("unlimited".to_string(), |n| n.to_string());
+    format!(
+        "{}  {}/{}  {}  {}",
+        r.id,
+        r.uses,
+        cap,
+        r.created.format("%Y-%m-%d"),
+        render_expiry(r.expires_at)
+    )
+}
+
 /// Run an `invite` subcommand against the file store under `root`.
 pub async fn run_invite_command(root: &std::path::Path, cmd: InviteCommand) -> anyhow::Result<()> {
     let store = FileInviteStore::new(root);
@@ -508,18 +528,7 @@ pub async fn run_invite_command(root: &std::path::Path, cmd: InviteCommand) -> a
             }
             println!("ID  USES  CREATED  EXPIRES");
             for r in rows {
-                let cap = r
-                    .max_uses
-                    .map_or("unlimited".to_string(), |n| n.to_string());
-                let exp = r.expires_at.map_or("never".to_string(), |t| t.to_rfc3339());
-                println!(
-                    "{}  {}/{}  {}  {}",
-                    r.id,
-                    r.uses,
-                    cap,
-                    r.created.format("%Y-%m-%d"),
-                    exp
-                );
+                println!("{}", render_list_row(&r));
             }
             Ok(())
         }
@@ -542,12 +551,56 @@ pub async fn run_invite_command(root: &std::path::Path, cmd: InviteCommand) -> a
                 Some(n) => println!("max_uses: {n}"),
                 None => println!("max_uses: unlimited"),
             }
-            match invite.expires_at {
-                Some(t) => println!("expires_at: {}", t.to_rfc3339()),
-                None => println!("expires_at: never"),
-            }
+            println!("expires_at: {}", render_expiry(invite.expires_at));
             println!("url: {url}");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod timestamp_pins {
+    use super::*;
+
+    /// The only lines that name the date/time library.
+    fn at(secs: i64, nanos: u32) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(secs, nanos).expect("in range")
+    }
+
+    #[test]
+    fn invite_list_row_literals() {
+        let row = InviteRow {
+            id: "abcdef012345".into(),
+            max_uses: Some(5),
+            uses: 2,
+            created: at(1_700_000_000, 123_456_000),
+            expires_at: Some(at(1_700_003_600, 120_000_000)),
+        };
+        assert_eq!(
+            render_list_row(&row),
+            "abcdef012345  2/5  2023-11-14  2023-11-14T23:13:20.120+00:00"
+        );
+        let open = InviteRow {
+            max_uses: None,
+            expires_at: None,
+            ..row
+        };
+        assert_eq!(
+            render_list_row(&open),
+            "abcdef012345  2/unlimited  2023-11-14  never"
+        );
+    }
+
+    #[test]
+    fn invite_expiry_literals() {
+        assert_eq!(render_expiry(None), "never");
+        assert_eq!(
+            render_expiry(Some(at(1_700_000_000, 0))),
+            "2023-11-14T22:13:20+00:00"
+        );
+        assert_eq!(
+            render_expiry(Some(at(1_700_000_000, 1))),
+            "2023-11-14T22:13:20.000000001+00:00"
+        );
     }
 }

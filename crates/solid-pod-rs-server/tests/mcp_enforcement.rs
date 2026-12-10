@@ -396,3 +396,63 @@ async fn mcp_create_container_never_reuses_an_existing_child() {
     assert!(!err, "{out}");
     assert_eq!(out, "created container /c/box-1/");
 }
+
+/// `head_resource` and `list_resources` report `modified` as RFC 3339 with a
+/// `+00:00` offset and 0, 3, 6 or 9 fraction digits.
+#[actix_web::test]
+async fn mcp_modified_is_rfc3339_with_plus_00_00() {
+    fn assert_shape(text: &str) {
+        let body = text
+            .strip_suffix("+00:00")
+            .unwrap_or_else(|| panic!("{text}"));
+        let (secs, frac) = match body.split_once('.') {
+            Some((s, f)) => (s, Some(f)),
+            None => (body, None),
+        };
+        assert_eq!(secs.len(), 19, "{text}");
+        assert_eq!(&secs[10..11], "T", "{text}");
+        if let Some(f) = frac {
+            assert!(matches!(f.len(), 3 | 6 | 9), "{text}");
+        }
+    }
+    let s = Arc::new(MemoryBackend::new());
+    let acl = format!(
+        "@prefix acl: <http://www.w3.org/ns/auth/acl#> .\n\
+         <#w> a acl:Authorization ; acl:agent <{WRITER}> ;\n\
+           acl:accessTo </alice/> ; acl:default </alice/> ; acl:mode acl:Read, acl:Write .\n"
+    );
+    s.put("/alice.acl", Bytes::from(acl), "text/turtle")
+        .await
+        .unwrap();
+    s.put("/alice/", Bytes::new(), "text/turtle").await.unwrap();
+    s.put("/alice/note", Bytes::from("hi"), "text/plain")
+        .await
+        .unwrap();
+    let mut state = AppState::new(s.clone());
+    state.mcp_enabled = true;
+    let (err, out) = mcp(
+        state.clone(),
+        Some(WRITER),
+        "head_resource",
+        json!({"path": "/alice/note"}),
+    )
+    .await;
+    assert!(!err, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_shape(v["modified"].as_str().unwrap());
+    let (err, out) = mcp(
+        state,
+        Some(WRITER),
+        "list_resources",
+        json!({"path": "/alice/"}),
+    )
+    .await;
+    assert!(!err, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let item = v["items"]
+        .as_array()
+        .or_else(|| v.as_array())
+        .and_then(|a| a.first())
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_shape(item["modified"].as_str().unwrap());
+}

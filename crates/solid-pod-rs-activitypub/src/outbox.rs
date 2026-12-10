@@ -206,6 +206,23 @@ mod tests {
         render_actor("https://pod.example", "me", "Me", None, "PEM")
     }
 
+    /// `published` is whole-second RFC 3339 with a `Z` suffix: exactly
+    /// `YYYY-MM-DDTHH:MM:SSZ`, never a fraction.
+    #[test]
+    fn published_is_whole_seconds_with_z() {
+        let activity = wrap_note_in_create(&sample_actor(), serde_json::json!({"content": "x"}));
+        for text in [
+            activity["published"].as_str().unwrap(),
+            activity["object"]["published"].as_str().unwrap(),
+        ] {
+            assert_eq!(text.len(), 20, "{text}");
+            assert!(text.ends_with('Z'), "{text}");
+            assert_eq!(&text[4..5], "-", "{text}");
+            assert_eq!(&text[10..11], "T", "{text}");
+            assert_eq!(&text[19..], "Z", "{text}");
+        }
+    }
+
     #[tokio::test]
     async fn outbox_create_broadcasts_to_followers() {
         let store = Store::in_memory().await.unwrap();
