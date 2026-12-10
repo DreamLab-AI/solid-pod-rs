@@ -10,8 +10,9 @@
 //!   secp256k1, encodes NIP-19 bech32 (`npub1…` / `nsec1…`), writes
 //!   `pods/<webid>/private/privkey.jsonld`, WAC-locks the resource to
 //!   the pod owner via `acl:owner`, and seeds the `nostr:pubkey` triple
-//!   into `profile/card` so downstream NIP-05 / NIP-07 / did:nostr
-//!   resolvers can discover the pod's identity.
+//!   into the profile card (`profile/card.jsonld`, or the legacy
+//!   `profile/card`, per the pod's recorded layout) so downstream
+//!   NIP-05 / NIP-07 / did:nostr resolvers can discover the pod's identity.
 //!
 //! Parity row **196**. Smoke test:
 //! [`tests/key_provisioning_smoke.rs`](../../tests/key_provisioning_smoke.rs).

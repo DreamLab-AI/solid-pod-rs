@@ -312,7 +312,7 @@ pub async fn provision_pod<S: Storage + ?Sized>(
 /// Seed a pod on the provided storage.
 ///
 /// * Decides the pod's WebID [`Layout`] **once** and records it in the
-///   server-owned layout record ([`LAYOUT_RECORD_PATH`]) before anything else
+///   server-owned layout record ([`crate::webid::LAYOUT_RECORD_PATH`]) before anything else
 ///   is written. An existing record is honoured and never rewritten. With no
 ///   record, a store that already holds `/profile/card` or
 ///   `/profile/card.jsonld` is a pre-existing pod and stays
@@ -733,7 +733,11 @@ mod tests {
 
         const OWNER_WEBID: &str = "https://pod.example/pods/0123/profile/card.jsonld#me";
 
-        async fn policy(pod: &MemoryBackend, path: &str, layout: AclLayout) -> crate::wac::AclDocument {
+        async fn policy(
+            pod: &MemoryBackend,
+            path: &str,
+            layout: AclLayout,
+        ) -> crate::wac::AclDocument {
             match crate::wac::resolve_policy_with_layout(pod, path, None, layout).await {
                 crate::wac::PolicyOutcome::Found(doc) => doc,
                 other => panic!("no readable policy for {path}: {other:?}"),
@@ -761,10 +765,34 @@ mod tests {
             let (pod, _) = provision_default_pod().await;
             let doc = policy(&pod, PUBLIC_TYPE_INDEX_PATH, AclLayout::Sidecar).await;
             let path = PUBLIC_TYPE_INDEX_PATH;
-            assert!(evaluate_access(Some(&doc), None, path, AccessMode::Read, None));
-            assert!(!evaluate_access(Some(&doc), None, path, AccessMode::Write, None));
-            assert!(evaluate_access(Some(&doc), Some(OWNER_WEBID), path, AccessMode::Write, None));
-            assert!(evaluate_access(Some(&doc), Some(OWNER_WEBID), path, AccessMode::Control, None));
+            assert!(evaluate_access(
+                Some(&doc),
+                None,
+                path,
+                AccessMode::Read,
+                None
+            ));
+            assert!(!evaluate_access(
+                Some(&doc),
+                None,
+                path,
+                AccessMode::Write,
+                None
+            ));
+            assert!(evaluate_access(
+                Some(&doc),
+                Some(OWNER_WEBID),
+                path,
+                AccessMode::Write,
+                None
+            ));
+            assert!(evaluate_access(
+                Some(&doc),
+                Some(OWNER_WEBID),
+                path,
+                AccessMode::Control,
+                None
+            ));
             // The grant is for this one resource, not its siblings.
             assert!(!evaluate_access(
                 Some(&doc),
@@ -783,13 +811,27 @@ mod tests {
             ] {
                 let pod = MemoryBackend::new();
                 let plan = ProvisionPlan::new("0123", "https://pod.example");
-                let outcome = provision_pod_with_acl_layout(&pod, &plan, layout).await.unwrap();
+                let outcome = provision_pod_with_acl_layout(&pod, &plan, layout)
+                    .await
+                    .unwrap();
                 assert_eq!(outcome.profile_acl, key);
                 let doc = policy(&pod, "/profile/card.jsonld", layout).await;
                 let card = "/profile/card.jsonld";
-                assert!(evaluate_access(Some(&doc), None, card, AccessMode::Read, None), "{layout:?}");
-                assert!(!evaluate_access(Some(&doc), None, card, AccessMode::Write, None), "{layout:?}");
-                assert!(evaluate_access(Some(&doc), Some(OWNER_WEBID), card, AccessMode::Write, None));
+                assert!(
+                    evaluate_access(Some(&doc), None, card, AccessMode::Read, None),
+                    "{layout:?}"
+                );
+                assert!(
+                    !evaluate_access(Some(&doc), None, card, AccessMode::Write, None),
+                    "{layout:?}"
+                );
+                assert!(evaluate_access(
+                    Some(&doc),
+                    Some(OWNER_WEBID),
+                    card,
+                    AccessMode::Write,
+                    None
+                ));
             }
         }
 
@@ -799,7 +841,10 @@ mod tests {
             let (body, meta) = pod.get(PREFS_PATH).await.unwrap();
             assert_eq!(meta.content_type, "application/ld+json");
             let prefs: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(prefs["@id"], "https://pod.example/pods/0123/settings/prefs.jsonld");
+            assert_eq!(
+                prefs["@id"],
+                "https://pod.example/pods/0123/settings/prefs.jsonld"
+            );
             assert_eq!(
                 prefs["publicTypeIndex"],
                 "https://pod.example/pods/0123/settings/publicTypeIndex.jsonld"
@@ -837,7 +882,10 @@ mod tests {
             let pod = MemoryBackend::new();
             let out = provision_pod(&pod, &plan()).await.unwrap();
             assert_eq!(out.layout, Layout::JsonLd);
-            assert_eq!(out.webid, "https://pod.example/pods/ab01/profile/card.jsonld#me");
+            assert_eq!(
+                out.webid,
+                "https://pod.example/pods/ab01/profile/card.jsonld#me"
+            );
             let (body, meta) = pod.get(JSONLD_CARD_PATH).await.unwrap();
             assert_eq!(meta.content_type, "application/ld+json");
             let card: Value = serde_json::from_slice(&body).unwrap();
@@ -857,16 +905,27 @@ mod tests {
         #[tokio::test]
         async fn a_legacy_store_keeps_its_card_and_reports_card_hash_me() {
             let pod = MemoryBackend::new();
-            pod.put(LEGACY_CARD_PATH, Bytes::from_static(b"<html>mine</html>"), "text/html")
-                .await
-                .unwrap();
+            pod.put(
+                LEGACY_CARD_PATH,
+                Bytes::from_static(b"<html>mine</html>"),
+                "text/html",
+            )
+            .await
+            .unwrap();
             let out = provision_pod(&pod, &plan()).await.unwrap();
             assert_eq!(out.layout, Layout::Legacy);
             assert_eq!(out.webid, "https://pod.example/pods/ab01/profile/card#me");
             let (body, _) = pod.get(LEGACY_CARD_PATH).await.unwrap();
-            assert_eq!(&body[..], b"<html>mine</html>", "the existing card is not replaced");
+            assert_eq!(
+                &body[..],
+                b"<html>mine</html>",
+                "the existing card is not replaced"
+            );
             assert!(!pod.exists(JSONLD_CARD_PATH).await.unwrap());
-            assert!(!pod.exists(LAYOUT_RECORD_PATH).await.unwrap(), "nothing is recorded for Legacy");
+            assert!(
+                !pod.exists(LAYOUT_RECORD_PATH).await.unwrap(),
+                "nothing is recorded for Legacy"
+            );
         }
 
         #[tokio::test]
@@ -874,12 +933,19 @@ mod tests {
             // File presence never moves a WebID: this is an ordinary document
             // on a pod that predates the record.
             let pod = MemoryBackend::new();
-            pod.put(JSONLD_CARD_PATH, Bytes::from_static(b"{}"), "application/ld+json")
-                .await
-                .unwrap();
+            pod.put(
+                JSONLD_CARD_PATH,
+                Bytes::from_static(b"{}"),
+                "application/ld+json",
+            )
+            .await
+            .unwrap();
             let out = provision_pod(&pod, &plan()).await.unwrap();
             assert_eq!(out.layout, Layout::Legacy);
-            assert!(pod.exists(LEGACY_CARD_PATH).await.unwrap(), "the WebID target is created");
+            assert!(
+                pod.exists(LEGACY_CARD_PATH).await.unwrap(),
+                "the WebID target is created"
+            );
             let (body, _) = pod.get(JSONLD_CARD_PATH).await.unwrap();
             assert_eq!(&body[..], b"{}");
         }
@@ -889,12 +955,20 @@ mod tests {
             // A legacy pod that later receives a card.jsonld.
             let legacy = MemoryBackend::new();
             legacy
-                .put(LEGACY_CARD_PATH, Bytes::from_static(b"<html/>"), "text/html")
+                .put(
+                    LEGACY_CARD_PATH,
+                    Bytes::from_static(b"<html/>"),
+                    "text/html",
+                )
                 .await
                 .unwrap();
             provision_pod(&legacy, &plan()).await.unwrap();
             legacy
-                .put(JSONLD_CARD_PATH, Bytes::from_static(b"{}"), "application/ld+json")
+                .put(
+                    JSONLD_CARD_PATH,
+                    Bytes::from_static(b"{}"),
+                    "application/ld+json",
+                )
                 .await
                 .unwrap();
             assert_eq!(profile_layout(&legacy, "").await.unwrap(), Layout::Legacy);
@@ -908,9 +982,13 @@ mod tests {
             provision_pod(&new, &plan()).await.unwrap();
             new.delete(JSONLD_CARD_PATH).await.unwrap();
             assert_eq!(profile_layout(&new, "").await.unwrap(), Layout::JsonLd);
-            new.put(LEGACY_CARD_PATH, Bytes::from_static(b"<html/>"), "text/html")
-                .await
-                .unwrap();
+            new.put(
+                LEGACY_CARD_PATH,
+                Bytes::from_static(b"<html/>"),
+                "text/html",
+            )
+            .await
+            .unwrap();
             assert_eq!(profile_layout(&new, "").await.unwrap(), Layout::JsonLd);
             // Repeating provisioning repairs the missing card, as JsonLd.
             let repaired = provision_pod(&new, &plan()).await.unwrap();
@@ -921,23 +999,44 @@ mod tests {
         #[tokio::test]
         async fn the_record_is_written_once_and_an_unrecognised_value_reads_as_legacy() {
             let pod = MemoryBackend::new();
-            assert_eq!(record_layout(&pod, "", Layout::JsonLd).await.unwrap(), Layout::JsonLd);
+            assert_eq!(
+                record_layout(&pod, "", Layout::JsonLd).await.unwrap(),
+                Layout::JsonLd
+            );
             // A second request for another layout does not overwrite it.
-            assert_eq!(record_layout(&pod, "", Layout::Legacy).await.unwrap(), Layout::JsonLd);
+            assert_eq!(
+                record_layout(&pod, "", Layout::Legacy).await.unwrap(),
+                Layout::JsonLd
+            );
             let junk = MemoryBackend::new();
-            junk.put(LAYOUT_RECORD_PATH, Bytes::from_static(b"\xff\xfe"), "text/plain")
-                .await
-                .unwrap();
+            junk.put(
+                LAYOUT_RECORD_PATH,
+                Bytes::from_static(b"\xff\xfe"),
+                "text/plain",
+            )
+            .await
+            .unwrap();
             assert_eq!(profile_layout(&junk, "").await.unwrap(), Layout::Legacy);
-            assert_eq!(record_layout(&junk, "", Layout::JsonLd).await.unwrap(), Layout::Legacy);
+            assert_eq!(
+                record_layout(&junk, "", Layout::JsonLd).await.unwrap(),
+                Layout::Legacy
+            );
         }
 
         #[tokio::test]
         async fn a_global_storage_reads_the_record_under_the_pod_prefix() {
             let global = MemoryBackend::new();
-            record_layout(&global, "/alice", Layout::JsonLd).await.unwrap();
-            assert_eq!(profile_layout(&global, "/alice").await.unwrap(), Layout::JsonLd);
-            assert_eq!(profile_layout(&global, "/bob").await.unwrap(), Layout::Legacy);
+            record_layout(&global, "/alice", Layout::JsonLd)
+                .await
+                .unwrap();
+            assert_eq!(
+                profile_layout(&global, "/alice").await.unwrap(),
+                Layout::JsonLd
+            );
+            assert_eq!(
+                profile_layout(&global, "/bob").await.unwrap(),
+                Layout::Legacy
+            );
             assert!(global.exists("/alice/.webid-layout").await.unwrap());
         }
 
@@ -945,22 +1044,38 @@ mod tests {
         async fn provisioning_twice_does_not_replace_documents_the_owner_edited() {
             let pod = MemoryBackend::new();
             provision_pod(&pod, &plan()).await.unwrap();
-            pod.put(JSONLD_CARD_PATH, Bytes::from_static(b"{\"edited\":true}"), "application/ld+json")
-                .await
-                .unwrap();
-            pod.put(PUBLIC_TYPE_INDEX_PATH, Bytes::from_static(b"{\"mine\":1}"), "application/ld+json")
-                .await
-                .unwrap();
+            pod.put(
+                JSONLD_CARD_PATH,
+                Bytes::from_static(b"{\"edited\":true}"),
+                "application/ld+json",
+            )
+            .await
+            .unwrap();
+            pod.put(
+                PUBLIC_TYPE_INDEX_PATH,
+                Bytes::from_static(b"{\"mine\":1}"),
+                "application/ld+json",
+            )
+            .await
+            .unwrap();
             provision_pod(&pod, &plan()).await.unwrap();
-            assert_eq!(&pod.get(JSONLD_CARD_PATH).await.unwrap().0[..], b"{\"edited\":true}");
-            assert_eq!(&pod.get(PUBLIC_TYPE_INDEX_PATH).await.unwrap().0[..], b"{\"mine\":1}");
+            assert_eq!(
+                &pod.get(JSONLD_CARD_PATH).await.unwrap().0[..],
+                b"{\"edited\":true}"
+            );
+            assert_eq!(
+                &pod.get(PUBLIC_TYPE_INDEX_PATH).await.unwrap().0[..],
+                b"{\"mine\":1}"
+            );
         }
 
         #[cfg(feature = "fs-backend")]
         #[tokio::test]
         async fn the_record_round_trips_on_the_filesystem_backend() {
             let dir = tempfile::tempdir().unwrap();
-            let fs = crate::storage::fs::FsBackend::new(dir.path()).await.unwrap();
+            let fs = crate::storage::fs::FsBackend::new(dir.path())
+                .await
+                .unwrap();
             let out = provision_pod(&fs, &plan()).await.unwrap();
             assert_eq!(out.layout, Layout::JsonLd);
             assert_eq!(profile_layout(&fs, "").await.unwrap(), Layout::JsonLd);

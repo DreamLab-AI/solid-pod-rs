@@ -6,6 +6,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `webid::Layout` (`JsonLd`, `Legacy`) and `webid_url_for`: the plain JSON-LD WebID profile card current JavaScriptSolidServer
+  (JSS, v0.0.231) writes at `profile/card.jsonld`, WebID `…/profile/card.jsonld#me`. New builders `webid_jsonld_document_url`,
+  `webid_jsonld_url`, `webid_legacy_document_url`, `webid_legacy_url`; generators `generate_webid_jsonld` (a `serde_json::Value`)
+  and `generate_webid_jsonld_string`; `generate_webid_html_legacy` and `generate_webid_html_with_issuer_legacy`. The card
+  carries `"owl:sameAs": {"@id": "did:nostr:<pk>"}`, the link JSS's `did:nostr` back-link check reads, so JSS accepts
+  solid-pod-rs cards. Its verification method stays `feb<hex>` (ADR-124 D-2).
+- `webid::validate_webid_jsonld` (UTF-8, at most 64 KiB, a JSON object) and `MAX_PROFILE_BYTES`.
+- `webid::profile_layout` and `record_layout`: a pod's layout is recorded **once**, at provision time, in a server-owned
+  record (`/.webid-layout`, pod-relative) that no HTTP request can write; a missing record means Legacy for ever and file
+  presence never decides it. The dotfile policy refuses the name whatever the operator's allow-list says, so a PUT, PATCH,
+  DELETE, POST `Slug`, COPY or git push cannot create, change or remove it; listings and exports never show it. The
+  record is not carried by a data-tree copy that skips dotfiles: such a pod reads as Legacy, which fails safe.
+- `provision::settings_seed`, `provision_pod_with_acl_layout`, `ProvisionOutcome::layout` and `ProvisionOutcome::profile_acl`.
+- Provisioning writes `settings/prefs.jsonld`, a JSON-LD ACL for the public type index (JSS `generateOwnerAcl` shape) and a
+  public-read ACL on the `profile/` container, so the card can be read for WebID verification.
+- Parsers (`extract_oidc_issuer`, `extract_nostr_pubkey`, `extract_cid_openid_provider`) accept both the plain JSON-LD
+  document and the legacy HTML data island; `extract_oidc_issuer` also reads the bare `oidcIssuer` term.
+
+### Changed
+
+- **Breaking:** `provision_pod` and `POST /.pods` create a JSON-LD pod: `profile/card.jsonld` (`application/ld+json`) and
+  a recorded layout, `ProvisionOutcome::webid` is `…/profile/card.jsonld#me` for a new pod, and the type-index ACL is
+  JSON-LD instead of Turtle. A store that already holds `profile/card` or `profile/card.jsonld` and has no record is a
+  pre-existing pod and stays Legacy (WebID `…/profile/card#me`).
+- **Breaking:** provisioning writes each document only when absent. It no longer replaces an existing card, type index or
+  type-index ACL on a repeat call, so a repeat repairs a half-provisioned pod without discarding an owner's edits.
+- `ProvisionOutcome` gains `layout` and `profile_acl` (construct it with the provisioning functions, not a literal).
+- The server's cross-identity resolver, WebFinger, `did:nostr` document, NIP-05 endpoint and `account delete`, and the IdP's
+  `provision_pod_keys`, follow the pod's recorded layout instead of assuming `/profile/card`. `provision_pod_keys`
+  patches the plain JSON-LD card directly for a JSON-LD pod.
+- Unchanged and not deprecated: `webid_url`, `webid_document_url`, `generate_webid_html` and
+  `generate_webid_html_with_issuer` keep their exact output; they are the legacy layout's helpers.
+
+### Documented divergences from JSS
+
+- The stored `Content-Type` is served, not one derived from the extension on every read; content negotiation is always on;
+  Turtle input is accepted; a JSON-LD body is stored without parsing it. See `PARITY-CHECKLIST.md` rows 311-313.
+
 ## [0.5.0-alpha.26] — 2026-11-24
 
 ### Fixed

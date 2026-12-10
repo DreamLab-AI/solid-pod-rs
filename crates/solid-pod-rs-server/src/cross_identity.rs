@@ -167,9 +167,13 @@ mod tests {
             .await
             .unwrap();
         let card = format!(r##"{{"@id":"#me","nostr:pubkey":"{PK}"}}"##);
-        st.put("/profile/card.jsonld", Bytes::from(card), "application/ld+json")
-            .await
-            .unwrap();
+        st.put(
+            "/profile/card.jsonld",
+            Bytes::from(card),
+            "application/ld+json",
+        )
+        .await
+        .unwrap();
         let r = PodCrossIdentity::new(st, "https://pod.example/");
         assert_eq!(
             r.linked_web_id(PK).await.as_deref(),
@@ -183,9 +187,13 @@ mod tests {
         // `card.jsonld` still resolves through its legacy card only.
         let st = Arc::new(MemoryBackend::new());
         let card = format!(r##"{{"@id":"#me","nostr:pubkey":"{PK}"}}"##);
-        st.put("/profile/card.jsonld", Bytes::from(card), "application/ld+json")
-            .await
-            .unwrap();
+        st.put(
+            "/profile/card.jsonld",
+            Bytes::from(card),
+            "application/ld+json",
+        )
+        .await
+        .unwrap();
         let r = PodCrossIdentity::new(st, "https://pod.example/");
         assert_eq!(r.linked_web_id(PK).await, None);
     }

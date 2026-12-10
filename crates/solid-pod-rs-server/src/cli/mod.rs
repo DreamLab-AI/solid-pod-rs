@@ -103,7 +103,8 @@ pub struct QuotaReconcileArgs {
 #[derive(Debug, Subcommand)]
 pub enum AccountCommand {
     /// Delete a pod account: the pod directory under `--root`, with its WebID
-    /// profile (`profile/card`), ACLs and every resource in it. Irreversible.
+    /// profile (`profile/card.jsonld`, or the legacy `profile/card`), ACLs and every
+    /// resource in it. Irreversible.
     /// The pod name stays reserved afterwards (registration refuses it) so a
     /// new owner cannot inherit the old WebID's ACL grants; delete its file
     /// under `<root>/.server/deleted-pods/` to release it.
@@ -114,7 +115,8 @@ pub enum AccountCommand {
 #[derive(Debug, Args, Clone)]
 pub struct AccountDeleteArgs {
     /// Name of the pod to delete: the single path segment `POST /.pods` created
-    /// under the storage root (`<root>/<name>/profile/card` is its WebID).
+    /// under the storage root (`<root>/<name>/profile/card.jsonld` holds its WebID
+    /// profile).
     pub user_id: String,
 
     /// Filesystem storage root the server runs on. Falls back to the

@@ -168,9 +168,14 @@ async fn provision_pod_keys_patches_the_plain_jsonld_card_of_a_jsonld_pod() {
     record_layout(store.as_ref(), "", Layout::JsonLd)
         .await
         .unwrap();
-    let card = generate_webid_jsonld_string("seed-pubkey", Some("Alice"), "https://pod.example", None);
+    let card =
+        generate_webid_jsonld_string("seed-pubkey", Some("Alice"), "https://pod.example", None);
     store
-        .put(JSONLD_CARD_PATH, Bytes::from(card.into_bytes()), "application/ld+json")
+        .put(
+            JSONLD_CARD_PATH,
+            Bytes::from(card.into_bytes()),
+            "application/ld+json",
+        )
         .await
         .unwrap();
 
@@ -183,7 +188,10 @@ async fn provision_pod_keys_patches_the_plain_jsonld_card_of_a_jsonld_pod() {
     let outcome = provision_pod_keys(storage_ref, &plan).await.unwrap();
 
     let (body, meta) = store.get(JSONLD_CARD_PATH).await.unwrap();
-    assert_eq!(meta.content_type, "application/ld+json", "stored type is kept");
+    assert_eq!(
+        meta.content_type, "application/ld+json",
+        "stored type is kept"
+    );
     let doc: serde_json::Value = serde_json::from_slice(&body).expect("still plain JSON-LD");
     assert_eq!(doc["nostr:pubkey"], outcome.pubkey_hex);
     assert_eq!(doc["@context"]["nostr"], "https://nostr.org/ns#");

@@ -973,8 +973,11 @@ async fn jss_provision_pod_seeds_profile_and_containers() {
         provision_keys: false,
     };
     let out = provision_pod(&pod, &plan).await.unwrap();
-    assert!(pod.exists("/profile/card").await.unwrap());
-    assert!(out.webid.contains("/profile/card#me"));
+    // A fresh pod is a JSON-LD pod (JSS v0.0.231): `profile/card.jsonld`.
+    assert!(pod.exists("/profile/card.jsonld").await.unwrap());
+    assert!(!pod.exists("/profile/card").await.unwrap());
+    assert!(out.webid.ends_with("/profile/card.jsonld#me"));
+    assert_eq!(out.layout, solid_pod_rs::webid::Layout::JsonLd);
 }
 
 #[tokio::test]

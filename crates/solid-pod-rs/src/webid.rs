@@ -451,7 +451,10 @@ pub fn generate_webid_jsonld(
     body.insert("isPrimaryTopicOf".into(), json!(""));
     body.insert("mainEntityOfPage".into(), json!(""));
     body.insert("controller".into(), json!(&webid));
-    body.insert("owl:sameAs".into(), json!({ "@id": format!("did:nostr:{pubkey}") }));
+    body.insert(
+        "owl:sameAs".into(),
+        json!({ "@id": format!("did:nostr:{pubkey}") }),
+    );
     body.insert("inbox".into(), json!(format!("{pod_url}inbox/")));
     body.insert("storage".into(), json!(&pod_url));
     body.insert(
@@ -516,8 +519,8 @@ fn parse_json_ld(data: &[u8]) -> Result<Option<Value>, String> {
     let text =
         std::str::from_utf8(data).map_err(|_| "WebID profile must be valid UTF-8".to_string())?;
     if text.trim_start().starts_with('{') {
-        let value: Value = serde_json::from_str(text)
-            .map_err(|e| format!("WebID JSON-LD parse error: {e}"))?;
+        let value: Value =
+            serde_json::from_str(text).map_err(|e| format!("WebID JSON-LD parse error: {e}"))?;
         return Ok(Some(value));
     }
     let start = match text.find("application/ld+json") {
@@ -661,9 +664,7 @@ pub fn extract_cid_openid_provider(data: &[u8]) -> Result<Option<String>, String
 /// ```
 pub fn validate_webid_jsonld(data: &[u8]) -> Result<(), String> {
     if data.len() > MAX_PROFILE_BYTES {
-        return Err(format!(
-            "WebID profile exceeds {MAX_PROFILE_BYTES} bytes"
-        ));
+        return Err(format!("WebID profile exceeds {MAX_PROFILE_BYTES} bytes"));
     }
     let text =
         std::str::from_utf8(data).map_err(|_| "WebID profile must be valid UTF-8".to_string())?;
@@ -993,12 +994,30 @@ mod tests {
         let jss_terms = [
             ("inbox", json!({"@id": "ldp:inbox", "@type": "@id"})),
             ("storage", json!({"@id": "pim:storage", "@type": "@id"})),
-            ("oidcIssuer", json!({"@id": "solid:oidcIssuer", "@type": "@id"})),
-            ("authentication", json!({"@id": "cid:authentication", "@type": "@id", "@container": "@set"})),
-            ("assertionMethod", json!({"@id": "cid:assertionMethod", "@type": "@id", "@container": "@set"})),
-            ("publicKeyJwk", json!({"@id": "cid:publicKeyJwk", "@type": "@json"})),
-            ("verificationMethod", json!({"@id": "cid:verificationMethod", "@container": "@set"})),
-            ("service", json!({"@id": "cid:service", "@container": "@set"})),
+            (
+                "oidcIssuer",
+                json!({"@id": "solid:oidcIssuer", "@type": "@id"}),
+            ),
+            (
+                "authentication",
+                json!({"@id": "cid:authentication", "@type": "@id", "@container": "@set"}),
+            ),
+            (
+                "assertionMethod",
+                json!({"@id": "cid:assertionMethod", "@type": "@id", "@container": "@set"}),
+            ),
+            (
+                "publicKeyJwk",
+                json!({"@id": "cid:publicKeyJwk", "@type": "@json"}),
+            ),
+            (
+                "verificationMethod",
+                json!({"@id": "cid:verificationMethod", "@container": "@set"}),
+            ),
+            (
+                "service",
+                json!({"@id": "cid:service", "@container": "@set"}),
+            ),
             ("Multikey", json!("cid:Multikey")),
         ];
         for (term, def) in jss_terms {
@@ -1046,7 +1065,8 @@ mod tests {
     fn parsers_accept_both_shapes() {
         let issuer = Some("https://op.example.org");
         let jsonld = generate_webid_jsonld_string("ab", Some("A"), "https://p.example.org", issuer);
-        let html = generate_webid_html_with_issuer("ab", Some("A"), "https://p.example.org", issuer);
+        let html =
+            generate_webid_html_with_issuer("ab", Some("A"), "https://p.example.org", issuer);
         for body in [jsonld.as_bytes(), html.as_bytes()] {
             assert_eq!(
                 extract_oidc_issuer(body).unwrap().as_deref(),
@@ -1065,7 +1085,9 @@ mod tests {
         let mut v: Value = serde_json::from_str(&jsonld).unwrap();
         v["nostr:pubkey"] = json!("cd");
         assert_eq!(
-            extract_nostr_pubkey(v.to_string().as_bytes()).unwrap().as_deref(),
+            extract_nostr_pubkey(v.to_string().as_bytes())
+                .unwrap()
+                .as_deref(),
             Some("cd")
         );
         // Malformed plain JSON-LD is an error, not "absent".
@@ -1089,11 +1111,26 @@ mod tests {
     fn url_helpers_by_layout() {
         let base = "https://pods.example.org";
         assert_eq!(webid_url(base, "ab"), webid_legacy_url(base, "ab"));
-        assert_eq!(webid_url(base, "ab"), "https://pods.example.org/pods/ab/profile/card#me");
-        assert_eq!(webid_document_url(base, "ab"), "https://pods.example.org/pods/ab/profile/card");
-        assert_eq!(webid_jsonld_document_url(base, "ab"), "https://pods.example.org/pods/ab/profile/card.jsonld");
-        assert_eq!(webid_url_for(base, "ab", Layout::JsonLd), webid_jsonld_url(base, "ab"));
-        assert_eq!(webid_url_for(base, "ab", Layout::Legacy), webid_url(base, "ab"));
+        assert_eq!(
+            webid_url(base, "ab"),
+            "https://pods.example.org/pods/ab/profile/card#me"
+        );
+        assert_eq!(
+            webid_document_url(base, "ab"),
+            "https://pods.example.org/pods/ab/profile/card"
+        );
+        assert_eq!(
+            webid_jsonld_document_url(base, "ab"),
+            "https://pods.example.org/pods/ab/profile/card.jsonld"
+        );
+        assert_eq!(
+            webid_url_for(base, "ab", Layout::JsonLd),
+            webid_jsonld_url(base, "ab")
+        );
+        assert_eq!(
+            webid_url_for(base, "ab", Layout::Legacy),
+            webid_url(base, "ab")
+        );
     }
 
     #[test]
@@ -1108,7 +1145,10 @@ mod tests {
         assert_eq!(body["@id"], "https://p.example.org/pods/ab/profile/card#me");
         assert_eq!(body["schema:identifier"], "did:nostr:ab");
         assert_eq!(body["solid:account"], "https://p.example.org/pods/ab/");
-        assert_eq!(body["solid:publicTypeIndex"], "https://p.example.org/pods/ab/settings/publicTypeIndex");
+        assert_eq!(
+            body["solid:publicTypeIndex"],
+            "https://p.example.org/pods/ab/settings/publicTypeIndex"
+        );
         assert!(body.get("owl:sameAs").is_none());
     }
 }

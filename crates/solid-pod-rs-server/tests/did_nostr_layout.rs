@@ -35,7 +35,9 @@ async fn get(storage: Arc<MemoryBackend>) -> (u16, serde_json::Value) {
 #[actix_web::test]
 async fn a_recorded_jsonld_pod_resolves_through_card_jsonld() {
     let st = Arc::new(MemoryBackend::new());
-    record_layout(st.as_ref(), "", Layout::JsonLd).await.unwrap();
+    record_layout(st.as_ref(), "", Layout::JsonLd)
+        .await
+        .unwrap();
     st.put("/profile/card.jsonld", card(), "application/ld+json")
         .await
         .unwrap();
