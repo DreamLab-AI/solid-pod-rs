@@ -113,8 +113,8 @@ one. After copying a JSS data tree, write
 so it can only be set on disk.
 
 Write it exactly. The accepted contents are `jsonld` or `jsonld` plus a single
-trailing newline (and the server's own interrupted-provisioning form,
-`jsonld`, newline, `provisioning`). A different spelling or case (`json-ld`,
+trailing newline (and the server's own interrupted-provisioning forms,
+`jsonld`, newline, `provisioning`, optionally newline and a 64-digit lower-case hex key; never write these by hand). A different spelling or case (`json-ld`,
 `JSONLD`), an empty file, a byte-order mark, a carriage return, a NUL byte or
 any extra text makes the record **damaged**. The server does not guess: a
 damaged record is an error, every endpoint that needs the layout (WebFinger,

@@ -116,6 +116,22 @@ pub trait Storage: Send + Sync + 'static {
     /// indicates a sub-container.
     async fn list(&self, container: &str) -> Result<Vec<String>, PodError>;
 
+    /// `true` when `container` holds **nothing at all**: no resource, no
+    /// sub-container, and no metadata sidecar of either.
+    ///
+    /// [`list`](Storage::list) hides a backend's own bookkeeping (the
+    /// filesystem backend's `*.meta.json` sidecars), so "the listing is empty"
+    /// is not "nothing was ever stored here". Provisioning decides whether a
+    /// pod is new from this answer. The default is the listing being empty; a
+    /// backend that hides entries from `list` must override it.
+    async fn holds_nothing(&self, container: &str) -> Result<bool, PodError> {
+        match self.list(container).await {
+            Ok(entries) => Ok(entries.is_empty()),
+            Err(PodError::NotFound(_)) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Fetch metadata without the body.
     async fn head(&self, path: &str) -> Result<ResourceMeta, PodError>;
 

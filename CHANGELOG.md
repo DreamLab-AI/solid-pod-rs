@@ -22,8 +22,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `LayoutRecord`: a pod's layout is recorded **once**, at provision time, in a server-owned record (`/.webid-layout`,
   pod-relative) that no HTTP request to `solid-pod-rs-server` can write; a missing record means Legacy for ever and file
   presence never decides it. Only an **absent** record is Legacy: a record that exists but is not exactly `jsonld`
-  (one optional trailing newline allowed; or the server's interrupted-provisioning form `jsonld`, newline,
-  `provisioning`) is an error. `profile_layout` returns `Err`, the server's WebFinger, `did:nostr`, NIP-05 and pod-creation
+  (one optional trailing newline allowed; or the server's interrupted-provisioning forms `jsonld`, newline,
+  `provisioning`, optionally followed by a newline and the 64 lower-case hex digits of the key that began the creation)
+  is an error. `begin_layout_record` takes that key (`Option<&str>`); `LayoutRecord::JsonLdProvisioning` carries it as
+  `began_by`. `profile_layout` returns `Err`, the server's WebFinger, `did:nostr`, NIP-05 and pod-creation
   routes answer 503, and provisioning refuses to write anything over it. An empty file, `json-ld`, a BOM, a NUL or a
   carriage return are all damaged. `Layout::from_record` now returns `Option<Layout>`. The dotfile policy (`DotfileAllowlist::is_allowed`, `is_path_allowed`)
   refuses the name whatever the operator's allow-list says, so a PUT, PATCH, DELETE, POST `Slug` or COPY cannot create,
@@ -67,8 +69,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   so the key-based elevation (`try_elevate`) does not apply to them.
 - A creation that crashed after recording the layout (`POST /.pods` now writes the record first, in its interrupted form)
   is completed by repeating the request instead of answering 409, and `account delete` accepts a pod directory that holds
-  the record but no card yet. A resumed card carries no key, because the retrying caller is not necessarily the one who
-  began the creation. A damaged record answers 503.
+  the record but no card yet. Only the party that began the creation may finish it: the interrupted record names the key the
+  beginning request proved (or none), a retry must prove the same key (an anonymous creation may be resumed anonymously),
+  and anyone else gets 409 and nothing is written. A resumed creation writes the card exactly as the first attempt would,
+  key included. A damaged record answers 503.
+- **Client-visible changes to `POST /.pods` and `POST /api/accounts/new`:** (1) registering a 64-hex pod name without
+  signing with that key is now 403; (2) an `Authorization` header that is present but does not verify (bad signature, wrong
+  URL, stale clock, replayed token) is 401 and creates nothing, where it used to fall through to an anonymous creation;
+  (3) the NIP-98 signature must cover the request body (a `payload` tag), so a token signed for one pod name cannot create
+  another; (4) the JSON body is parsed from the raw bytes, so a malformed body is 400 whatever the `Content-Type`.
+- `/_admin/provision/<pk>` now rejects an upper-case key, as its error text always said (Stratum sends lower case).
+- `Storage::holds_nothing(container)` (default: the listing is empty). The filesystem backend overrides it to count
+  `*.meta.json` sidecars, so a directory holding only sidecars is not a new pod. `provision_pod`, `planned_webid` and
+  `POST /.pods` use it. Embedders must pass the root ACL and containers in the plan rather than writing them first, and a
+  pod emptied of every resource and provisioned again is treated as new.
 - **Behaviour change:** `DotfileAllowlist::is_allowed` and `is_path_allowed` refuse any path segment whose case-folded form
   starts with `.webid-layout` (so `.webid-layouts` too, the same prefix match `.meta.json` has), even when an operator
   allow-list names it.

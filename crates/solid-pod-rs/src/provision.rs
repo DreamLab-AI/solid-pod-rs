@@ -329,7 +329,7 @@ enum Disposition {
 async fn disposition<S: Storage + ?Sized>(storage: &S) -> Result<Disposition, PodError> {
     Ok(match read_layout_record(storage, "").await? {
         Some(LayoutRecord::JsonLd) => Disposition::Complete,
-        Some(LayoutRecord::JsonLdProvisioning) => Disposition::Provision,
+        Some(LayoutRecord::JsonLdProvisioning { .. }) => Disposition::Provision,
         None => {
             if store_is_empty(storage).await? {
                 Disposition::Provision
@@ -340,13 +340,10 @@ async fn disposition<S: Storage + ?Sized>(storage: &S) -> Result<Disposition, Po
     })
 }
 
-/// `true` when nothing at all is stored in the pod-scoped view.
+/// `true` when nothing at all is stored in the pod-scoped view, not even a
+/// backend's metadata sidecar ([`Storage::holds_nothing`]).
 async fn store_is_empty<S: Storage + ?Sized>(storage: &S) -> Result<bool, PodError> {
-    match storage.list("/").await {
-        Ok(entries) => Ok(entries.is_empty()),
-        Err(PodError::NotFound(_)) => Ok(true),
-        Err(e) => Err(e),
-    }
+    storage.holds_nothing("/").await
 }
 
 /// The WebID [`provision_pod`] will give the pod `plan` describes on `storage`.
@@ -357,7 +354,19 @@ async fn store_is_empty<S: Storage + ?Sized>(storage: &S) -> Result<bool, PodErr
 /// new JSON-LD pod (WebID `…/profile/card.jsonld#me`) would lock the owner out.
 ///
 /// The answer is the recorded layout, or JSON-LD for an empty store, or the
-/// legacy layout for any other store that has no record.
+/// legacy layout for any other store that has no record. It shares one
+/// decision function with [`provision_pod`], so the two agree for the same
+/// store contents.
+///
+/// **Do not write anything into the store between this call and
+/// `provision_pod`.** A store that already holds an ACL, a container or any
+/// other resource is not empty, so it provisions as Legacy; an embedder that
+/// writes its own root ACL or containers first would see this function answer
+/// JSON-LD and `provision_pod` answer Legacy. Pass the root ACL
+/// (`plan.root_acl`) and the containers (`plan.containers`) in the plan
+/// instead. Likewise, a pod that has been emptied of every resource and is
+/// provisioned again is **new** (it is JSON-LD), because nothing is left to
+/// orphan; a pod that merely has no card is not empty.
 ///
 /// # Errors
 ///
@@ -374,6 +383,11 @@ pub async fn planned_webid<S: Storage + ?Sized>(
 }
 
 /// Seed a pod on the provided storage.
+///
+/// Pass the root ACL and the containers in `plan`; do not write them to the
+/// store beforehand, or the pod no longer looks new and is provisioned as
+/// Legacy (see [`planned_webid`]). A pod emptied of every resource, a
+/// filesystem sidecar included, and provisioned again is treated as new.
 ///
 /// * Decides the pod's WebID [`Layout`] **once** and records it in the
 ///   server-owned layout record ([`crate::webid::LAYOUT_RECORD_PATH`]) before
@@ -439,7 +453,7 @@ pub async fn provision_pod_with_acl_layout<S: Storage + ?Sized>(
     // interrupted (repeating the call finishes it), never a Legacy WebID
     // pointing at nothing.
     if disposition == Disposition::Provision {
-        begin_layout_record(storage, "").await?;
+        begin_layout_record(storage, "", None).await?;
     }
 
     // Ensure the pod root + default containers exist.
@@ -1272,6 +1286,78 @@ mod tests {
             assert_eq!(&pod.get(PREFS_PATH).await.unwrap().0[..], b"{\"mine\":1}");
             let (rec, _) = pod.get(LAYOUT_RECORD_PATH).await.unwrap();
             assert_eq!(&rec[..], b"jsonld\n", "marked complete");
+        }
+
+        #[tokio::test]
+        async fn a_keyed_interrupted_record_is_read_and_a_bad_key_is_damaged() {
+            let key = "ab".repeat(32);
+            let pod = MemoryBackend::new();
+            let body = format!("jsonld\nprovisioning\n{key}\n");
+            pod.put(
+                LAYOUT_RECORD_PATH,
+                Bytes::from(body.into_bytes()),
+                "text/plain",
+            )
+            .await
+            .unwrap();
+            assert_eq!(profile_layout(&pod, "").await.unwrap(), Layout::JsonLd);
+            let rec = crate::webid::read_layout_record(&pod, "")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rec.began_by(), Some(key.as_str()));
+            for bad in [key.to_uppercase(), "ab".repeat(31), format!("{key}x")] {
+                let pod = MemoryBackend::new();
+                let body = format!("jsonld\nprovisioning\n{bad}\n");
+                pod.put(
+                    LAYOUT_RECORD_PATH,
+                    Bytes::from(body.into_bytes()),
+                    "text/plain",
+                )
+                .await
+                .unwrap();
+                assert!(profile_layout(&pod, "").await.is_err(), "{bad}");
+            }
+            // begin_layout_record refuses a key it could not read back.
+            let fresh = MemoryBackend::new();
+            assert!(
+                crate::webid::begin_layout_record(&fresh, "", Some("NOT-A-KEY"))
+                    .await
+                    .is_err()
+            );
+        }
+
+        #[cfg(feature = "fs-backend")]
+        #[tokio::test]
+        async fn a_filesystem_pod_holding_only_sidecars_is_not_new() {
+            let dir = tempfile::tempdir().unwrap();
+            // `list` hides a `*.meta.json` sidecar, but it is content.
+            std::fs::write(dir.path().join("notes.txt.meta.json"), "{}").unwrap();
+            let fs = crate::storage::fs::FsBackend::new(dir.path())
+                .await
+                .unwrap();
+            assert!(
+                fs.list("/").await.unwrap().is_empty(),
+                "the listing hides it"
+            );
+            assert!(!fs.holds_nothing("/").await.unwrap());
+            let out = provision_pod(&fs, &plan()).await.unwrap();
+            assert_eq!(out.layout, Layout::Legacy);
+            assert!(!dir.path().join(".webid-layout").exists());
+            // A truly empty directory is new, and planned_webid agrees.
+            let empty = tempfile::tempdir().unwrap();
+            let fs = crate::storage::fs::FsBackend::new(empty.path())
+                .await
+                .unwrap();
+            assert!(fs.holds_nothing("/").await.unwrap());
+            assert!(planned_webid(&fs, &plan())
+                .await
+                .unwrap()
+                .ends_with("card.jsonld#me"));
+            assert_eq!(
+                provision_pod(&fs, &plan()).await.unwrap().layout,
+                Layout::JsonLd
+            );
         }
 
         #[tokio::test]

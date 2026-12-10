@@ -270,6 +270,12 @@ jobs:
         run: cargo test --workspace --all-targets
       - name: cargo test --workspace --doc
         run: cargo test --workspace --doc
+      # Default features compile some of the server's own test files to zero
+      # tests (`webid_layout_http` needs dev-bearer, `did_nostr_layout` needs
+      # did-nostr, `nip05_endpoint_integration` needs nip05-endpoint). Run the
+      # server and IdP crates with every feature so those files execute.
+      - name: cargo test server + idp --all-features
+        run: cargo test -p solid-pod-rs-server -p solid-pod-rs-idp --all-features --all-targets
 
   # ---------------------------------------------------------------------------
   # Scheduled-only: the SPARQL-update fuzz target and the criterion benches are

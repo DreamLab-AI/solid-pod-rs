@@ -112,12 +112,20 @@ impl Layout {
     /// assert_eq!(Layout::from_record(b""), None);
     /// ```
     pub fn from_record(bytes: &[u8]) -> Option<Layout> {
-        LayoutRecord::parse(bytes).map(LayoutRecord::layout)
+        LayoutRecord::parse(bytes).map(|r| r.layout())
     }
 }
 
 /// A parsed layout record: the layout plus whether the provisioning that wrote
-/// it finished.
+/// it finished, and, if it did not, who began it.
+///
+/// The accepted bodies (one optional trailing `\n` after any of them):
+///
+/// | Body | Meaning |
+/// |---|---|
+/// | `jsonld` | JSON-LD pod, provisioning complete (also what an operator writes by hand) |
+/// | `jsonld\nprovisioning` | interrupted; begun by a caller that proved no key |
+/// | `jsonld\nprovisioning\n<64 lower-case hex>` | interrupted; begun by the holder of that key |
 ///
 /// # Examples
 ///
@@ -129,47 +137,89 @@ impl Layout {
 /// assert_eq!(done.layout(), Layout::JsonLd);
 /// assert!(!done.is_interrupted());
 ///
-/// let part = LayoutRecord::parse(b"jsonld\nprovisioning\n").unwrap();
-/// assert!(part.is_interrupted());
+/// let anon = LayoutRecord::parse(b"jsonld\nprovisioning\n").unwrap();
+/// assert_eq!(anon, LayoutRecord::JsonLdProvisioning { began_by: None });
 ///
-/// // Exact match only: no BOM, no CR, no other text, no empty record.
-/// for bad in [&b""[..], b"json-ld\n", b"jsonld\0", b"\xEF\xBB\xBFjsonld\n", b"jsonld\r\n", b"jsonld\n\n"] {
+/// let key = "ab".repeat(32);
+/// let body = format!("jsonld\nprovisioning\n{key}\n");
+/// let keyed = LayoutRecord::parse(body.as_bytes()).unwrap();
+/// assert_eq!(keyed.began_by(), Some(key.as_str()));
+///
+/// // Exact match only: no BOM, no CR, no other text, no empty record, no
+/// // upper-case or short key.
+/// for bad in [&b""[..], b"json-ld\n", b"jsonld\0", b"\xEF\xBB\xBFjsonld\n", b"jsonld\r\n", b"jsonld\n\n",
+///             b"jsonld\nprovisioning\nAB", b"jsonld\nprovisioning\n\n"] {
 ///     assert_eq!(LayoutRecord::parse(bad), None);
 /// }
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayoutRecord {
     /// `jsonld`: a JSON-LD pod, provisioning complete.
     JsonLd,
-    /// `jsonld` then `provisioning`: a JSON-LD pod whose first provisioning
-    /// was interrupted and may be resumed.
-    JsonLdProvisioning,
+    /// A JSON-LD pod whose first provisioning was interrupted and may be
+    /// resumed, by the same party only.
+    JsonLdProvisioning {
+        /// The lower-case hex key the beginning request proved control of, or
+        /// `None` for an anonymous beginning.
+        began_by: Option<String>,
+    },
 }
 
 impl LayoutRecord {
-    /// Parse a record **exactly**. One optional trailing `\n` is allowed and
-    /// nothing else: the accepted bodies are `jsonld`, `jsonld\n`,
-    /// `jsonld\nprovisioning` and `jsonld\nprovisioning\n`. Anything else
-    /// (empty, a byte-order mark, a NUL, different spelling or case, `\r\n`,
-    /// non-UTF-8) is `None`, which readers must treat as a damaged record and
-    /// refuse, never as [`Layout::Legacy`].
+    /// Parse a record **exactly**; see the type's table. Anything else (empty,
+    /// a byte-order mark, a NUL, different spelling or case, `\r\n`,
+    /// non-UTF-8, a key that is not 64 lower-case hex digits) is `None`, which
+    /// readers must treat as a damaged record and refuse, never as
+    /// [`Layout::Legacy`].
     pub fn parse(bytes: &[u8]) -> Option<LayoutRecord> {
         let text = std::str::from_utf8(bytes).ok()?;
-        match text.strip_suffix('\n').unwrap_or(text) {
-            "jsonld" => Some(LayoutRecord::JsonLd),
-            "jsonld\nprovisioning" => Some(LayoutRecord::JsonLdProvisioning),
-            _ => None,
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        if text == "jsonld" {
+            return Some(LayoutRecord::JsonLd);
+        }
+        let rest = text.strip_prefix("jsonld\nprovisioning")?;
+        if rest.is_empty() {
+            return Some(LayoutRecord::JsonLdProvisioning { began_by: None });
+        }
+        let key = rest.strip_prefix('\n')?;
+        let is_key = key.len() == 64
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        is_key.then(|| LayoutRecord::JsonLdProvisioning {
+            began_by: Some(key.to_string()),
+        })
+    }
+
+    /// The record's bytes, as written.
+    pub fn render(&self) -> String {
+        match self {
+            LayoutRecord::JsonLd => LAYOUT_RECORD_JSONLD.to_string(),
+            LayoutRecord::JsonLdProvisioning { began_by: None } => {
+                LAYOUT_RECORD_JSONLD_PROVISIONING.to_string()
+            }
+            LayoutRecord::JsonLdProvisioning {
+                began_by: Some(key),
+            } => format!("{LAYOUT_RECORD_JSONLD_PROVISIONING}{key}\n"),
         }
     }
 
     /// The layout the record fixes.
-    pub fn layout(self) -> Layout {
+    pub fn layout(&self) -> Layout {
         Layout::JsonLd
     }
 
     /// `true` when the first provisioning of the pod did not finish.
-    pub fn is_interrupted(self) -> bool {
-        self == LayoutRecord::JsonLdProvisioning
+    pub fn is_interrupted(&self) -> bool {
+        matches!(self, LayoutRecord::JsonLdProvisioning { .. })
+    }
+
+    /// The key that began an interrupted provisioning, if it proved one.
+    pub fn began_by(&self) -> Option<&str> {
+        match self {
+            LayoutRecord::JsonLdProvisioning { began_by } => began_by.as_deref(),
+            LayoutRecord::JsonLd => None,
+        }
     }
 }
 
@@ -832,32 +882,45 @@ pub async fn profile_layout<S: crate::storage::Storage + ?Sized>(
 ) -> Result<Layout, crate::error::PodError> {
     Ok(read_layout_record(storage, pod_prefix)
         .await?
-        .map_or(Layout::Legacy, LayoutRecord::layout))
+        .map_or(Layout::Legacy, |r| r.layout()))
 }
 
-/// Write the layout record of a pod that has none, in the *interrupted* state
-/// ([`LAYOUT_RECORD_JSONLD_PROVISIONING`]). Returns the state now in force: an
-/// existing record is returned untouched and never overwritten.
+/// Write the layout record of a pod that has none, in the *interrupted* state,
+/// naming who began it (`began_by`: the lower-case hex key the beginning
+/// request proved, or `None`). Returns the record now in force: an existing
+/// record is returned untouched and never overwritten, so the caller compares
+/// [`LayoutRecord::began_by`] with its own proof before it resumes.
 ///
 /// # Errors
 ///
-/// As [`read_layout_record`]: a damaged record is an error.
+/// As [`read_layout_record`]: a damaged record is an error. A `began_by` that
+/// is not 64 lower-case hex digits is [`PodError::InvalidPath`](crate::error::PodError::InvalidPath).
 #[cfg(feature = "tokio-runtime")]
 pub async fn begin_layout_record<S: crate::storage::Storage + ?Sized>(
     storage: &S,
     pod_prefix: &str,
+    began_by: Option<&str>,
 ) -> Result<LayoutRecord, crate::error::PodError> {
     if let Some(existing) = read_layout_record(storage, pod_prefix).await? {
         return Ok(existing);
     }
+    let record = LayoutRecord::JsonLdProvisioning {
+        began_by: began_by.map(str::to_string),
+    };
+    let body = record.render();
+    if LayoutRecord::parse(body.as_bytes()).as_ref() != Some(&record) {
+        return Err(crate::error::PodError::InvalidPath(
+            "layout record key must be 64 lower-case hex digits".into(),
+        ));
+    }
     storage
         .put(
             &layout_record_key(pod_prefix),
-            bytes::Bytes::from_static(LAYOUT_RECORD_JSONLD_PROVISIONING.as_bytes()),
+            bytes::Bytes::from(body.into_bytes()),
             "text/plain",
         )
         .await?;
-    Ok(LayoutRecord::JsonLdProvisioning)
+    Ok(record)
 }
 
 /// Mark a pod's provisioning complete: rewrite an interrupted record as
@@ -870,7 +933,7 @@ pub async fn complete_layout_record<S: crate::storage::Storage + ?Sized>(
 ) -> Result<(), crate::error::PodError> {
     match read_layout_record(storage, pod_prefix).await? {
         Some(LayoutRecord::JsonLd) => Ok(()),
-        Some(LayoutRecord::JsonLdProvisioning) => {
+        Some(LayoutRecord::JsonLdProvisioning { .. }) => {
             storage
                 .put(
                     &layout_record_key(pod_prefix),

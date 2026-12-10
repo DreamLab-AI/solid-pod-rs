@@ -26,9 +26,9 @@ fn xonly(sk_hex: &str) -> String {
     hex::encode(signing.verifying_key().to_bytes())
 }
 
-/// NIP-98 header for `POST path` signed by `sk_hex`; each call is a distinct
-/// event so the process-wide replay guard never trips.
-fn nip98_post(sk_hex: &str, path: &str) -> String {
+/// NIP-98 header for `POST path` with `body`, signed by `sk_hex`; each call is
+/// a distinct event so the process-wide replay guard never trips.
+fn nip98_post(sk_hex: &str, path: &str, body: &[u8]) -> String {
     static LAST: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
     let wall = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -40,7 +40,7 @@ fn nip98_post(sk_hex: &str, path: &str) -> String {
         *last
     };
     let url = format!("http://localhost:8080{path}");
-    let token = nip98::mint_with_payload(&url, "POST", None, sk_hex, now).expect("mint");
+    let token = nip98::mint_with_payload(&url, "POST", Some(body), sk_hex, now).expect("mint");
     format!("Nostr {token}")
 }
 
@@ -48,6 +48,11 @@ fn open_state(storage: Arc<dyn Storage>) -> AppState {
     let mut state = AppState::new(storage);
     state.nodeinfo.open_registrations = true;
     state
+}
+
+fn body_for(uri: &str, name: &str) -> String {
+    let field = if uri == "/.pods" { "name" } else { "username" };
+    serde_json::json!({ field: name }).to_string()
 }
 
 /// POST the creation request; returns the status and, on success, the card.
@@ -58,13 +63,13 @@ async fn create(
     signer: Option<&str>,
 ) -> (u16, Option<serde_json::Value>) {
     let app = test::init_service(build_app(open_state(storage.clone()))).await;
-    let field = if uri == "/.pods" { "name" } else { "username" };
+    let payload = body_for(uri, name);
     let mut req = test::TestRequest::post()
         .uri(uri)
         .insert_header(("content-type", "application/json"))
-        .set_payload(serde_json::json!({ field: name }).to_string());
+        .set_payload(payload.clone());
     if let Some(sk) = signer {
-        req = req.insert_header(("authorization", nip98_post(sk, uri)));
+        req = req.insert_header(("authorization", nip98_post(sk, uri, payload.as_bytes())));
     }
     let status = test::call_service(&app, req.to_request())
         .await
@@ -177,12 +182,17 @@ async fn crashed_fs(name: &str) -> (Arc<dyn Storage>, tempfile::TempDir) {
 }
 
 #[actix_web::test]
-async fn a_retry_completes_a_creation_that_crashed_after_the_record() {
+async fn an_anonymously_begun_creation_is_resumed_anonymously() {
     for uri in BOTH {
         let (storage, _tmp) = crashed_fs("carol").await;
-        // The retry is signed, but it is not necessarily the caller that began
-        // the creation, so the resumed card binds no key.
-        let (status, card) = create(&storage, uri, "carol", Some(SK_A)).await;
+        // A signed retry is not the party that began it: 409, nothing written.
+        assert_eq!(
+            create(&storage, uri, "carol", Some(SK_A)).await.0,
+            409,
+            "{uri}"
+        );
+        assert!(!storage.exists("/carol/profile/card.jsonld").await.unwrap());
+        let (status, card) = create(&storage, uri, "carol", None).await;
         assert_eq!(status, 201, "{uri}: the retry must complete the pod");
         let card = card.unwrap();
         assert!(card.get("owl:sameAs").is_none(), "{uri}");
@@ -201,8 +211,186 @@ async fn a_retry_completes_a_creation_that_crashed_after_the_record() {
         ] {
             assert!(storage.exists(path).await.unwrap(), "{uri}: {path}");
         }
-        // Now it is a finished pod: a third attempt conflicts.
+        // Now it is a finished pod: a further attempt conflicts.
         assert_eq!(create(&storage, uri, "carol", None).await.0, 409, "{uri}");
+    }
+}
+
+/// A creation `SK_A` began and did not finish: its record names that key.
+async fn keyed_crash(name: &str) -> (Arc<dyn Storage>, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let fs = FsBackend::new(tmp.path()).await.unwrap();
+    let record = format!("{LAYOUT_RECORD_JSONLD_PROVISIONING}{}\n", xonly(SK_A));
+    fs.put(
+        &format!("/{name}/.webid-layout"),
+        Bytes::from(record.into_bytes()),
+        "text/plain",
+    )
+    .await
+    .unwrap();
+    (Arc::new(fs), tmp)
+}
+
+#[actix_web::test]
+async fn only_the_party_that_began_a_keyed_creation_can_resume_it() {
+    let key = xonly(SK_A);
+    for uri in BOTH {
+        let (storage, _tmp) = keyed_crash("dana").await;
+        // A stranger, and an anonymous caller, are refused and write nothing.
+        assert_eq!(
+            create(&storage, uri, "dana", Some(SK_B)).await.0,
+            409,
+            "{uri}"
+        );
+        assert_eq!(create(&storage, uri, "dana", None).await.0, 409, "{uri}");
+        for path in [
+            "/dana/profile/card.jsonld",
+            "/dana.acl",
+            "/dana/settings/prefs.jsonld",
+        ] {
+            assert!(
+                !storage.exists(path).await.unwrap(),
+                "{uri}: {path} written"
+            );
+        }
+        // The creator's retry completes it, with the key in the card.
+        let (status, card) = create(&storage, uri, "dana", Some(SK_A)).await;
+        assert_eq!(status, 201, "{uri}");
+        let card = card.unwrap();
+        assert_eq!(
+            card["owl:sameAs"]["@id"],
+            format!("did:nostr:{key}"),
+            "{uri}"
+        );
+        let (record, _) = storage.get("/dana/.webid-layout").await.unwrap();
+        assert_eq!(&record[..], LAYOUT_RECORD_JSONLD.as_bytes());
+    }
+}
+
+#[actix_web::test]
+async fn a_stranger_cannot_restore_an_acl_the_owner_deleted_on_an_unfinished_pod() {
+    let (storage, _tmp) = keyed_crash("erin").await;
+    // The creator's first attempt got as far as the ACL tree and the card but
+    // failed before the record was marked complete: put those files by hand.
+    for (path, body) in [
+        ("/erin.acl", "acl"),
+        ("/erin/profile.acl", "acl"),
+        ("/erin/profile/card.jsonld", "{}"),
+    ] {
+        storage
+            .put(path, Bytes::from(body.as_bytes().to_vec()), "text/plain")
+            .await
+            .unwrap();
+    }
+    storage.delete("/erin/profile.acl").await.unwrap();
+    for uri in BOTH {
+        assert_eq!(
+            create(&storage, uri, "erin", Some(SK_B)).await.0,
+            409,
+            "{uri}"
+        );
+        assert_eq!(create(&storage, uri, "erin", None).await.0, 409, "{uri}");
+        assert!(
+            !storage.exists("/erin/profile.acl").await.unwrap(),
+            "{uri}: a stranger restored the deleted ACL"
+        );
+    }
+}
+
+// ── the proof must verify, and it covers the body ──────────────────────────
+
+/// POST `body` with an explicit `Authorization` value.
+async fn post_raw(
+    storage: &Arc<dyn Storage>,
+    uri: &str,
+    body: &str,
+    authorization: Option<String>,
+) -> u16 {
+    let app = test::init_service(build_app(open_state(storage.clone()))).await;
+    let mut req = test::TestRequest::post()
+        .uri(uri)
+        .insert_header(("content-type", "application/json"))
+        .set_payload(body.to_string());
+    if let Some(value) = authorization {
+        req = req.insert_header(("authorization", value));
+    }
+    test::call_service(&app, req.to_request())
+        .await
+        .status()
+        .as_u16()
+}
+
+#[actix_web::test]
+async fn a_signature_for_one_pod_name_cannot_create_another() {
+    for uri in BOTH {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryBackend::new());
+        let signed_for = body_for(uri, "first");
+        let token = nip98_post(SK_A, uri, signed_for.as_bytes());
+        let other = body_for(uri, "second");
+        assert_eq!(
+            post_raw(&storage, uri, &other, Some(token)).await,
+            401,
+            "{uri}"
+        );
+        assert!(
+            !storage.exists("/second/.webid-layout").await.unwrap(),
+            "{uri}"
+        );
+        assert!(
+            !storage.exists("/first/.webid-layout").await.unwrap(),
+            "{uri}"
+        );
+    }
+}
+
+#[actix_web::test]
+async fn an_authorization_header_that_does_not_verify_is_401_and_creates_nothing() {
+    for uri in BOTH {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryBackend::new());
+        let body = body_for(uri, "frank");
+
+        // Garbage.
+        let garbage = "Nostr not-a-token".to_string();
+        assert_eq!(
+            post_raw(&storage, uri, &body, Some(garbage)).await,
+            401,
+            "{uri}"
+        );
+        // A well-formed token for another URL.
+        let other_uri = if uri == "/.pods" {
+            "/api/accounts/new"
+        } else {
+            "/.pods"
+        };
+        let wrong_url = nip98_post(SK_A, other_uri, body.as_bytes());
+        assert_eq!(
+            post_raw(&storage, uri, &body, Some(wrong_url)).await,
+            401,
+            "{uri}"
+        );
+        // No scheme the server accepts.
+        assert_eq!(
+            post_raw(&storage, uri, &body, Some("Basic Zm9vOmJhcg==".into())).await,
+            401,
+            "{uri}"
+        );
+        assert!(
+            !storage.exists("/frank/.webid-layout").await.unwrap(),
+            "{uri}: created anyway"
+        );
+
+        // A good token works once; presenting it again is a replay: 401.
+        let token = nip98_post(SK_A, uri, body.as_bytes());
+        assert_eq!(
+            post_raw(&storage, uri, &body, Some(token.clone())).await,
+            201,
+            "{uri}"
+        );
+        assert_eq!(
+            post_raw(&storage, uri, &body, Some(token)).await,
+            401,
+            "{uri}: replay"
+        );
     }
 }
 
