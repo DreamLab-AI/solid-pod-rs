@@ -7,13 +7,19 @@
 //! backend. Admin-mode callers bypass ownership checks.
 //!
 //! Parity note (rows 14/164/166, JSS #301 + #297): provisioning also
-//! drops `settings/publicTypeIndex.jsonld` (typed
+//! drops `settings/prefs.jsonld`, `settings/publicTypeIndex.jsonld` (typed
 //! `solid:TypeIndex + solid:ListedDocument`),
 //! `settings/privateTypeIndex.jsonld` (typed
-//! `solid:TypeIndex + solid:UnlistedDocument`) and a public-read ACL
+//! `solid:TypeIndex + solid:UnlistedDocument`), a JSON-LD public-read ACL
 //! carve-out `settings/publicTypeIndex.jsonld.acl` so Solid clients
 //! can discover a freshly bootstrapped pod's public profile without
-//! fighting the default-private `/settings/.acl`.
+//! fighting the default-private `/settings/.acl`, and a public-read ACL on
+//! the `profile/` container so the card can be read for WebID verification.
+//!
+//! The profile card follows the pod's recorded WebID layout
+//! ([`crate::webid::Layout`]): a new pod gets plain JSON-LD at
+//! `profile/card.jsonld`; a pod that already has a card keeps its
+//! `profile/card` and `…/profile/card#me` WebID.
 //!
 //! ## Git auto-init (alpha.12, rows 199-200, JSS #466/#469/#471)
 //!
@@ -31,8 +37,11 @@ use serde::{Deserialize, Serialize};
 use crate::error::PodError;
 use crate::ldp::is_container;
 use crate::storage::Storage;
-use crate::wac::{serialize_turtle_acl, AclAuthorization, AclDocument, IdOrIds, IdRef};
-use crate::webid::generate_webid_html;
+use crate::wac::{acl_advertised_key, AclDocument, AclLayout};
+use crate::webid::{
+    generate_webid_html, generate_webid_jsonld_string, pod_root_url, profile_layout, record_layout,
+    webid_url_for, Layout, JSONLD_CARD_PATH, LEGACY_CARD_PATH,
+};
 
 /// Seed plan applied to a fresh pod.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -96,7 +105,11 @@ impl ProvisionPlan {
 /// Result of provisioning a pod.
 #[derive(Debug, Clone)]
 pub struct ProvisionOutcome {
+    /// The pod's WebID, for the effective [`Layout`].
     pub webid: String,
+    /// The layout in force: recorded for a new pod, [`Layout::Legacy`] for a
+    /// pod that already had a card and no record.
+    pub layout: Layout,
     pub pod_root: String,
     pub containers_created: Vec<String>,
     pub quota_bytes: Option<u64>,
@@ -109,6 +122,8 @@ pub struct ProvisionOutcome {
     /// Storage path of the ACL carve-out that grants public read on
     /// the public type index (`/settings/publicTypeIndex.jsonld.acl`).
     pub public_type_index_acl: String,
+    /// Storage path of the public-read ACL on the `profile/` container.
+    pub profile_acl: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -142,78 +157,143 @@ fn render_type_index_body(visibility_marker: &str) -> String {
     serde_json::to_string_pretty(&body).expect("static type-index JSON always serialises")
 }
 
-/// Build the ACL document for `publicTypeIndex.jsonld` that grants:
-/// - the pod owner (`WebID`) `acl:Read`, `acl:Write`, `acl:Control`,
-/// - the public (`foaf:Agent`) `acl:Read` only.
-///
-/// The ACL sits on the resource itself (not the parent container), so
-/// it overrides the default-private `/settings/.acl`.
-fn build_public_type_index_acl(webid: &str, resource_path: &str) -> AclDocument {
-    let owner = AclAuthorization {
-        id: Some("#owner".into()),
-        r#type: Some("acl:Authorization".into()),
-        agent: Some(IdOrIds::Single(IdRef { id: webid.into() })),
-        agent_class: None,
-        agent_group: None,
-        origin: None,
-        access_to: Some(IdOrIds::Single(IdRef {
-            id: resource_path.into(),
-        })),
-        default: None,
-        mode: Some(IdOrIds::Multiple(vec![
-            IdRef {
-                id: "acl:Read".into(),
-            },
-            IdRef {
-                id: "acl:Write".into(),
-            },
-            IdRef {
-                id: "acl:Control".into(),
-            },
-        ])),
-        condition: None,
-    };
-    let public = AclAuthorization {
-        id: Some("#public".into()),
-        r#type: Some("acl:Authorization".into()),
-        agent: None,
-        agent_class: Some(IdOrIds::Single(IdRef {
-            id: "foaf:Agent".into(),
-        })),
-        agent_group: None,
-        origin: None,
-        access_to: Some(IdOrIds::Single(IdRef {
-            id: resource_path.into(),
-        })),
-        default: None,
-        mode: Some(IdOrIds::Single(IdRef {
-            id: "acl:Read".into(),
-        })),
-        condition: None,
-    };
-    AclDocument {
-        context: None,
-        graph: Some(vec![owner, public]),
-        inherited: false,
-    }
+/// Storage path of the preferences document (JSS `generatePreferences`).
+pub const PREFS_PATH: &str = "/settings/prefs.jsonld";
+
+/// Render the JSON-LD preferences document (JSS `generatePreferences`,
+/// `src/webid/profile.js:185-200`): it links the two type indexes, so a client
+/// that follows `preferencesFile` from the profile finds them.
+fn render_prefs_body(pod_root: &str) -> String {
+    let body = serde_json::json!({
+        "@context": {
+            "solid": "http://www.w3.org/ns/solid/terms#",
+            "pim": "http://www.w3.org/ns/pim/space#",
+            "publicTypeIndex": { "@id": "solid:publicTypeIndex", "@type": "@id" },
+            "privateTypeIndex": { "@id": "solid:privateTypeIndex", "@type": "@id" }
+        },
+        "@id": format!("{pod_root}settings/prefs.jsonld"),
+        "publicTypeIndex": format!("{pod_root}settings/publicTypeIndex.jsonld"),
+        "privateTypeIndex": format!("{pod_root}settings/privateTypeIndex.jsonld"),
+    });
+    serde_json::to_string_pretty(&body).expect("static prefs JSON always serialises")
 }
 
-/// Seed a pod on the provided storage.
+/// Render a JSON-LD ACL in JSS's shape (`generateOwnerAcl` /
+/// `generatePublicFolderAcl`, `src/wac/parser.js`): an owner authorisation
+/// with Read, Write and Control, plus a `foaf:Agent` Read authorisation.
+/// `target` is relative to the ACL document's own path. With `default` the
+/// grants are also `acl:default` (they cover a container's contents).
+fn render_public_read_acl(owner_webid: &str, target: &str, default: bool) -> String {
+    let mut owner = serde_json::json!({
+        "@id": "#owner",
+        "@type": "acl:Authorization",
+        "acl:agent": { "@id": owner_webid },
+        "acl:accessTo": { "@id": target },
+        "acl:mode": [
+            { "@id": "acl:Read" },
+            { "@id": "acl:Write" },
+            { "@id": "acl:Control" }
+        ]
+    });
+    let mut public = serde_json::json!({
+        "@id": "#public",
+        "@type": "acl:Authorization",
+        "acl:agentClass": { "@id": "foaf:Agent" },
+        "acl:accessTo": { "@id": target },
+        "acl:mode": [ { "@id": "acl:Read" } ]
+    });
+    if default {
+        for node in [&mut owner, &mut public] {
+            node["acl:default"] = serde_json::json!({ "@id": target });
+        }
+    }
+    let doc = serde_json::json!({
+        "@context": {
+            "acl": "http://www.w3.org/ns/auth/acl#",
+            "foaf": "http://xmlns.com/foaf/0.1/"
+        },
+        "@graph": [owner, public]
+    });
+    serde_json::to_string_pretty(&doc).expect("static ACL JSON always serialises")
+}
+
+/// Write `path` only when nothing is there: provisioning is safe to repeat and
+/// never replaces a document the owner (or a Solid app) has since edited.
+async fn put_if_absent<S: Storage + ?Sized>(
+    storage: &S,
+    path: &str,
+    body: String,
+    content_type: &str,
+) -> Result<(), PodError> {
+    if storage.exists(path).await? {
+        return Ok(());
+    }
+    storage
+        .put(path, Bytes::from(body.into_bytes()), content_type)
+        .await?;
+    Ok(())
+}
+
+/// Seed a pod on the provided storage, with the default
+/// ([`AclLayout::Sidecar`]) container-ACL layout.
 ///
-/// * Creates every container in `plan.containers` (idempotent — the
-///   function treats `AlreadyExists` as success).
-/// * Writes a WebID profile HTML at `<pod_base>/pods/<pubkey>/profile/card`.
-/// * Writes a root ACL document if `plan.root_acl` is supplied.
+/// See [`provision_pod_with_acl_layout`] for what is written.
 pub async fn provision_pod<S: Storage + ?Sized>(
     storage: &S,
     plan: &ProvisionPlan,
 ) -> Result<ProvisionOutcome, PodError> {
-    let pod_root = format!(
-        "{}/pods/{}/",
-        plan.pod_base.trim_end_matches('/'),
-        plan.pubkey
-    );
-    let webid = format!("{pod_root}profile/card#me");
+    provision_pod_with_acl_layout(storage, plan, AclLayout::default()).await
+}
+
+/// Seed a pod on the provided storage.
+///
+/// * Decides the pod's WebID [`Layout`] **once** and records it in the
+///   server-owned layout record ([`LAYOUT_RECORD_PATH`]) before anything else
+///   is written. An existing record is honoured and never rewritten. With no
+///   record, a store that already holds `/profile/card` or
+///   `/profile/card.jsonld` is a pre-existing pod and stays
+///   [`Layout::Legacy`] (WebID `…/profile/card#me`); an empty one is new and
+///   gets [`Layout::JsonLd`].
+/// * Creates every container in `plan.containers` (idempotent — the
+///   function treats `AlreadyExists` as success), plus `/`, `/profile/` and
+///   `/settings/`.
+/// * Writes `settings/prefs.jsonld`, both type indexes, a JSON-LD ACL that
+///   makes the public type index publicly readable, and a public-read ACL on
+///   the `profile/` container (so the card can be read for WebID
+///   verification). The container ACL is stored at the key `acl_layout`
+///   advertises (`/profile.acl`, or `/profile/.acl` for
+///   [`AclLayout::Inner`]).
+/// * Writes the profile card last: `profile/card.jsonld` (JSON-LD) for a
+///   [`Layout::JsonLd`] pod, `profile/card` (HTML) for a [`Layout::Legacy`]
+///   one.
+/// * Writes a root ACL document if `plan.root_acl` is supplied.
+///
+/// Every file except the root ACL is written only if absent, so repeating the
+/// call repairs a half-provisioned pod without touching anything the owner
+/// has edited.
+pub async fn provision_pod_with_acl_layout<S: Storage + ?Sized>(
+    storage: &S,
+    plan: &ProvisionPlan,
+    acl_layout: AclLayout,
+) -> Result<ProvisionOutcome, PodError> {
+    let pod_root = pod_root_url(&plan.pod_base, &plan.pubkey);
+
+    // Decide and record the layout first: a crash after this point leaves a
+    // JsonLd pod without a card (repaired by repeating), never a Legacy WebID
+    // pointing at nothing.
+    let layout = match profile_layout(storage, "").await? {
+        Layout::JsonLd => Layout::JsonLd,
+        Layout::Legacy => {
+            let pre_existing =
+                storage.exists(LEGACY_CARD_PATH).await? || storage.exists(JSONLD_CARD_PATH).await?;
+            if pre_existing {
+                Layout::Legacy
+            } else {
+                record_layout(storage, "", Layout::JsonLd).await?
+            }
+        }
+    };
+    let webid = webid_url_for(&plan.pod_base, &plan.pubkey, layout);
 
     // Ensure the pod root + default containers exist.
     let mut all_containers: Vec<String> = plan.containers.to_vec();
@@ -242,17 +322,6 @@ pub async fn provision_pod<S: Storage + ?Sized>(
         }
     }
 
-    // Write WebID profile.
-    let webid_html =
-        generate_webid_html(&plan.pubkey, plan.display_name.as_deref(), &plan.pod_base);
-    storage
-        .put(
-            "/profile/card",
-            Bytes::from(webid_html.into_bytes()),
-            "text/html",
-        )
-        .await?;
-
     // Write root ACL if supplied.
     if let Some(acl) = &plan.root_acl {
         let body = serde_json::to_vec(acl)?;
@@ -262,57 +331,88 @@ pub async fn provision_pod<S: Storage + ?Sized>(
     }
 
     // -------------------------------------------------------------------
-    // Type-index bootstrap (rows 14/164/166 — JSS #301 + #297).
-    // The two `*.jsonld` bodies differ only in the visibility marker.
-    // The public one gets a sibling ACL granting `foaf:Agent` read and
-    // the owner full control; the private one inherits the default
-    // (owner-only) ACL from `/settings/.acl`, so we deliberately do
-    // *not* emit a sibling for it.
+    // Settings bootstrap (rows 14/164/166 — JSS #301 + #297): preferences,
+    // the two type indexes and the public type index's ACL. The profile
+    // links to all of them, so they are written before the card (JSS order).
+    // The private index inherits the owner-only default of `/settings/`, so
+    // it deliberately has no sibling ACL.
     // -------------------------------------------------------------------
-    let public_body = render_type_index_body("solid:ListedDocument");
-    storage
-        .put(
-            PUBLIC_TYPE_INDEX_PATH,
-            Bytes::from(public_body.into_bytes()),
-            "application/ld+json",
-        )
-        .await?;
-
-    let private_body = render_type_index_body("solid:UnlistedDocument");
-    storage
-        .put(
-            PRIVATE_TYPE_INDEX_PATH,
-            Bytes::from(private_body.into_bytes()),
-            "application/ld+json",
-        )
-        .await?;
-
-    // Use an absolute resource IRI so the Turtle serialiser wraps the
-    // target in `<>` (otherwise a `.` inside the path — e.g. in
-    // `.jsonld` — trips the statement splitter on round-trip).
-    let public_acl_resource_iri = format!(
-        "{}{}",
-        pod_root.trim_end_matches('/'),
+    put_if_absent(
+        storage,
+        PREFS_PATH,
+        render_prefs_body(&pod_root),
+        "application/ld+json",
+    )
+    .await?;
+    put_if_absent(
+        storage,
         PUBLIC_TYPE_INDEX_PATH,
-    );
-    let public_acl_doc = build_public_type_index_acl(&webid, &public_acl_resource_iri);
-    let public_acl_ttl = serialize_turtle_acl(&public_acl_doc);
-    storage
-        .put(
-            PUBLIC_TYPE_INDEX_ACL_PATH,
-            Bytes::from(public_acl_ttl.into_bytes()),
-            "text/turtle",
-        )
-        .await?;
+        render_type_index_body("solid:ListedDocument"),
+        "application/ld+json",
+    )
+    .await?;
+    put_if_absent(
+        storage,
+        PRIVATE_TYPE_INDEX_PATH,
+        render_type_index_body("solid:UnlistedDocument"),
+        "application/ld+json",
+    )
+    .await?;
+    // `accessTo` is relative to the ACL's own path, as JSS writes it.
+    put_if_absent(
+        storage,
+        PUBLIC_TYPE_INDEX_ACL_PATH,
+        render_public_read_acl(&webid, "./publicTypeIndex.jsonld", false),
+        "application/ld+json",
+    )
+    .await?;
+
+    // The `profile/` container must be publicly readable so a verifier can
+    // fetch the card (JSS `container.js:294`).
+    let profile_acl_key = acl_advertised_key("/profile/", acl_layout);
+    let profile_target = if profile_acl_key == "/profile/.acl" {
+        "./"
+    } else {
+        "./profile/"
+    };
+    put_if_absent(
+        storage,
+        &profile_acl_key,
+        render_public_read_acl(&webid, profile_target, true),
+        "application/ld+json",
+    )
+    .await?;
+
+    // The card goes last.
+    let card = match layout {
+        Layout::JsonLd => generate_webid_jsonld_string(
+            &plan.pubkey,
+            plan.display_name.as_deref(),
+            &plan.pod_base,
+            None,
+        ),
+        Layout::Legacy => {
+            generate_webid_html(&plan.pubkey, plan.display_name.as_deref(), &plan.pod_base)
+        }
+    };
+    put_if_absent(
+        storage,
+        layout.card_path(),
+        card,
+        layout.card_content_type(),
+    )
+    .await?;
 
     Ok(ProvisionOutcome {
         webid,
+        layout,
         pod_root,
         containers_created: created,
         quota_bytes: plan.quota_bytes,
         public_type_index: PUBLIC_TYPE_INDEX_PATH.to_string(),
         private_type_index: PRIVATE_TYPE_INDEX_PATH.to_string(),
         public_type_index_acl: PUBLIC_TYPE_INDEX_ACL_PATH.to_string(),
+        profile_acl: profile_acl_key,
     })
 }
 
@@ -521,7 +621,7 @@ mod tests {
     mod type_index_bootstrap {
         use super::*;
         use crate::storage::memory::MemoryBackend;
-        use crate::wac::{evaluate_access, parse_turtle_acl, AccessMode};
+        use crate::wac::{evaluate_access, AccessMode};
         use serde_json::Value;
 
         async fn provision_default_pod() -> (MemoryBackend, ProvisionOutcome) {
@@ -593,100 +693,83 @@ mod tests {
             );
         }
 
+        const OWNER_WEBID: &str = "https://pod.example/pods/0123/profile/card.jsonld#me";
+
+        async fn policy(pod: &MemoryBackend, path: &str, layout: AclLayout) -> crate::wac::AclDocument {
+            match crate::wac::resolve_policy_with_layout(pod, path, None, layout).await {
+                crate::wac::PolicyOutcome::Found(doc) => doc,
+                other => panic!("no readable policy for {path}: {other:?}"),
+            }
+        }
+
         #[tokio::test]
-        async fn provision_writes_public_read_acl_on_public_type_index() {
+        async fn provision_writes_jsonld_public_read_acl_on_public_type_index() {
             let (pod, outcome) = provision_default_pod().await;
             assert_eq!(outcome.public_type_index_acl, PUBLIC_TYPE_INDEX_ACL_PATH);
 
             let (body, meta) = pod.get(PUBLIC_TYPE_INDEX_ACL_PATH).await.unwrap();
-            assert_eq!(meta.content_type, "text/turtle");
-            let text = std::str::from_utf8(&body).expect("UTF-8 turtle");
-            assert!(text.contains("@prefix acl:"));
-            assert!(text.contains("acl:Authorization"));
-            assert!(text.contains("acl:Control"));
-            assert!(text.contains("foaf:Agent"));
+            assert_eq!(meta.content_type, "application/ld+json");
+            let parsed: Value = serde_json::from_slice(&body).expect("JSON-LD ACL");
+            assert_eq!(parsed["@context"]["acl"], "http://www.w3.org/ns/auth/acl#");
+            let graph = parsed["@graph"].as_array().expect("@graph");
+            assert_eq!(graph.len(), 2);
+            assert_eq!(graph[0]["acl:agent"]["@id"], OWNER_WEBID);
+            assert_eq!(graph[1]["acl:agentClass"]["@id"], "foaf:Agent");
+            assert_eq!(graph[0]["acl:accessTo"]["@id"], "./publicTypeIndex.jsonld");
         }
 
         #[tokio::test]
-        async fn public_type_index_acl_grants_foaf_agent_read() {
-            let (pod, outcome) = provision_default_pod().await;
-            let (body, _) = pod.get(PUBLIC_TYPE_INDEX_ACL_PATH).await.unwrap();
-            let ttl = std::str::from_utf8(&body).unwrap();
-            let doc = parse_turtle_acl(ttl).expect("ACL parses");
-            // The ACL `accessTo` is the absolute IRI of the resource.
-            // Evaluate against that same string; WAC `path_matches`
-            // normalises both sides identically.
-            let resource_iri = format!(
-                "{}{}",
-                outcome.pod_root.trim_end_matches('/'),
-                PUBLIC_TYPE_INDEX_PATH,
-            );
-
-            assert!(
-                evaluate_access(Some(&doc), None, &resource_iri, AccessMode::Read, None,),
-                "public/anonymous read must be granted on publicTypeIndex.jsonld",
-            );
-            assert!(
-                !evaluate_access(Some(&doc), None, &resource_iri, AccessMode::Write, None,),
-                "anonymous must not be granted write",
-            );
-        }
-
-        #[tokio::test]
-        async fn public_type_index_acl_grants_on_the_request_path_given_the_pod_origin() {
-            // SP-PAR-288: the ACL above names an absolute IRI, and the server
-            // evaluates the request PATH. The test above evaluates the IRI
-            // itself, which hides that an absolute target only grants once the
-            // pod origin is known.
-            let (pod, outcome) = provision_default_pod().await;
-            let (body, _) = pod.get(PUBLIC_TYPE_INDEX_ACL_PATH).await.unwrap();
-            let doc = parse_turtle_acl(std::str::from_utf8(&body).unwrap()).unwrap();
-            let pod_root = url::Url::parse(&outcome.pod_root).expect("pod root is absolute");
-            let request_path = format!(
-                "{}{}",
-                pod_root.path().trim_end_matches('/'),
-                PUBLIC_TYPE_INDEX_PATH
-            );
-            let origin = format!(
-                "{}://{}",
-                pod_root.scheme(),
-                pod_root.host_str().expect("pod root has a host")
-            );
-            // Without a configured origin the absolute target fails closed.
+        async fn type_index_acl_grants_public_read_and_owner_write_through_the_resolver() {
+            let (pod, _) = provision_default_pod().await;
+            let doc = policy(&pod, PUBLIC_TYPE_INDEX_PATH, AclLayout::Sidecar).await;
+            let path = PUBLIC_TYPE_INDEX_PATH;
+            assert!(evaluate_access(Some(&doc), None, path, AccessMode::Read, None));
+            assert!(!evaluate_access(Some(&doc), None, path, AccessMode::Write, None));
+            assert!(evaluate_access(Some(&doc), Some(OWNER_WEBID), path, AccessMode::Write, None));
+            assert!(evaluate_access(Some(&doc), Some(OWNER_WEBID), path, AccessMode::Control, None));
+            // The grant is for this one resource, not its siblings.
             assert!(!evaluate_access(
                 Some(&doc),
                 None,
-                &request_path,
+                "/settings/privateTypeIndex.jsonld",
                 AccessMode::Read,
                 None
             ));
-            // With it, anonymous read is granted on the request path, write is not.
-            let base = crate::wac::AclBase::new(&origin).expect("usable origin");
-            let resolved = base.resolve_document(&doc, PUBLIC_TYPE_INDEX_ACL_PATH);
-            assert!(evaluate_access(
-                Some(&resolved),
-                None,
-                &request_path,
-                AccessMode::Read,
-                None
-            ));
-            assert!(!evaluate_access(
-                Some(&resolved),
-                None,
-                &request_path,
-                AccessMode::Write,
-                None
-            ));
-            // Another origin's base never grants the same document.
-            let other = crate::wac::AclBase::new("https://other.example").unwrap();
-            let foreign = other.resolve_document(&doc, PUBLIC_TYPE_INDEX_ACL_PATH);
-            assert!(!evaluate_access(
-                Some(&foreign),
-                None,
-                &request_path,
-                AccessMode::Read,
-                None
-            ));
+        }
+
+        #[tokio::test]
+        async fn profile_container_acl_makes_the_card_publicly_readable() {
+            for (layout, key) in [
+                (AclLayout::Sidecar, "/profile.acl"),
+                (AclLayout::Inner, "/profile/.acl"),
+            ] {
+                let pod = MemoryBackend::new();
+                let plan = ProvisionPlan::new("0123", "https://pod.example");
+                let outcome = provision_pod_with_acl_layout(&pod, &plan, layout).await.unwrap();
+                assert_eq!(outcome.profile_acl, key);
+                let doc = policy(&pod, "/profile/card.jsonld", layout).await;
+                let card = "/profile/card.jsonld";
+                assert!(evaluate_access(Some(&doc), None, card, AccessMode::Read, None), "{layout:?}");
+                assert!(!evaluate_access(Some(&doc), None, card, AccessMode::Write, None), "{layout:?}");
+                assert!(evaluate_access(Some(&doc), Some(OWNER_WEBID), card, AccessMode::Write, None));
+            }
+        }
+
+        #[tokio::test]
+        async fn provision_writes_prefs_linking_the_type_indexes() {
+            let (pod, _) = provision_default_pod().await;
+            let (body, meta) = pod.get(PREFS_PATH).await.unwrap();
+            assert_eq!(meta.content_type, "application/ld+json");
+            let prefs: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(prefs["@id"], "https://pod.example/pods/0123/settings/prefs.jsonld");
+            assert_eq!(
+                prefs["publicTypeIndex"],
+                "https://pod.example/pods/0123/settings/publicTypeIndex.jsonld"
+            );
+            assert_eq!(
+                prefs["privateTypeIndex"],
+                "https://pod.example/pods/0123/settings/privateTypeIndex.jsonld"
+            );
         }
 
         #[tokio::test]
@@ -697,6 +780,161 @@ mod tests {
                 !pod.exists(missing).await.unwrap(),
                 "private type index must not have a sibling ACL; must inherit /settings/.acl",
             );
+        }
+    }
+
+    #[cfg(feature = "memory-backend")]
+    mod webid_layout {
+        use super::*;
+        use crate::storage::memory::MemoryBackend;
+        use crate::webid::{extract_nostr_pubkey, LAYOUT_RECORD_PATH};
+        use serde_json::Value;
+
+        fn plan() -> ProvisionPlan {
+            ProvisionPlan::new("ab01", "https://pod.example")
+        }
+
+        #[tokio::test]
+        async fn an_empty_store_gets_a_jsonld_card_and_a_recorded_layout() {
+            let pod = MemoryBackend::new();
+            let out = provision_pod(&pod, &plan()).await.unwrap();
+            assert_eq!(out.layout, Layout::JsonLd);
+            assert_eq!(out.webid, "https://pod.example/pods/ab01/profile/card.jsonld#me");
+            let (body, meta) = pod.get(JSONLD_CARD_PATH).await.unwrap();
+            assert_eq!(meta.content_type, "application/ld+json");
+            let card: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(card["@id"], out.webid);
+            assert_eq!(card["owl:sameAs"]["@id"], "did:nostr:ab01");
+            assert!(!pod.exists(LEGACY_CARD_PATH).await.unwrap());
+            assert_eq!(profile_layout(&pod, "").await.unwrap(), Layout::JsonLd);
+            // The links the card makes point at files provisioning wrote.
+            for key in ["preferencesFile", "publicTypeIndex", "privateTypeIndex"] {
+                let url = card[key].as_str().unwrap();
+                let path = url.strip_prefix("https://pod.example/pods/ab01").unwrap();
+                assert!(pod.exists(path).await.unwrap(), "{key} -> {path} missing");
+            }
+            assert!(pod.exists(PREFS_PATH).await.unwrap());
+        }
+
+        #[tokio::test]
+        async fn a_legacy_store_keeps_its_card_and_reports_card_hash_me() {
+            let pod = MemoryBackend::new();
+            pod.put(LEGACY_CARD_PATH, Bytes::from_static(b"<html>mine</html>"), "text/html")
+                .await
+                .unwrap();
+            let out = provision_pod(&pod, &plan()).await.unwrap();
+            assert_eq!(out.layout, Layout::Legacy);
+            assert_eq!(out.webid, "https://pod.example/pods/ab01/profile/card#me");
+            let (body, _) = pod.get(LEGACY_CARD_PATH).await.unwrap();
+            assert_eq!(&body[..], b"<html>mine</html>", "the existing card is not replaced");
+            assert!(!pod.exists(JSONLD_CARD_PATH).await.unwrap());
+            assert!(!pod.exists(LAYOUT_RECORD_PATH).await.unwrap(), "nothing is recorded for Legacy");
+        }
+
+        #[tokio::test]
+        async fn a_store_with_only_a_jsonld_file_and_no_record_stays_legacy() {
+            // File presence never moves a WebID: this is an ordinary document
+            // on a pod that predates the record.
+            let pod = MemoryBackend::new();
+            pod.put(JSONLD_CARD_PATH, Bytes::from_static(b"{}"), "application/ld+json")
+                .await
+                .unwrap();
+            let out = provision_pod(&pod, &plan()).await.unwrap();
+            assert_eq!(out.layout, Layout::Legacy);
+            assert!(pod.exists(LEGACY_CARD_PATH).await.unwrap(), "the WebID target is created");
+            let (body, _) = pod.get(JSONLD_CARD_PATH).await.unwrap();
+            assert_eq!(&body[..], b"{}");
+        }
+
+        #[tokio::test]
+        async fn the_recorded_layout_survives_puts_and_deletes_of_either_card_file() {
+            // A legacy pod that later receives a card.jsonld.
+            let legacy = MemoryBackend::new();
+            legacy
+                .put(LEGACY_CARD_PATH, Bytes::from_static(b"<html/>"), "text/html")
+                .await
+                .unwrap();
+            provision_pod(&legacy, &plan()).await.unwrap();
+            legacy
+                .put(JSONLD_CARD_PATH, Bytes::from_static(b"{}"), "application/ld+json")
+                .await
+                .unwrap();
+            assert_eq!(profile_layout(&legacy, "").await.unwrap(), Layout::Legacy);
+            let again = provision_pod(&legacy, &plan()).await.unwrap();
+            assert_eq!(again.layout, Layout::Legacy);
+            legacy.delete(LEGACY_CARD_PATH).await.unwrap();
+            assert_eq!(profile_layout(&legacy, "").await.unwrap(), Layout::Legacy);
+
+            // A JSON-LD pod whose card.jsonld is deleted, or which gains a card.
+            let new = MemoryBackend::new();
+            provision_pod(&new, &plan()).await.unwrap();
+            new.delete(JSONLD_CARD_PATH).await.unwrap();
+            assert_eq!(profile_layout(&new, "").await.unwrap(), Layout::JsonLd);
+            new.put(LEGACY_CARD_PATH, Bytes::from_static(b"<html/>"), "text/html")
+                .await
+                .unwrap();
+            assert_eq!(profile_layout(&new, "").await.unwrap(), Layout::JsonLd);
+            // Repeating provisioning repairs the missing card, as JsonLd.
+            let repaired = provision_pod(&new, &plan()).await.unwrap();
+            assert_eq!(repaired.layout, Layout::JsonLd);
+            assert!(new.exists(JSONLD_CARD_PATH).await.unwrap());
+        }
+
+        #[tokio::test]
+        async fn the_record_is_written_once_and_an_unrecognised_value_reads_as_legacy() {
+            let pod = MemoryBackend::new();
+            assert_eq!(record_layout(&pod, "", Layout::JsonLd).await.unwrap(), Layout::JsonLd);
+            // A second request for another layout does not overwrite it.
+            assert_eq!(record_layout(&pod, "", Layout::Legacy).await.unwrap(), Layout::JsonLd);
+            let junk = MemoryBackend::new();
+            junk.put(LAYOUT_RECORD_PATH, Bytes::from_static(b"\xff\xfe"), "text/plain")
+                .await
+                .unwrap();
+            assert_eq!(profile_layout(&junk, "").await.unwrap(), Layout::Legacy);
+            assert_eq!(record_layout(&junk, "", Layout::JsonLd).await.unwrap(), Layout::Legacy);
+        }
+
+        #[tokio::test]
+        async fn a_global_storage_reads_the_record_under_the_pod_prefix() {
+            let global = MemoryBackend::new();
+            record_layout(&global, "/alice", Layout::JsonLd).await.unwrap();
+            assert_eq!(profile_layout(&global, "/alice").await.unwrap(), Layout::JsonLd);
+            assert_eq!(profile_layout(&global, "/bob").await.unwrap(), Layout::Legacy);
+            assert!(global.exists("/alice/.webid-layout").await.unwrap());
+        }
+
+        #[tokio::test]
+        async fn provisioning_twice_does_not_replace_documents_the_owner_edited() {
+            let pod = MemoryBackend::new();
+            provision_pod(&pod, &plan()).await.unwrap();
+            pod.put(JSONLD_CARD_PATH, Bytes::from_static(b"{\"edited\":true}"), "application/ld+json")
+                .await
+                .unwrap();
+            pod.put(PUBLIC_TYPE_INDEX_PATH, Bytes::from_static(b"{\"mine\":1}"), "application/ld+json")
+                .await
+                .unwrap();
+            provision_pod(&pod, &plan()).await.unwrap();
+            assert_eq!(&pod.get(JSONLD_CARD_PATH).await.unwrap().0[..], b"{\"edited\":true}");
+            assert_eq!(&pod.get(PUBLIC_TYPE_INDEX_PATH).await.unwrap().0[..], b"{\"mine\":1}");
+        }
+
+        #[cfg(feature = "fs-backend")]
+        #[tokio::test]
+        async fn the_record_round_trips_on_the_filesystem_backend() {
+            let dir = tempfile::tempdir().unwrap();
+            let fs = crate::storage::fs::FsBackend::new(dir.path()).await.unwrap();
+            let out = provision_pod(&fs, &plan()).await.unwrap();
+            assert_eq!(out.layout, Layout::JsonLd);
+            assert_eq!(profile_layout(&fs, "").await.unwrap(), Layout::JsonLd);
+            assert!(dir.path().join(".webid-layout").exists());
+        }
+
+        #[tokio::test]
+        async fn the_generated_jsonld_card_is_readable_by_the_extractors() {
+            let pod = MemoryBackend::new();
+            provision_pod(&pod, &plan()).await.unwrap();
+            let (body, _) = pod.get(JSONLD_CARD_PATH).await.unwrap();
+            assert_eq!(extract_nostr_pubkey(&body).unwrap(), None);
         }
     }
 }
