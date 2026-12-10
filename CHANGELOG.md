@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0-alpha.27] — 2026-12-10
+
+Summary: new pods get a plain JSON-LD WebID profile at `profile/card.jsonld` (WebID `…/profile/card.jsonld#me`, with an
+`owl:sameAs` `did:nostr` back-link, matching JSS v0.0.231); existing pods keep `profile/card` and their WebID, decided by a
+server-owned `/.webid-layout` record. Pod creation (`POST /.pods`, `POST /api/accounts/new`) now binds the NIP-98 signature
+to the request body, refuses a 64-hex pod name unless the signer holds that key, answers 401 to an unverifiable
+`Authorization` header, and `/_admin/provision` accepts lower-case hex only. Dependency advisory RUSTSEC-2026-0620 is cleared.
+See Added, Changed and the documented divergences below.
 
 ### Security
 
@@ -16,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `jsonwebtoken` 12's `EncodingKey::from_secret` and `DecodingKey::from_secret` return `Result`. The HS256 test-path
   secret is now checked, and a rejected secret is a `PodError::Nip98`. RFC 8032 §7.1 Ed25519 vectors are now tested in
   `solid-pod-rs-didkey`.
+
 ### Added
 
 - `webid::Layout` (`JsonLd`, `Legacy`) and `webid_url_for`: the plain JSON-LD WebID profile card current JavaScriptSolidServer
