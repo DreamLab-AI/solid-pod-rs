@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0-alpha.28] — 2026-12-10
+
+Summary: a security release. The NIP-98 verifier and the relay's event verifier refuse a `pubkey`, `id` or `sig` that is
+not lower-case hex, so one key can no longer present as a second agent by changing the case of its public key.
+
 ### Security
 
 - **Behaviour change: the NIP-98 verifier refuses an event whose `pubkey`, `id` or `sig` is not lower-case hex of the
