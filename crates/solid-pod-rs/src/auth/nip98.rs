@@ -145,9 +145,7 @@ pub fn verify_at_with_policy(
             event.kind
         )));
     }
-    if event.pubkey.len() != 64 || hex::decode(&event.pubkey).is_err() {
-        return Err(PodError::Nip98("invalid pubkey".into()));
-    }
+    check_event_hex_fields(&event)?;
     if now.abs_diff(event.created_at) > TIMESTAMP_TOLERANCE {
         return Err(PodError::Nip98(format!(
             "timestamp outside tolerance: event={}, now={now}",
@@ -242,6 +240,42 @@ pub fn verify_at_with_policy(
 /// fail-open (structural-only) auth path. See F3 in the closeout design.
 #[cfg(feature = "nip98-schnorr")]
 pub const fn assert_schnorr_verification_enabled() {}
+
+/// `true` when `s` is exactly `len` characters, all `0-9` or `a-f`.
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Refuse an event whose `pubkey`, `id` or `sig` is not written the way
+/// NIP-01 fixes it: 64, 64 and 128 **lower-case** hexadecimal characters.
+///
+/// The event id is hashed over the `pubkey` string as written, so a
+/// verifier that only hex-decodes would accept one key in several
+/// spellings, each with its own valid signature, and each would then be a
+/// separate agent identity (`did:nostr:<spelling>`) for access control,
+/// quota and rate limiting. Runs before any signature work.
+///
+/// # Errors
+///
+/// [`PodError::Nip98`] naming the offending field.
+pub(crate) fn check_event_hex_fields(event: &Nip98Event) -> Result<(), PodError> {
+    if !is_lower_hex(&event.pubkey, 64) {
+        return Err(PodError::Nip98(
+            "invalid pubkey: must be 64 lower-case hex characters".into(),
+        ));
+    }
+    if !is_lower_hex(&event.id, 64) {
+        return Err(PodError::Nip98(
+            "invalid id: must be 64 lower-case hex characters".into(),
+        ));
+    }
+    if !is_lower_hex(&event.sig, 128) {
+        return Err(PodError::Nip98(
+            "invalid sig: must be 128 lower-case hex characters".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Canonical serialisation of a Nostr event per NIP-01 §"Serialization".
 /// Returns `sha256(json([0, pubkey, created_at, kind, tags, content]))`
@@ -347,12 +381,16 @@ pub fn mint(_url: &str, _method: &str, _privkey_hex: &str, _now: u64) -> Result<
 /// 1. `event.id` matches the canonical NIP-01 hash.
 /// 2. `event.sig` is a valid BIP-340 Schnorr signature by `event.pubkey`
 ///    over the event id bytes.
+///
+/// `pubkey`, `id` and `sig` must be lower-case hex of the NIP-01 lengths;
+/// any other spelling is refused before signature work.
 #[cfg(feature = "nip98-schnorr")]
 pub fn verify_schnorr_signature(event: &Nip98Event) -> Result<(), PodError> {
     use k256::schnorr::{Signature, VerifyingKey};
 
+    check_event_hex_fields(event)?;
     let computed_id = compute_event_id(event);
-    if computed_id.to_lowercase() != event.id.to_lowercase() {
+    if computed_id != event.id {
         return Err(PodError::Nip98(format!(
             "event id mismatch: computed={computed_id}, claimed={}",
             event.id
