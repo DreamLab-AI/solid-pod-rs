@@ -62,7 +62,9 @@ peer alongside VisionClaw and nostr-rust-forum.
   for agent event streaming).
 - **Dependency:** `solid-pod-rs = "0.4"` with default features.
 
-Repository: [DreamLab-AI/agentbox](https://github.com/DreamLab-AI/agentbox)
+Repository: DreamLab-AI/agentbox, private since 19 December 2026. Its public
+successor is [Stratum](https://github.com/DreamLab-AI/stratum), which runs the standalone server
+as each node's pod store.
 
 ### nostr-rust-forum (nostr-bbs-pod-worker)
 
