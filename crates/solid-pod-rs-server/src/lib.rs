@@ -4493,8 +4493,10 @@ async fn validate_proxy_target(
         Ok(approved) => Ok(approved),
         Err(SsrfError::UnsupportedScheme(scheme)) => Err(HttpResponse::BadRequest()
             .json(serde_json::json!({"error": format!("unsupported scheme: {scheme}")}))),
-        Err(SsrfError::MissingHost(_)) => Err(HttpResponse::BadRequest()
-            .json(serde_json::json!({"error": "target URL has no host"}))),
+        Err(SsrfError::MissingHost(_)) => {
+            Err(HttpResponse::BadRequest()
+                .json(serde_json::json!({"error": "target URL has no host"})))
+        }
         Err(_) => Err(HttpResponse::Forbidden()
             .json(serde_json::json!({"error": "target URL blocked by SSRF policy"}))),
     }
@@ -7733,10 +7735,10 @@ mod forge_loopback_tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/alice/public/forge/alice--demo/r.jsonld"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("location", format!("{}/alice/public/forge/alice--demo/b.jsonld", server.uri())),
-            )
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "location",
+                format!("{}/alice/public/forge/alice--demo/b.jsonld", server.uri()),
+            ))
             .mount(&server)
             .await;
         let body = format!("{}/alice/public/forge/alice--demo/b.jsonld", server.uri());
@@ -7813,10 +7815,7 @@ mod proxy_target_tests {
         let t = validate_proxy_target("https://[2001:4860:4860::8888]/x")
             .await
             .unwrap_or_else(|_| panic!("public IPv6 literal refused"));
-        assert_eq!(
-            t.addr(),
-            "[2001:4860:4860::8888]:443".parse().unwrap()
-        );
+        assert_eq!(t.addr(), "[2001:4860:4860::8888]:443".parse().unwrap());
     }
 }
 

@@ -16,9 +16,8 @@ use solid_pod_rs::notifications::{ChangeNotification, WebhookChannelManager, Web
 /// The receivers are wiremock servers on loopback, which the default
 /// (strict) SSRF policy refuses; these tests admit loopback explicitly.
 fn loopback_manager() -> WebhookChannelManager {
-    WebhookChannelManager::new().with_ssrf_policy(
-        solid_pod_rs::security::ssrf::SsrfPolicy::new().with_allow_loopback(true),
-    )
+    WebhookChannelManager::new()
+        .with_ssrf_policy(solid_pod_rs::security::ssrf::SsrfPolicy::new().with_allow_loopback(true))
 }
 
 fn sample_note(object: &str) -> ChangeNotification {

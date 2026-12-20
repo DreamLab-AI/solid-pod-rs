@@ -942,13 +942,13 @@ mod tests {
     #[test]
     fn classify_other_special_purpose_ipv6_is_reserved() {
         for addr in [
-            "100::1",          // discard-only
-            "2001:2::1",       // benchmarking
-            "2001:10::1",      // ORCHID
-            "2001:20::1",      // ORCHIDv2
-            "2001:db8::1",     // documentation
-            "3fff::1",         // documentation (RFC 9637)
-            "5f00::1",         // SRv6 SIDs
+            "100::1",      // discard-only
+            "2001:2::1",   // benchmarking
+            "2001:10::1",  // ORCHID
+            "2001:20::1",  // ORCHIDv2
+            "2001:db8::1", // documentation
+            "3fff::1",     // documentation (RFC 9637)
+            "5f00::1",     // SRv6 SIDs
         ] {
             assert_eq!(class_of(addr), IpClass::Reserved, "{addr}");
         }
@@ -1051,10 +1051,7 @@ mod tests {
         let ok = policy.check_resolved(&url, &ips[..2]).unwrap();
         assert_eq!(
             ok.addrs(),
-            &[
-                SocketAddr::new(ips[0], 443),
-                SocketAddr::new(ips[1], 443)
-            ]
+            &[SocketAddr::new(ips[0], 443), SocketAddr::new(ips[1], 443)]
         );
         assert_eq!(ok.host(), "mixed.example");
     }
@@ -1094,14 +1091,13 @@ mod tests {
             "https://[2001::1]/",
         ] {
             assert!(
-                matches!(
-                    approve_url(raw).await,
-                    Err(SsrfError::BlockedClass { .. })
-                ),
+                matches!(approve_url(raw).await, Err(SsrfError::BlockedClass { .. })),
                 "{raw} must be refused"
             );
         }
-        let ok = approve_url("https://[2001:4860:4860::8888]:8443/x").await.unwrap();
+        let ok = approve_url("https://[2001:4860:4860::8888]:8443/x")
+            .await
+            .unwrap();
         assert_eq!(
             ok.addr(),
             "[2001:4860:4860::8888]:8443".parse::<SocketAddr>().unwrap()

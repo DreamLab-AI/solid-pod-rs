@@ -113,9 +113,7 @@ async fn a_redirect_is_not_followed() {
 async fn a_redirect_to_a_private_address_is_not_followed() {
     let outer = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(307).insert_header("location", "http://10.0.0.1/steal"),
-        )
+        .respond_with(ResponseTemplate::new(307).insert_header("location", "http://10.0.0.1/steal"))
         .expect(1)
         .mount(&outer)
         .await;

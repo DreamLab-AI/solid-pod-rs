@@ -590,8 +590,8 @@ impl WebhookChannelManager {
     ) -> Result<reqwest::Response, SendError> {
         // Judge the target afresh on every attempt (a DNS answer may change
         // between attempts) and connect only to the addresses judged.
-        let target = url::Url::parse(url)
-            .map_err(|e| SendError::Refused(format!("invalid URL: {e}")))?;
+        let target =
+            url::Url::parse(url).map_err(|e| SendError::Refused(format!("invalid URL: {e}")))?;
         let approved = self
             .ssrf
             .approve(&target)
