@@ -24,6 +24,19 @@ connection to the addresses it judged. Webhook delivery, which had no check at a
   `/_admin/provision/<pk>` now answers 409 for a tombstoned key. A recorded pod whose directory is missing, and a
   delete that stopped part-way (tombstone written), are finished by running the command again instead of failing with
   "no such pod". A damaged record, or a symlink at a recorded pod's place, deletes nothing.
+- **Behaviour change: an MRC20 deposit is credited only once its trail is confirmed (SP-MRC20-FOLLOWUPS-PREEXISTING).**
+  `POST /pay/.deposit` credited a trail whose head mark was still in the mempool. Such a transaction can be replaced
+  by fee (BIP-125) with one that spends the same input and pays elsewhere, and the credit outlived the coin. A deposit
+  whose trail is not wholly in blocks now answers 409 (`pending` names the unconfirmed outpoint) and credits nothing;
+  the same proof credits once it confirms. This diverges from JSS, which credits on a mempool UTXO. Clients that
+  deposit the proof `.buy` or `.withdraw` returned must wait for a block. `verify_mrc20_anchor` itself is unchanged
+  (it still reports a pending head as intact); the credit decision is the server's.
+- **Behaviour change: with no `PayConfig::chains` configured, the caller no longer chooses the chain.** The deposit
+  route accepted any `anchor.network`, and `/pay/.address?chain=` and `/pay/.withdraw-sats` any chain id, when no
+  chains were configured. They now accept only the documented default chain, `tbtc4` (network `testnet4`, that of the
+  default mempool endpoint), and answer 400 otherwise (`deposit network not configured`, `Chain not enabled`). A
+  deployment that wants another chain configures it. The stock `solid-pod-rs-server` binary configures no token, so
+  its MRC20 deposit route was not reachable; embedders that set `PayConfig` are affected.
 - **Breaking (server library API):** `solid_pod_rs_server::cli::run_account_delete` returns `AccountDeleteOutcome`
   (`removed`, `already_gone`) instead of the one removed `PathBuf`. New: `cli::PodKind`, `cli::record_pod_owner`,
   `cli::recorded_pods`.

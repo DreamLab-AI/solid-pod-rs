@@ -160,6 +160,20 @@ async fn spawn_fixture_mempool_decoyed(
     utxos: Vec<(String, String)>,
     decoys: Vec<(String, String)>,
 ) -> (String, actix_web::dev::ServerHandle) {
+    spawn_fixture_mempool_edited(utxos, decoys, |_, _| {}).await
+}
+
+/// The coins listed at each address, and every transaction served by txid.
+type FixtureHeads = std::collections::HashMap<String, Vec<String>>;
+type FixtureTxs = std::collections::HashMap<String, Value>;
+
+/// [`spawn_fixture_mempool_decoyed`] whose served chain state `edit` changes
+/// first: a head left unconfirmed, or replaced (RBF) and gone.
+async fn spawn_fixture_mempool_edited(
+    utxos: Vec<(String, String)>,
+    decoys: Vec<(String, String)>,
+    edit: impl FnOnce(&mut FixtureHeads, &mut FixtureTxs),
+) -> (String, actix_web::dev::ServerHandle) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let registry = chains().lock().unwrap().clone();
@@ -184,6 +198,9 @@ async fn spawn_fixture_mempool_decoyed(
             (address, coins)
         })
         .collect();
+    let mut heads: FixtureHeads = heads;
+    let mut txs: FixtureTxs = txs;
+    edit(&mut heads, &mut txs);
     let heads = web::Data::new(heads);
     let txs = web::Data::new(txs);
 
@@ -298,6 +315,18 @@ fn build_ops_fixture(
     full: bool,
     plan: impl FnOnce(&str, &str) -> (Vec<(String, u64)>, Vec<Mrc20Op>, Vec<(String, u64)>),
 ) -> (Mrc20State, Mrc20State, Vec<String>, String, String) {
+    build_ops_fixture_on(NETWORK, issuer, ticker, full, plan)
+}
+
+/// [`build_ops_fixture`] with every address (the caller's deposit address and
+/// the trail's anchor address) encoded for `network`.
+fn build_ops_fixture_on(
+    network: &str,
+    issuer: &str,
+    ticker: &str,
+    full: bool,
+    plan: impl FnOnce(&str, &str) -> (Vec<(String, u64)>, Vec<Mrc20Op>, Vec<(String, u64)>),
+) -> (Mrc20State, Mrc20State, Vec<String>, String, String) {
     let issuer = issuer.to_string();
     // The transfer beneficiary is cryptographically bound to the caller DID.
     let sk = hex::decode(SK_HEX).unwrap();
@@ -306,7 +335,7 @@ fn build_ops_fixture(
         "did:nostr:{}",
         hex::encode(signer.verifying_key().to_bytes())
     );
-    let pod_address = bt_address(&issuer_pubkey(), &[did], NETWORK).unwrap();
+    let pod_address = bt_address(&issuer_pubkey(), &[did], network).unwrap();
     let (genesis_balances, tip_ops, tip_balances) = plan(&issuer, &pod_address);
 
     let genesis = Mrc20State {
@@ -344,7 +373,7 @@ fn build_ops_fixture(
         vec![transfer_jcs]
     };
     // Where the anchoring UTXO must live (full chain → derived address).
-    let anchor_address = bt_address(&issuer, &state_strings, NETWORK).unwrap();
+    let anchor_address = bt_address(&issuer, &state_strings, network).unwrap();
     register_chain(&issuer, &state_strings, &anchor_address);
 
     (
@@ -830,7 +859,8 @@ async fn address_rejects_malformed_did() {
 
 #[actix_web::test]
 async fn address_mainnet_chain_yields_bc1p() {
-    let st = state_with_issuer(None);
+    let mut st = state_with_issuer(None);
+    st.pay_config.chains = vec![solid_pod_rs::payments::ChainConfig::bitcoin_mainnet()];
     let app = test::init_service(build_app(st)).await;
 
     let req = test::TestRequest::get()
@@ -1176,5 +1206,153 @@ async fn server_issued_proof_without_a_known_head_still_deposits_by_the_bounded_
     let app = test::init_service(build_app(state_with_issuer(Some(mempool_url)))).await;
     let (status, j, _did) = post_deposit(&app, &body).await;
     assert_eq!(status, 200, "{j}");
+    handle.stop(false).await;
+}
+
+// ---------------------------------------------------------------------------
+// SP-MRC20-FOLLOWUPS-PREEXISTING — a pending head, and an unconfigured chain
+// ---------------------------------------------------------------------------
+
+/// An app over `storage` (shared between apps, so one ledger sees every
+/// step) with the test issuer and the given fixture mempool.
+fn app_state_over(
+    storage: Arc<dyn solid_pod_rs::storage::Storage>,
+    mempool_url: String,
+) -> AppState {
+    let mut st = state_with_issuer(Some(mempool_url));
+    st.storage = storage;
+    st
+}
+
+/// A head still in the mempool can be replaced (BIP-125 replace-by-fee) by a
+/// transaction that spends the same input and pays somewhere else; the coin
+/// at the deposit address then never exists. The credit must wait for a
+/// block: a pending head is refused, a replacement leaves nothing credited,
+/// and the same proof credits once its head is confirmed.
+#[actix_web::test]
+async fn a_pending_head_is_not_credited_and_a_replacement_leaves_nothing() {
+    let (genesis, transfer, state_strings, anchor_address, _pod) = build_mrc20_fixture(61);
+    let head = chains().lock().unwrap()[&anchor_address].head.clone();
+    let body = mrc20_deposit_body(&transfer, &genesis, &state_strings);
+    let storage: Arc<dyn solid_pod_rs::storage::Storage> = Arc::new(MemoryBackend::new());
+
+    // 1. The head mark is in the mempool, not yet in a block.
+    let pending_head = head.clone();
+    let (url, handle) = spawn_fixture_mempool_edited(
+        vec![(anchor_address.clone(), anchor_address.clone())],
+        Vec::new(),
+        move |_, txs| {
+            txs.get_mut(&pending_head).unwrap()["status"] = json!({"confirmed": false});
+        },
+    )
+    .await;
+    let app = test::init_service(build_app(app_state_over(storage.clone(), url))).await;
+    let (status, j, did) = post_deposit(&app, &body).await;
+    assert_eq!(status, 409, "a pending head is not credited yet: {j}");
+    assert!(
+        j["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not yet confirmed"),
+        "{j}"
+    );
+    handle.stop(false).await;
+
+    // 2. The head is replaced: the replacement spends the same input but
+    //    pays another key, so there is no coin at the address and the
+    //    original txid is gone.
+    let replaced_head = head.clone();
+    let replaced_address = anchor_address.clone();
+    let (url, handle) = spawn_fixture_mempool_edited(
+        vec![(anchor_address.clone(), anchor_address.clone())],
+        Vec::new(),
+        move |heads, txs| {
+            let original = txs.remove(&replaced_head).unwrap();
+            let replacement = solid_pod_rs::mrc20::sha256_hex("rbf replacement");
+            txs.insert(
+                replacement.clone(),
+                json!({
+                    "txid": replacement,
+                    "vin": original["vin"].clone(),
+                    "vout": [{"scriptpubkey": format!("5120{}", "33".repeat(32)), "value": 9600}],
+                    "status": {"confirmed": true, "block_height": 42001},
+                }),
+            );
+            heads.insert(replaced_address, Vec::new());
+        },
+    )
+    .await;
+    let app = test::init_service(build_app(app_state_over(storage.clone(), url))).await;
+    let (status, j, _) = post_deposit(&app, &body).await;
+    assert_ne!(status, 200, "a replaced head credits nothing: {j}");
+    handle.stop(false).await;
+    if let Ok((bytes, _)) = storage.get("/.well-known/webledgers/state.json").await {
+        let state: Value = serde_json::from_slice(&bytes).unwrap();
+        let ledger: solid_pod_rs::payments::WebLedger =
+            serde_json::from_value(state["ledger"].clone()).unwrap();
+        assert_eq!(
+            ledger.get_currency_balance(&did, "TEST"),
+            0,
+            "no credit survives the replacement of a pending head"
+        );
+        assert!(ledger.deposits().is_empty());
+    }
+
+    // 3. Had it confirmed instead, the same proof credits.
+    let (url, handle) = spawn_fixture_mempool(vec![anchor_address]).await;
+    let app = test::init_service(build_app(app_state_over(storage.clone(), url))).await;
+    let (status, j, _) = post_deposit(&app, &body).await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["deposited"], 61);
+    assert_eq!(j["outpoint"], format!("{head}:0"));
+    handle.stop(false).await;
+}
+
+/// With no chains configured the pod accepts only its documented default
+/// chain (`tbtc4`, network `testnet4`): the caller does not choose. A trail
+/// and a deposit address encoded for mainnet are refused before any mempool
+/// request, though the fixture would serve them.
+#[actix_web::test]
+async fn with_no_chains_configured_the_caller_cannot_choose_the_network() {
+    let (genesis, transfer, state_strings, anchor_address, _pod) =
+        build_ops_fixture_on("mainnet", &issuer_pubkey(), "TEST", true, |issuer, pod| {
+            (
+                vec![(issuer.to_string(), 1000)],
+                vec![transfer(issuer, pod, 62)],
+                vec![(issuer.to_string(), 938), (pod.to_string(), 62)],
+            )
+        });
+    assert!(anchor_address.starts_with("bc1p"));
+    let (url, handle) = spawn_fixture_mempool(vec![anchor_address.clone()]).await;
+
+    let mut body = mrc20_deposit_body(&transfer, &genesis, &state_strings);
+    body["anchor"]["network"] = json!("mainnet");
+
+    let st = state_with_issuer(Some(url.clone()));
+    assert!(st.pay_config.chains.is_empty());
+    let app = test::init_service(build_app(st)).await;
+    let (status, j, _) = post_deposit(&app, &body).await;
+    assert_eq!(status, 400, "{j}");
+    assert_eq!(j["error"], "deposit network not configured");
+
+    // The address route agrees: no mainnet address from an unconfigured pod.
+    let req = test::TestRequest::get()
+        .uri("/pay/.address?chain=btc")
+        .to_request();
+    let rsp = test::call_service(&app, req).await;
+    assert_eq!(rsp.status().as_u16(), 400);
+    let req = test::TestRequest::get().uri("/pay/.address").to_request();
+    let rsp = test::call_service(&app, req).await;
+    assert_eq!(rsp.status().as_u16(), 200);
+    let j: Value = test::read_body_json(rsp).await;
+    assert_eq!(j["chain"], "tbtc4", "the documented default");
+
+    // An operator who configures mainnet gets it.
+    let mut st = state_with_issuer(Some(url));
+    st.pay_config.chains = vec![solid_pod_rs::payments::ChainConfig::bitcoin_mainnet()];
+    let app = test::init_service(build_app(st)).await;
+    let (status, j, _) = post_deposit(&app, &body).await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["deposited"], 62);
     handle.stop(false).await;
 }

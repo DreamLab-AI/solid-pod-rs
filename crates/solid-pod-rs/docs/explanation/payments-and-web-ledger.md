@@ -104,7 +104,14 @@ canonical `sha256(JCS(state))`, then runs `mrc20::verify_mrc20_anchor`,
 which composes the taproot crypto with a **live mempool UTXO lookup** via
 the native `MempoolHttpClient` (`JSS_PAY_MEMPOOL_URL`, default
 mempool.space testnet4). Only on a verified transfer is the amount
-credited. In tests an explicit `mempool_url` points at a local fixture
+credited, and only once every mark of the trail is in a block: a head
+still in the mempool could be replaced by fee (BIP-125) with a
+transaction that pays elsewhere, so the deposit answers 409 and is
+repeated after confirmation (JSS credits on a mempool UTXO; this is a
+deliberate divergence). The chain is the pod's, never the caller's: a
+deposit, an address or a sat withdrawal must be on a configured chain
+(`PayConfig::chains`), or, with none configured, on the default `tbtc4`
+(network `testnet4`). In tests an explicit `mempool_url` points at a local fixture
 server so CI never reaches mempool.space.
 
 Any other body is refused with 501. The Phase-0 TXO stand-in, which
