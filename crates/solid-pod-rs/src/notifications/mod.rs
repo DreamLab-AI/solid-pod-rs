@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, RwLock};
 
 use crate::error::PodError;
+use crate::security::ssrf::{pinned_client_builder, SsrfPolicy};
 use crate::storage::StorageEvent;
 
 // F3 (Sprint 4): Legacy `solid-0.1` notification adapter for SolidOS
@@ -363,6 +364,28 @@ pub enum WebhookDelivery {
     FatalDrop { status: u16 },
     /// 5xx or network — retry will be scheduled.
     TransientRetry { reason: String },
+    /// The target failed the SSRF check (a non-`http(s)` scheme, or a host
+    /// that resolves to loopback, private, link-local, reserved, multicast
+    /// or metadata space). Nothing was sent; the subscription is dropped,
+    /// since a retry cannot succeed.
+    Refused { reason: String },
+}
+
+/// Why a single send did not produce a response.
+enum SendError {
+    /// The SSRF check refused the target; nothing was sent.
+    Refused(String),
+    /// The request was sent (or attempted) and failed.
+    Network(reqwest::Error),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SendError::Refused(why) => write!(f, "refused: {why}"),
+            SendError::Network(e) => write!(f, "{e}"),
+        }
+    }
 }
 
 /// Webhook notification channel with built-in retry logic. The
@@ -379,9 +402,17 @@ pub enum WebhookDelivery {
 ///   further calls short-circuit to [`WebhookDelivery::TransientRetry`]
 ///   with a `circuit open` reason until a successful delivery resets
 ///   the counter.
+///
+/// Outbound safety (SP-WEBHOOK-NO-SSRF-GUARD): every attempt runs the
+/// target through [`SsrfPolicy::approve`] (re-resolving each time), then
+/// sends with a client pinned to the approved addresses, with no
+/// environment proxy and no redirect following. The default policy is the
+/// strict [`SsrfPolicy::new`]; [`Self::with_ssrf_policy`] replaces it.
 #[derive(Clone)]
 pub struct WebhookChannelManager {
-    client: reqwest::Client,
+    ssrf: Arc<SsrfPolicy>,
+    /// Whole-request timeout for one attempt. Default 10s.
+    timeout: Duration,
     subscriptions: Arc<RwLock<HashMap<String, Subscription>>>,
     /// Exponential backoff base (starting delay). Default 500ms.
     pub retry_base: Duration,
@@ -412,10 +443,8 @@ impl Default for WebhookChannelManager {
 impl WebhookChannelManager {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_default(),
+            ssrf: Arc::new(SsrfPolicy::new()),
+            timeout: Duration::from_secs(10),
             subscriptions: Arc::new(RwLock::new(HashMap::new())),
             retry_base: Duration::from_millis(500),
             max_retries: 3,
@@ -427,12 +456,20 @@ impl WebhookChannelManager {
         }
     }
 
-    /// Create a manager with a specific `reqwest::Client` (used in
-    /// tests with wiremock).
-    pub fn with_client(client: reqwest::Client) -> Self {
-        let mut m = Self::new();
-        m.client = client;
-        m
+    /// Replace the SSRF policy every delivery target is judged by. The
+    /// default is the strict [`SsrfPolicy::new`]; an operator who must
+    /// reach an internal receiver passes an explicit policy (for example
+    /// [`SsrfPolicy::from_env`] with a host on `SSRF_ALLOWLIST`).
+    pub fn with_ssrf_policy(mut self, policy: SsrfPolicy) -> Self {
+        self.ssrf = Arc::new(policy);
+        self
+    }
+
+    /// Override the whole-request timeout of one delivery attempt.
+    /// Default 10s.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Sprint 6 C: attach an RFC 9421 signer. Subsequent deliveries
@@ -550,14 +587,26 @@ impl WebhookChannelManager {
         &self,
         url: &str,
         note: &ChangeNotification,
-    ) -> Result<reqwest::Response, reqwest::Error> {
+    ) -> Result<reqwest::Response, SendError> {
+        // Judge the target afresh on every attempt (a DNS answer may change
+        // between attempts) and connect only to the addresses judged.
+        let target = url::Url::parse(url)
+            .map_err(|e| SendError::Refused(format!("invalid URL: {e}")))?;
+        let approved = self
+            .ssrf
+            .approve(&target)
+            .await
+            .map_err(|e| SendError::Refused(e.to_string()))?;
+        let client = pinned_client_builder(&approved)
+            .timeout(self.timeout)
+            .build()
+            .map_err(SendError::Network)?;
         let body = serde_json::to_vec(note).unwrap_or_default();
         #[cfg(feature = "webhook-signing")]
         let notification_id = note.id.clone();
         #[cfg_attr(not(feature = "webhook-signing"), allow(unused_mut))]
-        let mut req = self
-            .client
-            .post(url)
+        let mut req = client
+            .post(approved.url().as_str())
             .header("Content-Type", "application/ld+json");
 
         #[cfg(feature = "webhook-signing")]
@@ -570,7 +619,7 @@ impl WebhookChannelManager {
                 let signed = signing::sign_request(
                     cfg,
                     "POST",
-                    url,
+                    approved.url().as_str(),
                     "application/ld+json",
                     &body,
                     &notification_id,
@@ -592,7 +641,7 @@ impl WebhookChannelManager {
             }
         }
 
-        req.body(body).send().await
+        req.body(body).send().await.map_err(SendError::Network)
     }
 
     /// Deliver a single event to a single webhook URL, with full
@@ -686,6 +735,11 @@ impl WebhookChannelManager {
                     }
                     tokio::time::sleep(wait.min(self.max_backoff)).await;
                 }
+                Err(SendError::Refused(reason)) => {
+                    // Not a receiver failure: the breaker is untouched.
+                    tracing::warn!(target_url = %url, %reason, "webhook target refused by SSRF policy");
+                    return WebhookDelivery::Refused { reason };
+                }
                 Err(e) => {
                     // Network error — same treatment as 5xx.
                     let wait = self.compute_backoff(attempt);
@@ -726,7 +780,10 @@ impl WebhookChannelManager {
         let mut dropped = Vec::new();
         for sub in subs {
             let result = self.deliver_one(&sub.receive_from, note).await;
-            if matches!(result, WebhookDelivery::FatalDrop { .. }) {
+            if matches!(
+                result,
+                WebhookDelivery::FatalDrop { .. } | WebhookDelivery::Refused { .. }
+            ) {
                 dropped.push(sub.id.clone());
             }
             out.push((sub.id, result));

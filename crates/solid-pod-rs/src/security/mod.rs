@@ -13,8 +13,9 @@
 //!
 //! - [`SsrfPolicy`] — outbound URL validator. Classifies the resolved IP
 //!   of a target URL and enforces operator-configured
-//!   block/allow/deny lists. Use [`SsrfPolicy::resolve_and_check`]
-//!   before every server-side `fetch`.
+//!   block/allow/deny lists. Use [`SsrfPolicy::approve`] before every
+//!   server-side `fetch` and connect only to the approved addresses
+//!   (`pinned_client_builder`, feature `ssrf-client`).
 //! - [`DotfileAllowlist`] — inbound path filter. Rejects any path whose
 //!   components start with `.` unless explicitly allowlisted.
 //!   Default allowlist mirrors JSS (`.acl`, `.meta`).
@@ -30,7 +31,7 @@
 //! | LDP handler (pre-GET)          | inbound request       | `DotfileAllowlist::is_allowed` → 403 on deny | F7 |
 //! | LDP handler (pre-PUT/POST/PATCH) | inbound write       | `DotfileAllowlist::is_allowed` → 403 on deny | F7 |
 //! | OIDC JWKS fetcher              | `fetch_jwks`          | `SsrfPolicy::resolve_and_check` → 400 on deny | F5 |
-//! | Webhook delivery worker        | subscription + dispatch | `SsrfPolicy::resolve_and_check` (re-resolve per dispatch — DNS rebinding guard) | F3 |
+//! | Webhook delivery worker        | every delivery attempt | `SsrfPolicy::approve` + `pinned_client_builder` (re-resolved per attempt, pinned, redirects off) | F3 |
 //!
 //! ## DNS-rebinding resistance
 //!
