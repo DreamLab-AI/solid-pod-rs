@@ -6,6 +6,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Summary: a security release for outbound requests. Every fetch the server makes for a caller goes through one SSRF
+check that judges every resolved address, knows NAT64, Teredo and the other special-purpose IPv6 blocks, and pins the
+connection to the addresses it judged. Webhook delivery, which had no check at all, now uses it.
+
+### Security
+
+- **Behaviour change: NAT64, Teredo and other special-purpose IPv6 addresses are refused as outbound targets
+  (SP-SSRF-NAT64-TEREDO).** `64:ff9b::/96` and the IPv4-translated `::ffff:0:0:0/96` are judged by the IPv4 address
+  they embed (so `64:ff9b::a00:1` is private 10.0.0.1); the local-use NAT64 prefix `64:ff9b:1::/48` is never public;
+  Teredo (`2001::/32`), benchmarking, ORCHID, documentation (including `3fff::/20`) and SRv6 SID space are reserved.
+  Before, all of these passed as public. This applies to every caller of `SsrfPolicy::classify`: the proxy route, MCP
+  federation, WebID and `did:nostr` resolution, OIDC discovery and JWKS fetches, client-identifier documents,
+  ActivityPub delivery and key fetches, and forge relay and clone checks.
+- **Behaviour change: `SsrfPolicy::resolve_and_check` refuses a host if any resolved address is blocked, not only the
+  first, and refuses schemes other than `http` and `https`** (new `SsrfError::UnsupportedScheme`). New
+  `SsrfPolicy::approve` / `approve_url` return an `ApprovedTarget` with every judged address; `check_resolved` is the
+  I/O-free decision; the new `ssrf-client` feature (enabled by every feature that makes HTTP requests) adds
+  `pinned_client_builder`, a `reqwest` builder that reaches only the approved addresses, uses no environment proxy and
+  never follows a redirect.
+- **Behaviour change for embedders: webhook delivery is SSRF-checked (SP-WEBHOOK-NO-SSRF-GUARD).**
+  `WebhookChannelManager` re-runs the check on every attempt, connects only to the approved addresses and no longer
+  follows redirects. The default policy is strict, so a webhook on loopback, a private network, link-local, CGNAT or
+  metadata space is refused: the new `WebhookDelivery::Refused` outcome, and the subscription is dropped (as for a
+  `410`) without tripping the circuit breaker. Pass an explicit policy with `with_ssrf_policy` (for example
+  `SsrfPolicy::from_env()` with the receiver's host on `SSRF_ALLOWLIST`) to reach an internal receiver.
+  `with_client` is removed (an injected client could not be pinned); `with_timeout` sets the per-attempt timeout.
+- **Behaviour change: the forge's pod-body fetch is SSRF-checked, pinned and redirect-free.** Its URL is on the request
+  origin, which is the `Host` header when no public base URL is configured, so a forge caller could aim it at any host.
+  A URL on the configured public origin (`--public-base-url` / `JSS_PUBLIC_BASE_URL`) may still reach loopback or
+  private space; any other is judged by the `SSRF_*` environment policy. Operators who run the forge without a public
+  base URL on a private address must set one, or verification of pod-hosted issue bodies is refused.
+- The proxy route and the MCP `call_remote_pod` tool use the shared check (each redirect hop of the proxy is approved
+  again, as before). A public IPv6 literal target, previously refused by a lookup quirk, is now accepted.
+
+### Changed
+
+- **Behaviour change: `/.well-known/solid` from the server names no `solid_oidc_issuer` (SP-WELLKNOWN-OIDC-ISSUER).**
+  Resource routes accept NIP-98 only and the server serves no OpenID discovery, so the advertised issuer could never
+  yield a usable token. The library's `interop::well_known_solid` still emits the field for embedders that run an
+  issuer.
+
 ## [0.5.0-alpha.28] — 2026-12-10
 
 Summary: a security release. The NIP-98 verifier and the relay's event verifier refuse a `pubkey`, `id` or `sig` that is
