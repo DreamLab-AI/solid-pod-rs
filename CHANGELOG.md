@@ -8,7 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Summary: a security release for outbound requests. Every fetch the server makes for a caller goes through one SSRF
 check that judges every resolved address, knows NAT64, Teredo and the other special-purpose IPv6 blocks, and pins the
-connection to the addresses it judged. Webhook delivery, which had no check at all, now uses it.
+connection to the addresses it judged. Webhook delivery, which had no check at all, now uses it. Also: `account
+delete` finds pods made by admin provisioning, and an MRC20 deposit is credited only once its trail is confirmed and
+only on a chain the pod configured.
+
+Release preparation (not released): every crate of the workspace moves together, so this is `0.5.0-alpha.29` for all
+eight (`solid-pod-rs`, `-git`, `-nostr`, `-idp`, `-didkey`, `-activitypub`, `-forge`, `-server`). It carries breaking
+API changes, which the pre-release line permits but which a caret requirement such as `"0.5.0-alpha.28"` picks up on
+`cargo update`:
+
+- `solid-pod-rs`: `WebhookChannelManager::with_client` is removed; `SsrfError` gains `UnsupportedScheme` and
+  `WebhookDelivery` gains `Refused`, and neither enum is `#[non_exhaustive]`, so an exhaustive `match` stops compiling.
+  `SsrfPolicy::approve`, `approve_url`, `check_resolved`, `ApprovedTarget` and the `ssrf-client` feature
+  (`pinned_client_builder`) are additions; no existing signature changed.
+- `solid-pod-rs-server` (library): `cli::run_account_delete` returns `AccountDeleteOutcome`.
+- Wire: `/.well-known/solid` no longer carries `solid_oidc_issuer`; `/_admin/provision` answers 409 for a deleted key;
+  `/pay/.deposit` answers 409 for an unconfirmed trail and 400 for an unconfigured chain.
 
 ### Fixed
 
