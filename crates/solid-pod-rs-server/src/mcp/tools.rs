@@ -1039,21 +1039,6 @@ async fn read_capped(mut response: reqwest::Response, cap: usize) -> Result<Vec<
     Ok(raw)
 }
 
-/// A client that connects `host` to `addr`, the address the SSRF check
-/// approved (port 0 keeps the URL's port), with redirects off. Never via an
-/// environment proxy: a proxy connects for the client, so the pin would not be
-/// the address used.
-fn pinned_federation_client(
-    host: &str,
-    addr: std::net::SocketAddr,
-) -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(host, addr)
-        .build()
-}
-
 async fn call_remote_pod(args: &Value, state: &AppState, ctx: &McpCtx) -> Value {
     let pod_url = match args.get("pod_url").and_then(Value::as_str) {
         Some(u) if !u.is_empty() => u,
@@ -1063,33 +1048,21 @@ async fn call_remote_pod(args: &Value, state: &AppState, ctx: &McpCtx) -> Value 
         Some(t) if !t.is_empty() => t,
         _ => return tool_error("tool required"),
     };
-    // Parse + SSRF-validate the target. A bare `Url::parse` (the previous
-    // check) accepts `http://127.0.0.1`, `http://169.254.169.254` (cloud
-    // metadata), and hostnames that resolve into private space — a federation
-    // SSRF. Enforce an http(s) scheme, the literal-host blocklist, and a
-    // DNS-resolving check whose resolved IP is pinned on the outbound client
-    // (below) so the socket cannot be rebound to an internal address.
-    let parsed_pod_url = match url::Url::parse(pod_url) {
-        Ok(u) => u,
-        Err(_) => return tool_error(format!("pod_url is not a valid URL: {pod_url}")),
-    };
-    match parsed_pod_url.scheme() {
-        "http" | "https" => {}
-        scheme => {
+    // The shared outbound SSRF check: http(s) only, every resolved address
+    // judged (loopback, private, link-local, CGNAT, metadata and reserved
+    // space refused, in any spelling), and the connection pinned to the
+    // approved addresses with redirects off (below), so the socket cannot be
+    // rebound to an internal address after the check.
+    let approved = match solid_pod_rs::security::approve_url(pod_url).await {
+        Ok(t) => t,
+        Err(solid_pod_rs::security::SsrfError::UnsupportedScheme(scheme)) => {
             return tool_error(format!(
                 "pod_url scheme not allowed: {scheme} (use http/https)"
             ))
         }
-    }
-    if solid_pod_rs::security::is_safe_url(pod_url).is_err() {
-        return tool_error("pod_url blocked by SSRF policy");
-    }
-    let pod_host = match parsed_pod_url.host_str() {
-        Some(h) => h.to_string(),
-        None => return tool_error("pod_url has no host"),
-    };
-    let pinned_ip = match solid_pod_rs::security::resolve_and_check(&pod_host).await {
-        Ok(ip) => ip,
+        Err(solid_pod_rs::security::SsrfError::MissingHost(_)) => {
+            return tool_error(format!("pod_url is not a valid URL with a host: {pod_url}"))
+        }
         Err(_) => return tool_error("pod_url blocked by SSRF policy"),
     };
 
@@ -1125,16 +1098,7 @@ async fn call_remote_pod(args: &Value, state: &AppState, ctx: &McpCtx) -> Value 
         "params": { "name": tool, "arguments": remote_args }
     });
 
-    // Pin DNS to the vetted IP and disable redirect-following so the request
-    // can't be bounced to an internal target after the SSRF check (port 0 ⇒
-    // reqwest keeps the URL's port).
-    let client = match pinned_federation_client(
-        &pod_host,
-        std::net::SocketAddr::new(
-            pinned_ip,
-            parsed_pod_url.port_or_known_default().unwrap_or(0),
-        ),
-    ) {
+    let client = match solid_pod_rs::security::pinned_client_builder(&approved).build() {
         Ok(c) => c,
         Err(e) => return tool_error(format!("federation client build failed: {e}")),
     };
@@ -1418,7 +1382,12 @@ pub async fn handle_subscribe(msg: &Value, state: AppState, ctx: McpCtx) -> Http
 mod tests {
     #[test]
     fn the_pinned_federation_client_uses_no_proxy() {
-        let c = super::pinned_federation_client("pod.example", "203.0.113.5:443".parse().unwrap())
+        let url = url::Url::parse("https://pod.example/").unwrap();
+        let target = solid_pod_rs::security::SsrfPolicy::new()
+            .check_resolved(&url, &["8.8.8.8".parse().unwrap()])
+            .unwrap();
+        let c = solid_pod_rs::security::pinned_client_builder(&target)
+            .build()
             .unwrap();
         assert!(!format!("{c:?}").contains("proxies"), "{c:?}");
     }

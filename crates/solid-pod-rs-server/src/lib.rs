@@ -4456,94 +4456,49 @@ const STRIPPED_RESPONSE_HEADERS: &[&str] = &[
 ];
 
 /// Validate that a URL target is safe for proxying (SSRF protection) and
-/// return the URL together with the **resolved** IP the connection must be
-/// pinned to.
+/// return the approved target: the URL and every address its host resolved
+/// to, all of them judged.
 ///
-/// Layered defence, in order:
-///   1. scheme allowlist (`http`/`https` only);
-///   2. literal-host fast reject (IP literals + known cloud-metadata names) —
-///      [`solid_pod_rs::security::is_safe_url`];
-///   3. textual `localhost` / unspecified-address variants;
-///   4. **DNS resolution** via [`solid_pod_rs::security::resolve_and_check`],
-///      which rejects any hostname resolving to private/loopback/link-local/
-///      reserved space. The returned `IpAddr` MUST be pinned on the outbound
-///      client (`ClientBuilder::resolve`) so the socket connects to exactly
-///      the address that was vetted — closing the DNS-rebinding window between
-///      this check and the connect, and re-checked on every redirect hop.
+/// This is the shared outbound check,
+/// [`solid_pod_rs::security::ssrf::approve_url`] (strict policy): `http` and
+/// `https` only; IP-literal hosts judged as parsed (decimal, octal, hex and
+/// IPv4-embedding IPv6 spellings included); known metadata names refused
+/// without a lookup; and a refusal if **any** resolved address is loopback,
+/// private, link-local, CGNAT, multicast, reserved or metadata space. The
+/// caller connects only to the approved addresses
+/// ([`build_pinned_proxy_client`]) and re-runs this check on every redirect
+/// hop.
 // Returns the ready-to-send error response, the usual actix early-return
 // shape; actix-web 4.18 grew `HttpResponse` past clippy's 128-byte threshold,
 // and boxing it would only add a deref at every call site.
 #[allow(clippy::result_large_err)]
-async fn validate_proxy_target(target: &str) -> Result<(url::Url, IpAddr), HttpResponse> {
-    let parsed = match url::Url::parse(target) {
-        Ok(u) => u,
-        Err(_) => {
-            return Err(
-                HttpResponse::BadRequest().json(serde_json::json!({"error": "invalid target URL"}))
-            );
-        }
-    };
-
-    // Only HTTP(S) schemes are allowed.
-    match parsed.scheme() {
-        "http" | "https" => {}
-        scheme => {
-            return Err(HttpResponse::BadRequest()
-                .json(serde_json::json!({"error": format!("unsupported scheme: {scheme}")})));
-        }
+async fn validate_proxy_target(
+    target: &str,
+) -> Result<solid_pod_rs::security::ApprovedTarget, HttpResponse> {
+    use solid_pod_rs::security::SsrfError;
+    if url::Url::parse(target).is_err() {
+        return Err(
+            HttpResponse::BadRequest().json(serde_json::json!({"error": "invalid target URL"}))
+        );
     }
-
-    // SSRF guard: reject URLs with private/loopback/link-local IP hosts
-    // (literal-host + metadata-hostname fast path, no DNS).
-    if solid_pod_rs::security::is_safe_url(target).is_err() {
-        return Err(HttpResponse::Forbidden()
-            .json(serde_json::json!({"error": "target URL blocked by SSRF policy"})));
-    }
-
-    // Additional hostname-based checks for common SSRF bypass patterns.
-    let host = match parsed.host_str() {
-        Some(h) => h.to_string(),
-        None => {
-            return Err(HttpResponse::BadRequest()
-                .json(serde_json::json!({"error": "target URL has no host"})))
-        }
-    };
-    let host_lower = host.to_ascii_lowercase();
-    if host_lower == "localhost"
-        || host_lower.ends_with(".localhost")
-        || host_lower == "0.0.0.0"
-        || host_lower == "[::1]"
-        || host_lower == "[::0]"
-    {
-        return Err(HttpResponse::Forbidden()
-            .json(serde_json::json!({"error": "target URL blocked by SSRF policy"})));
-    }
-
-    // DNS-resolving check (rebinding guard): resolve the host and reject if
-    // ANY resolved address is in blocked space. Returns the pinned IP.
-    match solid_pod_rs::security::resolve_and_check(&host).await {
-        Ok(ip) => Ok((parsed, ip)),
+    match solid_pod_rs::security::approve_url(target).await {
+        Ok(approved) => Ok(approved),
+        Err(SsrfError::UnsupportedScheme(scheme)) => Err(HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": format!("unsupported scheme: {scheme}")}))),
+        Err(SsrfError::MissingHost(_)) => Err(HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": "target URL has no host"}))),
         Err(_) => Err(HttpResponse::Forbidden()
             .json(serde_json::json!({"error": "target URL blocked by SSRF policy"}))),
     }
 }
 
-/// Build an outbound proxy client with redirects disabled and DNS pinned to
-/// `ip` for `url`'s host — the connection targets exactly the vetted address.
-fn build_pinned_proxy_client(url: &url::Url, ip: IpAddr) -> Result<reqwest::Client, ActixError> {
-    let mut builder = reqwest::Client::builder()
-        // Never via an environment proxy: it would connect for us and bypass
-        // the pinned address.
-        .no_proxy()
-        // Never follow redirects automatically — each hop is re-validated and
-        // re-pinned by the caller.
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some(host) = url.host_str() {
-        // Port 0 ⇒ reqwest uses the URL's port (per its `resolve` docs).
-        let port = url.port_or_known_default().unwrap_or(0);
-        builder = builder.resolve(host, std::net::SocketAddr::new(ip, port));
-    }
-    builder
+/// Build an outbound proxy client that can reach only `target`'s approved
+/// addresses: DNS pinned, no environment proxy, redirects never followed
+/// (each hop is re-validated and re-pinned by the caller).
+fn build_pinned_proxy_client(
+    target: &solid_pod_rs::security::ApprovedTarget,
+) -> Result<reqwest::Client, ActixError> {
+    solid_pod_rs::security::pinned_client_builder(target)
         .build()
         .map_err(|e| actix_web::error::ErrorInternalServerError(format!("proxy client: {e}")))
 }
@@ -4598,13 +4553,13 @@ async fn handle_proxy(
         // Validate + DNS-resolve EVERY hop (initial request and each redirect
         // target), then pin the outbound client to the resolved IP so the
         // socket connects to exactly the vetted address (DNS-rebinding guard).
-        let (target_url, pinned_ip) = match validate_proxy_target(&current_url).await {
-            Ok(pair) => pair,
+        let approved = match validate_proxy_target(&current_url).await {
+            Ok(approved) => approved,
             Err(rsp) => return Ok(rsp),
         };
-        let client = build_pinned_proxy_client(&target_url, pinned_ip)?;
+        let client = build_pinned_proxy_client(&approved)?;
 
-        let mut upstream_req = client.get(&current_url).timeout(remaining);
+        let mut upstream_req = client.get(approved.url().as_str()).timeout(remaining);
 
         // Forward X-Upstream-Authorization if present, but only while the hop
         // still targets the original origin (scheme, host and port): a
@@ -6237,13 +6192,20 @@ fn forge_plugin_dir(state: &AppState) -> Option<PathBuf> {
 }
 
 /// Reqwest-backed [`LoopbackFetch`](solid_pod_rs_forge::LoopbackFetch) for
-/// verifying/re-fetching pod-hosted forge bodies. The forge's own-area URL
-/// guard pins every fetch to the request's own origin, so this only ever
-/// performs a same-origin loopback GET — the SSRF surface is closed at the
-/// guard, not here.
+/// verifying/re-fetching pod-hosted forge bodies.
+///
+/// The forge's own-area guard keeps every URL on the request origin, but
+/// without a configured public base URL that origin is the request's `Host`
+/// header, which the caller chooses. So the fetch goes through the shared
+/// SSRF check like any other outbound request: a URL on `own_origin` (the
+/// operator's configured public origin) may reach loopback or private
+/// space, where the server itself may live; any other URL is judged by
+/// [`SsrfPolicy::from_env`](solid_pod_rs::security::ssrf::SsrfPolicy::from_env).
+/// The connection is pinned to the approved addresses and redirects are
+/// never followed.
 #[cfg(feature = "forge")]
 struct ServerLoopback {
-    client: reqwest::Client,
+    own_origin: Option<String>,
 }
 
 #[cfg(feature = "forge")]
@@ -6255,14 +6217,37 @@ impl solid_pod_rs_forge::LoopbackFetch for ServerLoopback {
         max_bytes: usize,
         timeout_secs: u64,
     ) -> solid_pod_rs_forge::bodies::FetchResult {
+        use solid_pod_rs::security::ssrf::{pinned_client_builder, SsrfPolicy};
         use solid_pod_rs_forge::bodies::FetchResult;
-        let resp = match self
-            .client
-            .get(url)
+        let target = match url::Url::parse(url) {
+            Ok(u) => u,
+            Err(e) => return FetchResult::Error(format!("invalid URL: {e}")),
+        };
+        let on_own_origin = self.own_origin.as_deref().is_some_and(|own| {
+            scheme::normalise_origin(&target.origin().ascii_serialization()).as_deref()
+                == scheme::normalise_origin(own).as_deref()
+        });
+        let policy = if on_own_origin {
+            // The operator named this origin: the server's own address may be
+            // loopback or private. Metadata and reserved space stay refused.
+            SsrfPolicy::new()
+                .with_allow_loopback(true)
+                .with_allow_private(true)
+        } else {
+            SsrfPolicy::from_env()
+        };
+        let approved = match policy.approve(&target).await {
+            Ok(t) => t,
+            Err(e) => return FetchResult::Error(format!("refused by SSRF policy: {e}")),
+        };
+        let client = match pinned_client_builder(&approved)
             .timeout(Duration::from_secs(timeout_secs.max(1)))
-            .send()
-            .await
+            .build()
         {
+            Ok(c) => c,
+            Err(e) => return FetchResult::Error(e.to_string()),
+        };
+        let resp = match client.get(approved.url().as_str()).send().await {
             Ok(r) => r,
             Err(e) => return FetchResult::Error(e.to_string()),
         };
@@ -6419,9 +6404,13 @@ fn spawn_mirror(
 /// One long-lived forge service per forge data directory. It owns state that
 /// must outlive a request (the per-repository locks, the mirror's relay
 /// sessions and its inbox), so it is built once and shared.
+///
+/// `own_origin` is the operator's configured public origin, if any; the
+/// forge's pod-body fetches may reach it even on a private address.
 #[cfg(feature = "forge")]
 fn forge_service(
     plugin_dir: PathBuf,
+    own_origin: Option<String>,
 ) -> Result<Arc<solid_pod_rs_forge::ForgeService>, solid_pod_rs_forge::ForgeError> {
     let mut reg = forge_registry()
         .lock()
@@ -6434,9 +6423,8 @@ fn forge_service(
     let relay_policy: Arc<dyn solid_pod_rs_forge::publish::SsrfCheck> = Arc::new(
         solid_pod_rs_forge::publish::OperatorRelays::new(&cfg.announce_relays),
     );
-    let loopback: Arc<dyn solid_pod_rs_forge::LoopbackFetch> = Arc::new(ServerLoopback {
-        client: reqwest::Client::new(),
-    });
+    let loopback: Arc<dyn solid_pod_rs_forge::LoopbackFetch> =
+        Arc::new(ServerLoopback { own_origin });
     let svc =
         solid_pod_rs_forge::ForgeService::new(cfg, plugin_dir.clone())?.with_loopback(loopback);
     #[cfg(feature = "forge-announce")]
@@ -6468,7 +6456,7 @@ fn forge_service(
 #[cfg(feature = "forge")]
 pub fn start_forge(state: &AppState) -> Result<(), solid_pod_rs_forge::ForgeError> {
     if let Some(dir) = forge_plugin_dir(state) {
-        forge_service(dir)?;
+        forge_service(dir, state.public_origin())?;
         tracing::info!("forge: started");
     }
     Ok(())
@@ -6532,7 +6520,8 @@ async fn handle_forge(
     // Building the service migrates legacy mirror stores, which blocks; it
     // normally happened at boot (`start_forge`), and this path reaches it
     // only if that failed. Run it on the blocking pool, never on a worker.
-    let service = match web::block(move || forge_service(plugin_dir)).await {
+    let own_origin = state.public_origin();
+    let service = match web::block(move || forge_service(plugin_dir, own_origin)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             return HttpResponse::InternalServerError()
@@ -7004,7 +6993,10 @@ mod payment_gating_tests {
     #[test]
     fn the_pinned_proxy_client_uses_no_proxy() {
         let url = url::Url::parse("https://example.org/").unwrap();
-        let client = build_pinned_proxy_client(&url, "203.0.113.5".parse().unwrap()).unwrap();
+        let target = solid_pod_rs::security::SsrfPolicy::new()
+            .check_resolved(&url, &["8.8.8.8".parse().unwrap()])
+            .unwrap();
+        let client = build_pinned_proxy_client(&target).unwrap();
         assert!(!format!("{client:?}").contains("proxies"), "{client:?}");
     }
     use solid_pod_rs::payments::WebLedger;
@@ -7669,7 +7661,7 @@ mod forge_env_tests {
     async fn stop_forge_closes_the_mirror_sessions() {
         let td = tempfile::tempdir().unwrap();
         let dir = td.path().join(".forge");
-        forge_service(dir.clone()).unwrap();
+        forge_service(dir.clone(), None).unwrap();
         let pk = "ab".repeat(32);
         let mcfg = solid_pod_rs_forge::mirror::parse_mirror_config(&serde_json::json!({
             "relays": ["ws://127.0.0.1:9"],
@@ -7701,12 +7693,122 @@ mod forge_env_tests {
     #[test]
     fn the_forge_service_is_built_once_per_data_directory() {
         let td = tempfile::tempdir().unwrap();
-        let a = forge_service(td.path().join(".forge")).unwrap();
-        let b = forge_service(td.path().join(".forge")).unwrap();
+        let a = forge_service(td.path().join(".forge"), None).unwrap();
+        let b = forge_service(td.path().join(".forge"), None).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         let other = tempfile::tempdir().unwrap();
-        let c = forge_service(other.path().join(".forge")).unwrap();
+        let c = forge_service(other.path().join(".forge"), None).unwrap();
         assert!(!Arc::ptr_eq(&a, &c));
+    }
+}
+
+#[cfg(all(test, feature = "forge"))]
+mod forge_loopback_tests {
+    use super::*;
+
+    /// The forge's pod-body fetch derives its URL from the request origin,
+    /// which is the `Host` header unless a public base URL is configured. It
+    /// must not reach an address the SSRF policy refuses unless the URL is
+    /// on the operator's configured origin, and it never follows a redirect.
+    #[actix_web::test]
+    async fn the_forge_body_fetch_is_ssrf_checked_pinned_and_redirect_free() {
+        use solid_pod_rs_forge::bodies::FetchResult;
+        use solid_pod_rs_forge::LoopbackFetch;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/alice/public/forge/alice--demo/b.jsonld"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/alice/public/forge/alice--demo/r.jsonld"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/alice/public/forge/alice--demo/b.jsonld", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        let body = format!("{}/alice/public/forge/alice--demo/b.jsonld", server.uri());
+        let redirect = format!("{}/alice/public/forge/alice--demo/r.jsonld", server.uri());
+
+        // A Host-derived origin (no configured public base URL) on loopback:
+        // refused before any connection.
+        let untrusted = ServerLoopback { own_origin: None };
+        match untrusted.get(&body, 1024, 5).await {
+            FetchResult::Error(e) => assert!(e.contains("SSRF"), "{e}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // Another origin than the configured one gets the same treatment.
+        let elsewhere = ServerLoopback {
+            own_origin: Some("https://pod.example".into()),
+        };
+        assert!(matches!(
+            elsewhere.get(&body, 1024, 5).await,
+            FetchResult::Error(_)
+        ));
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // The operator's own configured origin is admitted, even on loopback.
+        let own = ServerLoopback {
+            own_origin: Some(server.uri()),
+        };
+        match own.get(&body, 1024, 5).await {
+            FetchResult::Body(b) => assert_eq!(b, b"{}"),
+            other => panic!("expected the body, got {other:?}"),
+        }
+        // A redirect is reported, not followed.
+        match own.get(&redirect, 1024, 5).await {
+            FetchResult::Error(e) => assert!(e.contains("302"), "{e}"),
+            other => panic!("expected the 302 to be reported, got {other:?}"),
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod proxy_target_tests {
+    use super::validate_proxy_target;
+
+    /// Every hop of the proxy goes through the shared SSRF check: embedded,
+    /// alternative and translated spellings of internal addresses are
+    /// refused, as are non-http(s) schemes.
+    #[actix_web::test]
+    async fn internal_targets_in_any_spelling_are_refused() {
+        for target in [
+            "http://127.0.0.1/",
+            "http://2130706433/",
+            "http://0x7f.1/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::a9fe:a9fe]/latest/meta-data/",
+            "http://[64:ff9b:1::808:808]/",
+            "http://[2001::1]/",
+            "http://100.64.0.1/",
+            "http://metadata.google.internal/",
+            "http://localhost:3000/",
+            "ftp://8.8.8.8/",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_proxy_target(target).await.is_err(),
+                "{target} must be refused"
+            );
+        }
+    }
+
+    /// A public IPv6 literal is judged as written and pinned (it was
+    /// refused before because its bracketed host failed the lookup).
+    #[actix_web::test]
+    async fn a_public_ipv6_literal_is_admitted_and_pinned() {
+        let t = validate_proxy_target("https://[2001:4860:4860::8888]/x")
+            .await
+            .unwrap_or_else(|_| panic!("public IPv6 literal refused"));
+        assert_eq!(
+            t.addr(),
+            "[2001:4860:4860::8888]:443".parse().unwrap()
+        );
     }
 }
 
