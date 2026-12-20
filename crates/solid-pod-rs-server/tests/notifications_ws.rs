@@ -310,6 +310,30 @@ async fn updates_via_and_the_route_are_on_or_off_together() {
     assert_eq!(rsp.status().as_u16(), 403);
 }
 
+/// SP-WELLKNOWN-OIDC-ISSUER: resource routes accept NIP-98 only and the
+/// server serves no OpenID discovery, so discovery must not name an OIDC
+/// issuer a client would obtain useless DPoP-bound tokens from.
+#[actix_web::test]
+async fn well_known_solid_names_no_oidc_issuer() {
+    use actix_web::test::{call_service, init_service, TestRequest};
+    let app = init_service(build_app(AppState::new(Arc::new(MemoryBackend::new())))).await;
+    let rsp = call_service(
+        &app,
+        TestRequest::get().uri("/.well-known/solid").to_request(),
+    )
+    .await;
+    assert!(rsp.status().is_success());
+    let doc: serde_json::Value =
+        serde_json::from_slice(&actix_web::test::read_body(rsp).await).unwrap();
+    assert!(doc.get("solid_oidc_issuer").is_none(), "{doc}");
+    assert!(doc.get("storage").is_some(), "{doc}");
+    // Nor does an unauthenticated denial advertise DPoP.
+    let rsp = call_service(&app, TestRequest::get().uri("/private/x").to_request()).await;
+    if let Some(ch) = rsp.headers().get("www-authenticate") {
+        assert!(!ch.to_str().unwrap().contains("DPoP"), "{ch:?}");
+    }
+}
+
 #[actix_web::test]
 async fn a_browser_origin_outside_the_allow_list_cannot_upgrade() {
     let s = Server::start(|st| st.allowed_origins = vec!["https://app.example".into()]).await;

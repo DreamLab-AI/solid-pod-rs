@@ -3237,6 +3237,14 @@ async fn handle_well_known_solid(state: web::Data<AppState>) -> HttpResponse {
             o.remove("notification_gateway");
         }
     }
+    // Name no OIDC issuer (SP-WELLKNOWN-OIDC-ISSUER): resource admission
+    // verifies NIP-98 only (`extract_pubkey`) and this server serves no
+    // OpenID discovery, so a DPoP-bound access token from any issuer would
+    // be refused. Advertising one sends clients down a path that cannot
+    // succeed.
+    if let Some(o) = doc.as_object_mut() {
+        o.remove("solid_oidc_issuer");
+    }
     HttpResponse::Ok()
         .content_type("application/ld+json")
         .json(doc)
