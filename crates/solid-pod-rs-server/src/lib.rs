@@ -4032,9 +4032,18 @@ async fn provision_named_pod(
     let webid = format!("{pod_uri}profile/card.jsonld#me");
     let prefix = format!("/{name}");
 
-    // The record comes first, in its interrupted state: any crash after this
-    // leaves a pod a repeat of the request completes, and `account delete`
-    // recognises. It is marked complete as the very last step.
+    // Ownership is recorded before any part of the pod exists, the same way
+    // `/_admin/provision` records its pods, so `account delete` finds every
+    // pod an account owns with one lookup.
+    if let Some(root) = &state.data_root {
+        cli::record_pod_owner(root, name, cli::PodKind::Named)
+            .await
+            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    }
+
+    // The layout record comes next, in its interrupted state: any crash after
+    // this leaves a pod a repeat of the request completes, and `account
+    // delete` recognises. It is marked complete as the very last step.
     solid_pod_rs::webid::begin_layout_record(&*state.storage, &prefix, proved_key)
         .await
         .map_err(to_actix)?;
@@ -5751,6 +5760,11 @@ async fn handle_git_panel_options(req: HttpRequest, state: web::Data<AppState>) 
 /// * pod container: `data_root/pods/{pk}/`
 /// * owner WAC ACL (sibling, the location the resolver reads):
 ///   `data_root/pods/{pk}.acl` (plus a courtesy inner `pods/{pk}/.acl`)
+/// * ownership: `data_root/.server/pod-owners/{pk}/admin`, the record
+///   `POST /.pods` also writes, written first; `account delete {pk}` reads it
+///
+/// A key whose account was deleted (a tombstone under
+/// `data_root/.server/deleted-pods/`) is refused with 409.
 ///
 /// Protection: `X-Pod-Admin-Key` header must match `state.admin_key`.
 /// When `state.admin_key` is `None` the endpoint always returns 403.
@@ -5818,6 +5832,27 @@ async fn handle_admin_provision(
     // the response returns. `create_dir_all` creates the `pods/` parent too.
     let pods_root = data_root.join("pods");
     let pod_dir = pods_root.join(&pubkey);
+
+    // --- Deleted-name tombstone ------------------------------------------
+    // `account delete <pk>` removes this pod and reserves the key, as it does
+    // a named pod; the admin route honours that like registration does, so a
+    // deleted account is not silently re-created. Unreadable tombstone state
+    // counts as reserved.
+    if cli::pod_name_is_tombstoned(&data_root, &pubkey) {
+        return HttpResponse::Conflict().json(serde_json::json!({
+            "error": "This pod name belonged to a deleted pod and is reserved"
+        }));
+    }
+
+    // --- Record ownership (idempotent) -----------------------------------
+    // Before anything of the pod exists, and in the same record `POST /.pods`
+    // writes, so `account delete` finds this pod by the key.
+    if let Err(e) = cli::record_pod_owner(&data_root, &pubkey, cli::PodKind::AdminProvisioned).await
+    {
+        tracing::error!(pubkey = %pubkey, error = %e, "/_admin/provision: recording the pod owner failed");
+        return HttpResponse::InternalServerError()
+            .json(serde_json::json!({"error": "failed to record the pod owner"}));
+    }
 
     // --- Create directory (idempotent) -----------------------------------
     if let Err(e) = tokio::fs::create_dir_all(&pod_dir).await {

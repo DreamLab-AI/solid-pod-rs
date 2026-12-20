@@ -10,6 +10,24 @@ Summary: a security release for outbound requests. Every fetch the server makes 
 check that judges every resolved address, knows NAT64, Teredo and the other special-purpose IPv6 blocks, and pins the
 connection to the addresses it judged. Webhook delivery, which had no check at all, now uses it.
 
+### Fixed
+
+- **Behaviour change: `account delete` finds every pod an account owns, however it was created
+  (SP-ACCOUNT-DELETE-MISSES-ADMIN-PODS).** Before, it found only pods `POST /.pods` made (`<root>/<name>/`), so a pod
+  `/_admin/provision/<pk>` made (`<root>/pods/<pk>/`) could not be deleted, and the deleted-name tombstone did not
+  stop the admin route re-creating it. Both creation routes now record ownership the same way, before anything else of
+  the pod, under `<root>/.server/pod-owners/<account>/` (`named` or `admin`), and `account delete` reads that one
+  record. Pods made before this release are recognised as before (a card or layout record for a named pod) or by the
+  owner ACL `/_admin/provision` wrote for `did:nostr:<pk>`. `account delete <pk>` (64 lower-case hex) removes both the
+  named pod `<pk>` and the admin pod `pods/<pk>`, each with the sidecars beside it (`.acl`, `.meta` and their
+  `.meta.json`); nothing else is destroyed (not `pods/` itself, not the IdP account store, not invites).
+  `/_admin/provision/<pk>` now answers 409 for a tombstoned key. A recorded pod whose directory is missing, and a
+  delete that stopped part-way (tombstone written), are finished by running the command again instead of failing with
+  "no such pod". A damaged record, or a symlink at a recorded pod's place, deletes nothing.
+- **Breaking (server library API):** `solid_pod_rs_server::cli::run_account_delete` returns `AccountDeleteOutcome`
+  (`removed`, `already_gone`) instead of the one removed `PathBuf`. New: `cli::PodKind`, `cli::record_pod_owner`,
+  `cli::recorded_pods`.
+
 ### Security
 
 - **Behaviour change: NAT64, Teredo and other special-purpose IPv6 addresses are refused as outbound targets
