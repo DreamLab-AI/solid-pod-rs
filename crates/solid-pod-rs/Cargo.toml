@@ -145,10 +145,14 @@ embedded-docs = ["dep:include_dir"]
 # transitively by every async-IO feature below. Pure-logic consumers
 # leave this off via `default-features = false, features = ["core"]`.
 tokio-runtime = ["dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
+# `security::ssrf::pinned_client_builder`: a reqwest client that connects only
+# to the addresses the SSRF check approved. Every feature that makes outbound
+# HTTP requests enables it.
+ssrf-client = ["tokio-runtime", "dep:reqwest"]
 
 fs-backend = ["tokio-runtime", "dep:notify", "dep:cap-std", "dep:rustix", "dep:hmac", "dep:getrandom"]
 memory-backend = ["tokio-runtime"]
-oidc = ["dep:openidconnect", "dep:jsonwebtoken", "tokio-runtime", "dep:reqwest"]
+oidc = ["dep:openidconnect", "dep:jsonwebtoken", "tokio-runtime", "dep:reqwest", "ssrf-client"]
 nip98-schnorr = ["dep:k256"]
 
 # F3: NIP-98 single-use replay guard. Process-local bounded LRU keyed on
@@ -165,7 +169,7 @@ lws-cid = ["dep:k256"]
 lws-cid-p256 = ["lws-cid", "dep:p256"]
 lws-cid-eddsa = ["lws-cid", "dep:ed25519-dalek"]
 lws-cid-full = ["lws-cid", "lws-cid-p256", "lws-cid-eddsa"]
-notifications = ["tokio-runtime", "dep:reqwest"]
+notifications = ["tokio-runtime", "dep:reqwest", "ssrf-client"]
 
 # ---------------------------------------------------------------------------
 # Sprint 4 / JSS parity umbrella (ADR-056 / PRD §F).
@@ -208,7 +212,7 @@ config-loader = ["jss-v04", "dep:serde_norway", "dep:toml"]
 
 # Sprint 6 C: RFC 9421 HTTP Message Signatures on outgoing webhook
 # deliveries, Retry-After handling, circuit breaker. Consumers opt in.
-webhook-signing = ["jss-v04", "dep:ed25519-dalek", "dep:httpdate", "dep:rand", "tokio-runtime", "dep:reqwest"]
+webhook-signing = ["jss-v04", "dep:ed25519-dalek", "dep:httpdate", "dep:rand", "tokio-runtime", "dep:reqwest", "ssrf-client"]
 
 # Sprint 6 D: did:nostr resolver (DID-Doc ↔ WebID bidirectional
 # alsoKnownAs/owl:sameAs verification). Surfaces under
@@ -228,7 +232,7 @@ did-nostr-types = ["dep:k256"]
 # rust-bitcoin links libsecp256k1 (C), so a wasm32 build with `mrc20` needs a
 # C toolchain for the target; the `core` wasm surface does not include it.
 mrc20 = ["dep:bitcoin"]
-did-nostr = ["did-nostr-types", "jss-v04", "security-primitives", "tokio-runtime", "dep:reqwest"]
+did-nostr = ["did-nostr-types", "jss-v04", "security-primitives", "tokio-runtime", "dep:reqwest", "ssrf-client"]
 
 # Sprint 7 A: rate-limit primitive. Library exposes a `RateLimiter`
 # trait plus an LRU-backed reference implementation. CORS support is

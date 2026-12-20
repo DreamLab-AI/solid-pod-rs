@@ -272,7 +272,9 @@ pub use quota::FsQuotaStore;
 #[cfg(feature = "tokio-runtime")]
 pub use quota::{QuotaExceeded, QuotaPolicy, QuotaUsage};
 #[cfg(feature = "tokio-runtime")]
-pub use security::{is_safe_url, resolve_and_check, IpClass, SsrfError, SsrfPolicy};
+pub use security::{
+    approve_url, is_safe_url, resolve_and_check, ApprovedTarget, IpClass, SsrfError, SsrfPolicy,
+};
 #[cfg(feature = "tokio-runtime")]
 pub use storage::{ResourceMeta, Storage, StorageEvent};
 

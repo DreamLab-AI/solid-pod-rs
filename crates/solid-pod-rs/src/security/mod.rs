@@ -65,7 +65,11 @@ pub use cors::{AllowedOrigins, CorsPolicy};
 pub use dotfile::{is_path_allowed, DotfileAllowlist, DotfileError, DotfilePathError};
 pub use rate_limit::{RateLimitDecision, RateLimitKey, RateLimitSubject, RateLimiter};
 #[cfg(feature = "tokio-runtime")]
-pub use ssrf::{is_safe_url, resolve_and_check, IpClass, SsrfError, SsrfPolicy};
+pub use ssrf::{
+    approve_url, is_safe_url, resolve_and_check, ApprovedTarget, IpClass, SsrfError, SsrfPolicy,
+};
+#[cfg(feature = "ssrf-client")]
+pub use ssrf::pinned_client_builder;
 
 #[cfg(feature = "rate-limit")]
 pub use rate_limit::LruRateLimiter;

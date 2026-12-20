@@ -7,8 +7,21 @@
 //!
 //! Upstream parity: `JavaScriptSolidServer/src/utils/ssrf.js:15-157`.
 //! Design context: `docs/design/jss-parity/01-security-primitives-context.md`.
+//!
+//! # The one outbound check
+//!
+//! Every fetch the server makes for a caller goes through
+//! [`SsrfPolicy::approve`] (or [`approve_url`] for the strict default). It
+//! refuses any scheme but `http`/`https`, resolves the host, refuses the URL
+//! if **any** resolved address is in a blocked class, and returns an
+//! [`ApprovedTarget`] naming the addresses that were judged. The connection
+//! must then go to exactly those addresses: with the `ssrf-client` feature,
+//! [`pinned_client_builder`] builds a `reqwest` client that resolves the host
+//! only to them (so a second DNS answer cannot swap in an internal address),
+//! never uses an environment proxy, and never follows a redirect. A caller
+//! that follows redirects does so by hand and approves every hop again.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use ipnet::{Ipv4Net, Ipv6Net};
 use thiserror::Error;
@@ -94,6 +107,41 @@ pub enum SsrfError {
         ip: IpAddr,
         class: IpClass,
     },
+
+    /// The URL's scheme is not `http` or `https`.
+    #[error("URL scheme '{0}' is not allowed (http and https only)")]
+    UnsupportedScheme(String),
+}
+
+/// A URL that [`SsrfPolicy::approve`] admitted, with every address its host
+/// resolved to. All of them were judged; connect only to these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedTarget {
+    url: Url,
+    addrs: Vec<SocketAddr>,
+}
+
+impl ApprovedTarget {
+    /// The approved URL.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// The URL's host as `reqwest`'s resolver override keys it (the host
+    /// text, IPv6 literals in brackets).
+    pub fn host(&self) -> &str {
+        self.url.host_str().unwrap_or_default()
+    }
+
+    /// The first approved address (with the URL's effective port).
+    pub fn addr(&self) -> SocketAddr {
+        self.addrs[0]
+    }
+
+    /// Every approved address (with the URL's effective port). Never empty.
+    pub fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
 }
 
 /// SSRF policy (aggregate root).
@@ -194,74 +242,127 @@ impl SsrfPolicy {
 
     /// Resolve `url`'s host to an IP and enforce the policy.
     ///
-    /// Returns the resolved `IpAddr` so callers can bind the
-    /// subsequent socket connect to the same address, defeating DNS
-    /// rebinding. On policy violation returns [`SsrfError::BlockedClass`]
-    /// or [`SsrfError::Denylisted`] and increments the metrics counter
-    /// labelled by the violating class.
-    ///
-    /// The allowlist short-circuits classification; a host on the
-    /// allowlist is permitted regardless of IP class. The denylist
-    /// overrides all permissive checks (including the allowlist) — a
-    /// host on both lists is denied.
+    /// Shorthand for [`SsrfPolicy::approve`] that returns the first approved
+    /// address. Every resolved address is checked, the scheme must be
+    /// `http`/`https`, and callers must pin the connection to the returned
+    /// address (or use [`SsrfPolicy::approve`] and pin to all of them).
     pub async fn resolve_and_check(&self, url: &Url) -> Result<IpAddr, SsrfError> {
+        self.approve(url).await.map(|t| t.addr().ip())
+    }
+
+    /// The outbound check: refuse a non-`http(s)` scheme, resolve the host,
+    /// and refuse if **any** resolved address is blocked.
+    ///
+    /// - An IP-literal host is judged as written (the URL parser has already
+    ///   turned decimal, octal and hex IPv4 spellings into the address they
+    ///   denote); it is not resolved.
+    /// - Known cloud-metadata host names are refused without a lookup.
+    /// - The denylist (by host name) overrides everything, including the
+    ///   allowlist. A host on the allowlist skips classification: that is
+    ///   the operator's explicit, per-host escape hatch.
+    ///
+    /// Every blocked decision increments the metrics counter for its class.
+    pub async fn approve(&self, url: &Url) -> Result<ApprovedTarget, SsrfError> {
+        let host = url
+            .host()
+            .ok_or_else(|| SsrfError::MissingHost(url.to_string()))?;
+        Self::require_http(url)?;
+        let port = url.port_or_known_default().unwrap_or(80);
+        let ips: Vec<IpAddr> = match host {
+            url::Host::Ipv4(v4) => vec![IpAddr::V4(v4)],
+            url::Host::Ipv6(v6) => vec![IpAddr::V6(v6)],
+            url::Host::Domain(name) => {
+                if is_known_metadata_hostname(name) {
+                    self.record_block(IpClass::Reserved);
+                    return Err(SsrfError::BlockedClass {
+                        host: name.to_string(),
+                        ip: IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+                        class: IpClass::Reserved,
+                    });
+                }
+                tokio::net::lookup_host((name, port))
+                    .await
+                    .map_err(|e| SsrfError::DnsFailure {
+                        host: name.to_string(),
+                        source: e,
+                    })?
+                    .map(|sa| sa.ip())
+                    .collect()
+            }
+        };
+        self.check_resolved(url, &ips)
+    }
+
+    /// The decision half of [`SsrfPolicy::approve`], for a caller that
+    /// resolved `url`'s host itself (for example with its own resolver):
+    /// refuse a non-`http(s)` scheme, an empty answer, or an answer in which
+    /// any address is blocked. Does no I/O.
+    pub fn check_resolved(&self, url: &Url, ips: &[IpAddr]) -> Result<ApprovedTarget, SsrfError> {
         let host = url
             .host_str()
             .ok_or_else(|| SsrfError::MissingHost(url.to_string()))?;
+        Self::require_http(url)?;
         let host_lower = host.to_ascii_lowercase();
-
-        // Resolve via tokio. Use a synthetic port so `lookup_host`
-        // accepts the input; we only care about the IP.
-        let port = url.port_or_known_default().unwrap_or(80);
-        let lookup_target = format!("{host}:{port}");
-        let mut addrs =
-            tokio::net::lookup_host(&lookup_target)
-                .await
-                .map_err(|e| SsrfError::DnsFailure {
-                    host: host.to_string(),
-                    source: e,
-                })?;
-        let sock_addr = addrs.next().ok_or_else(|| SsrfError::NoAddresses {
-            host: host.to_string(),
-        })?;
-        let ip = sock_addr.ip();
+        let Some(&first) = ips.first() else {
+            return Err(SsrfError::NoAddresses {
+                host: host.to_string(),
+            });
+        };
 
         // Denylist first: absolute override.
         if list_contains_host(&self.denylist, &host_lower) {
             self.record_block(IpClass::Reserved);
             return Err(SsrfError::Denylisted {
                 host: host.to_string(),
-                ip,
+                ip: first,
             });
         }
 
         // Allowlist short-circuit (by hostname).
-        if list_contains_host(&self.allowlist, &host_lower) {
-            return Ok(ip);
+        let allowlisted = list_contains_host(&self.allowlist, &host_lower);
+        if !allowlisted {
+            for &ip in ips {
+                let class = Self::classify(ip);
+                let permitted = match class {
+                    IpClass::Public => true,
+                    IpClass::Private => self.allow_private,
+                    IpClass::Loopback => self.allow_loopback,
+                    IpClass::LinkLocal => self.allow_link_local,
+                    // Multicast and Reserved (incl. cloud metadata) are
+                    // absolute — no toggle unlocks them; operators must
+                    // allowlist explicitly by hostname.
+                    IpClass::Multicast | IpClass::Reserved => false,
+                };
+                if !permitted {
+                    self.record_block(class);
+                    return Err(SsrfError::BlockedClass {
+                        host: host.to_string(),
+                        ip,
+                        class,
+                    });
+                }
+            }
         }
 
-        let class = Self::classify(ip);
-        let permitted = match class {
-            IpClass::Public => true,
-            IpClass::Private => self.allow_private,
-            IpClass::Loopback => self.allow_loopback,
-            IpClass::LinkLocal => self.allow_link_local,
-            // Multicast and Reserved (incl. cloud metadata) are
-            // absolute — no toggle unlocks them; operators must
-            // allowlist explicitly by hostname.
-            IpClass::Multicast | IpClass::Reserved => false,
-        };
-
-        if !permitted {
-            self.record_block(class);
-            return Err(SsrfError::BlockedClass {
-                host: host.to_string(),
-                ip,
-                class,
-            });
+        let port = url.port_or_known_default().unwrap_or(80);
+        let mut addrs: Vec<SocketAddr> = Vec::with_capacity(ips.len());
+        for &ip in ips {
+            let sa = SocketAddr::new(ip, port);
+            if !addrs.contains(&sa) {
+                addrs.push(sa);
+            }
         }
+        Ok(ApprovedTarget {
+            url: url.clone(),
+            addrs,
+        })
+    }
 
-        Ok(ip)
+    fn require_http(url: &Url) -> Result<(), SsrfError> {
+        match url.scheme() {
+            "http" | "https" => Ok(()),
+            other => Err(SsrfError::UnsupportedScheme(other.to_string())),
+        }
     }
 
     fn record_block(&self, class: IpClass) {
@@ -545,6 +646,37 @@ pub async fn resolve_and_check(host: &str) -> Result<IpAddr, SsrfError> {
     first.ok_or_else(|| SsrfError::NoAddresses {
         host: host.to_string(),
     })
+}
+
+/// [`SsrfPolicy::approve`] under the strict default policy (no toggles, no
+/// lists): the check for a URL a caller supplied.
+///
+/// An unparseable URL is refused as [`SsrfError::MissingHost`].
+pub async fn approve_url(url: &str) -> Result<ApprovedTarget, SsrfError> {
+    let parsed = Url::parse(url).map_err(|_| SsrfError::MissingHost(url.to_string()))?;
+    SsrfPolicy::new().approve(&parsed).await
+}
+
+/// A `reqwest` client builder that can reach only `target`'s approved
+/// addresses: the host resolves to them and nothing else (DNS rebinding
+/// cannot swap the address after the check), no environment proxy is used
+/// (a proxy would resolve and connect for us), and redirects are never
+/// followed (a caller that follows them approves each hop with
+/// [`SsrfPolicy::approve`] and builds a new client).
+///
+/// Add timeouts and other settings to the returned builder; do not add a
+/// proxy or a redirect policy.
+#[cfg(feature = "ssrf-client")]
+pub fn pinned_client_builder(target: &ApprovedTarget) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    match target.url().host() {
+        // A name: resolve it only to the approved addresses.
+        Some(url::Host::Domain(name)) => builder.resolve_to_addrs(name, target.addrs()),
+        // An IP literal is connected to as written; it is the approved address.
+        _ => builder,
+    }
 }
 
 fn check_ip_safe(host: &str, ip: IpAddr) -> Result<(), SsrfError> {
@@ -882,6 +1014,143 @@ mod tests {
         assert_blocked("http://[::ffff:127.0.0.1]/", IpClass::Loopback);
         assert_blocked("http://[::ffff:7f00:1]/", IpClass::Loopback);
         assert_blocked("http://[::ffff:a9fe:a9fe]/", IpClass::Reserved);
+    }
+
+    #[tokio::test]
+    async fn policy_refuses_non_http_schemes() {
+        let policy = SsrfPolicy::new();
+        for raw in ["ftp://8.8.8.8/", "gopher://8.8.8.8:70/", "ws://8.8.8.8/"] {
+            let url = Url::parse(raw).unwrap();
+            match policy.resolve_and_check(&url).await {
+                Err(SsrfError::UnsupportedScheme(s)) => assert_eq!(s, url.scheme()),
+                other => panic!("{raw}: expected UnsupportedScheme, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn policy_refuses_when_any_resolved_address_is_blocked() {
+        // A name answering with one public and one private address: the
+        // client could connect to either, so the whole answer is refused.
+        let policy = SsrfPolicy::new();
+        let url = Url::parse("https://mixed.example/").unwrap();
+        let ips: [IpAddr; 3] = [
+            "8.8.8.8".parse().unwrap(),
+            "2001:4860:4860::8888".parse().unwrap(),
+            "10.0.0.7".parse().unwrap(),
+        ];
+        match policy.check_resolved(&url, &ips) {
+            Err(SsrfError::BlockedClass { ip, class, .. }) => {
+                assert_eq!(ip, ips[2]);
+                assert_eq!(class, IpClass::Private);
+            }
+            other => panic!("expected BlockedClass(Private), got {other:?}"),
+        }
+        // The same answer without the private address is approved, with
+        // every address kept for pinning and the scheme's port applied.
+        let ok = policy.check_resolved(&url, &ips[..2]).unwrap();
+        assert_eq!(
+            ok.addrs(),
+            &[
+                SocketAddr::new(ips[0], 443),
+                SocketAddr::new(ips[1], 443)
+            ]
+        );
+        assert_eq!(ok.host(), "mixed.example");
+    }
+
+    #[test]
+    fn policy_refuses_an_empty_answer() {
+        let url = Url::parse("https://nothing.example/").unwrap();
+        assert!(matches!(
+            SsrfPolicy::new().check_resolved(&url, &[]),
+            Err(SsrfError::NoAddresses { .. })
+        ));
+    }
+
+    #[test]
+    fn policy_toggles_unlock_only_their_class() {
+        let url = Url::parse("http://relay.internal:7777/").unwrap();
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let ten: IpAddr = "10.0.0.1".parse().unwrap();
+        let loopback_only = SsrfPolicy::new().with_allow_loopback(true);
+        assert!(loopback_only.check_resolved(&url, &[lo]).is_ok());
+        assert!(loopback_only.check_resolved(&url, &[lo, ten]).is_err());
+        // No toggle unlocks metadata.
+        let all = SsrfPolicy::new()
+            .with_allow_loopback(true)
+            .with_allow_private(true)
+            .with_allow_link_local(true);
+        let meta: IpAddr = "169.254.169.254".parse().unwrap();
+        assert!(all.check_resolved(&url, &[meta]).is_err());
+    }
+
+    #[tokio::test]
+    async fn approve_judges_literals_without_dns() {
+        for raw in [
+            "http://2130706433/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::a00:1]/",
+            "https://[2001::1]/",
+        ] {
+            assert!(
+                matches!(
+                    approve_url(raw).await,
+                    Err(SsrfError::BlockedClass { .. })
+                ),
+                "{raw} must be refused"
+            );
+        }
+        let ok = approve_url("https://[2001:4860:4860::8888]:8443/x").await.unwrap();
+        assert_eq!(
+            ok.addr(),
+            "[2001:4860:4860::8888]:8443".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn approve_refuses_metadata_names_and_localhost() {
+        assert!(matches!(
+            approve_url("http://metadata.google.internal/").await,
+            Err(SsrfError::BlockedClass {
+                class: IpClass::Reserved,
+                ..
+            })
+        ));
+        // `localhost` resolves (to loopback) on every conformant host.
+        match approve_url("http://localhost:1/").await {
+            Err(SsrfError::BlockedClass { class, .. }) => assert_eq!(class, IpClass::Loopback),
+            Err(SsrfError::DnsFailure { .. }) | Err(SsrfError::NoAddresses { .. }) => {}
+            other => panic!("localhost must be refused, got {other:?}"),
+        }
+    }
+
+    /// The pinned client reaches the approved address even though the name
+    /// never resolves: it does not consult DNS again, so a second answer
+    /// cannot redirect the connection.
+    #[cfg(feature = "ssrf-client")]
+    #[tokio::test]
+    async fn pinned_client_connects_only_to_the_approved_address() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+        let url = Url::parse(&format!("http://never-resolves.invalid:{port}/")).unwrap();
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let target = SsrfPolicy::new()
+            .with_allow_loopback(true)
+            .check_resolved(&url, &[lo])
+            .unwrap();
+        let client = pinned_client_builder(&target).build().unwrap();
+        let rsp = client.get(url.as_str()).send().await.unwrap();
+        assert_eq!(rsp.status().as_u16(), 204);
     }
 
     #[test]
