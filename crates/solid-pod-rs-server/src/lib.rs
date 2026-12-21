@@ -7140,7 +7140,8 @@ mod pod_name_tests {
     /// is reserved while mounted, as the defaults are always.
     #[test]
     fn a_custom_mount_path_is_a_reserved_pod_name() {
-        let storage: Arc<dyn Storage> = Arc::new(solid_pod_rs::storage::memory::MemoryBackend::new());
+        let storage: Arc<dyn Storage> =
+            Arc::new(solid_pod_rs::storage::memory::MemoryBackend::new());
         let mut st = AppState::new(storage);
         assert!(pod_name_allowed(&st, "myrelay"));
         assert!(pod_name_allowed(&st, "signal"));
@@ -8157,10 +8158,11 @@ mod lock_tests {
         ));
         let rsp = charge_failure(broken, None, Some(&did), "/paid").error_response();
         assert_eq!(rsp.status().as_u16(), 500);
-        let refused = crate::handlers::pay::ChargeError::Ledger(PaymentError::InsufficientBalance {
-            balance: 0,
-            cost: 1,
-        });
+        let refused =
+            crate::handlers::pay::ChargeError::Ledger(PaymentError::InsufficientBalance {
+                balance: 0,
+                cost: 1,
+            });
         let rsp = charge_failure(refused, None, Some(&did), "/paid").error_response();
         assert_eq!(rsp.status().as_u16(), 403);
     }

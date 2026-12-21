@@ -412,13 +412,18 @@ async fn behind_a_trusted_proxy_each_client_has_its_own_socket_cap() {
         st.notifications = hub();
     })
     .await;
-    let _a = s.connect_forwarded("198.51.100.1").await.expect("client one");
+    let _a = s
+        .connect_forwarded("198.51.100.1")
+        .await
+        .expect("client one");
     let _b = s
         .connect_forwarded("198.51.100.2")
         .await
         .expect("client two is not counted against client one");
     assert!(
-        s.connect_forwarded("192.0.2.9, 198.51.100.1").await.is_err(),
+        s.connect_forwarded("192.0.2.9, 198.51.100.1")
+            .await
+            .is_err(),
         "client one, behind an appending proxy, is still held to its cap"
     );
 

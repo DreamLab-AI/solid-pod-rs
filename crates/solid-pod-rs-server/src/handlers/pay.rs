@@ -190,7 +190,10 @@ impl<'a> StoragePaymentStore<'a> {
             .await
             .map_err(ChargeError::Lock)?;
         let mut state = self.read_state().await.map_err(ChargeError::Ledger)?;
-        state.ledger.charge(did, cost).map_err(ChargeError::Ledger)?;
+        state
+            .ledger
+            .charge(did, cost)
+            .map_err(ChargeError::Ledger)?;
         self.commit_state(&mut state)
             .await
             .map_err(ChargeError::Ledger)
