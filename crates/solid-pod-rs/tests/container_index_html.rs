@@ -59,6 +59,7 @@ async fn make_state() -> AppState {
     AppState {
         live_reload: false,
         serve_active_content: false,
+        active_content_paths: Vec::new(),
         quota: None,
         storage: backend,
         dotfiles: Arc::new(DotfileAllowlist::with_defaults()),

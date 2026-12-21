@@ -508,6 +508,15 @@ pub struct AppState {
     /// storage). Never applies under the remoteStorage container, whose
     /// responses are always hardened.
     pub serve_active_content: bool,
+    /// Path prefixes under which stored active documents are served without
+    /// the sandbox, as if `serve_active_content` were on for those paths only
+    /// (`--active-content-path` / `JSS_ACTIVE_CONTENT_PATHS`). Empty by
+    /// default. Each entry is a canonical pod path ending in `/` (build the
+    /// list with [`parse_active_content_paths`]); a request path matches when
+    /// it is already canonical and starts with an entry. Set only by the
+    /// operator: nothing a pod stores, and no ACL, can add to it. Never
+    /// applies under the remoteStorage container.
+    pub active_content_paths: Vec<String>,
     /// Payment configuration — drives `/pay/.info` and the `X-Balance` /
     /// `X-Cost` / `X-Pay-Currency` response headers on paid resources.
     pub pay_config: solid_pod_rs::payments::PayConfig,
@@ -736,6 +745,7 @@ impl AppState {
             mashlib_cdn: None,
             live_reload: false,
             serve_active_content: false,
+            active_content_paths: Vec::new(),
             pay_config: solid_pod_rs::payments::PayConfig::default(),
             data_root: None,
             quota: None,
@@ -1930,6 +1940,68 @@ fn append_vary(rsp: &mut HttpResponse, field: &str) {
     }
 }
 
+/// Validate operator-supplied path prefixes for
+/// [`AppState::active_content_paths`].
+///
+/// Each prefix is made canonical ([`canonical_pod_path`]: percent-decoded once,
+/// empty segments collapsed, leading `/`) and given a trailing `/`, so it
+/// matches whole segments only (`/app/` never matches `/apple/`). A prefix
+/// that is empty, relative, has a `.` or `..` segment, a backslash or NUL, or
+/// lies under the remoteStorage container is refused, so a typo cannot
+/// silently widen or miss.
+///
+/// # Errors
+///
+/// The first prefix refused, with the reason.
+///
+/// # Example
+///
+/// ```
+/// let p = solid_pod_rs_server::parse_active_content_paths(&["/alice/apps".into()]).unwrap();
+/// assert_eq!(p, ["/alice/apps/"]);
+/// assert!(solid_pod_rs_server::parse_active_content_paths(&["apps/".into()]).is_err());
+/// ```
+pub fn parse_active_content_paths(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for p in raw {
+        let p = p.trim();
+        if !p.starts_with('/') {
+            return Err(format!(
+                "active content path {p:?} must be an absolute pod path starting with '/'"
+            ));
+        }
+        let mut canon = canonical_pod_path(p).ok_or_else(|| {
+            format!("active content path {p:?} is not a plain pod path (no '.', '..', '\\' or NUL)")
+        })?;
+        if !canon.ends_with('/') {
+            canon.push('/');
+        }
+        if remotestorage::under_container(&canon) {
+            return Err(format!(
+                "active content path {p:?} is under the remoteStorage container, which is always sandboxed"
+            ));
+        }
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `path`, the exact path a stored document was read at, is under an
+/// operator-listed active-content prefix. Only a path that is already in its
+/// canonical spelling can match, so the check and the read can never see
+/// different resources; any other spelling stays sandboxed.
+fn active_content_opted_in(state: &AppState, path: &str) -> bool {
+    !state.active_content_paths.is_empty()
+        && !remotestorage::under_container(path)
+        && canonical_pod_path(path).as_deref() == Some(path)
+        && state
+            .active_content_paths
+            .iter()
+            .any(|prefix| path.starts_with(prefix.as_str()))
+}
+
 /// Sandbox a response that carries bytes read from pod storage.
 ///
 /// Property: unless the operator opted out (`serve_active_content`), a stored
@@ -1942,8 +2014,8 @@ fn append_vary(rsp: &mut HttpResponse, field: &str) {
 /// pages the server generates itself (Mashlib wrapper, forge, IdP) keep their
 /// own headers. The remoteStorage container is hardened separately and
 /// unconditionally by [`remotestorage::harden_ldp`].
-fn sandbox_stored(rsp: &mut HttpResponse, state: &AppState) {
-    if state.serve_active_content {
+fn sandbox_stored(rsp: &mut HttpResponse, state: &AppState, path: &str) {
+    if state.serve_active_content || active_content_opted_in(state, path) {
         return;
     }
     let passive = rsp
@@ -2048,7 +2120,7 @@ async fn handle_get_inner(
                 let mut rsp = HttpResponse::Ok()
                     .content_type("text/html; charset=utf-8")
                     .body(inject_live_reload(&body, state.live_reload));
-                sandbox_stored(&mut rsp, &state);
+                sandbox_stored(&mut rsp, &state, &index_path);
                 set_cache_policy(&mut rsp, "text/html", index_audience);
                 set_wac_allow(&mut rsp, &wac_allow);
                 set_updates_via(&mut rsp, &state);
@@ -2159,7 +2231,7 @@ async fn handle_get_inner(
                 if let Ok(etag) = header::HeaderValue::from_str(&format!("\"{}\"", meta.etag)) {
                     rsp.headers_mut().insert(header::ETAG, etag);
                 }
-                sandbox_stored(&mut rsp, &state);
+                sandbox_stored(&mut rsp, &state, &path);
                 set_cache_policy(&mut rsp, negotiated_ct, audience);
                 set_wac_allow(&mut rsp, &wac_allow);
                 set_updates_via(&mut rsp, &state);
@@ -2182,7 +2254,7 @@ async fn handle_get_inner(
             if let Ok(etag) = header::HeaderValue::from_str(&format!("\"{}\"", meta.etag)) {
                 rsp.headers_mut().insert(header::ETAG, etag);
             }
-            sandbox_stored(&mut rsp, &state);
+            sandbox_stored(&mut rsp, &state, &path);
             set_cache_policy(&mut rsp, &meta.content_type, audience);
             set_wac_allow(&mut rsp, &wac_allow);
             set_updates_via(&mut rsp, &state);

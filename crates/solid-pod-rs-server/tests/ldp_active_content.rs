@@ -309,3 +309,92 @@ async fn the_flag_still_restores_the_old_headers_for_hostile_types() {
         assert!(h(&hd, "content-security-policy").is_none(), "{uri}");
     }
 }
+
+// ------------------------------------------- per-path opt-in (operator only)
+
+/// `active_content_paths` opts listed path prefixes out of the sandbox, and
+/// nothing else: a sibling path, a path that only starts with the same bytes,
+/// and every other path keep the policy.
+#[actix_web::test]
+async fn an_operator_listed_path_prefix_serves_active_content_and_nothing_else_does() {
+    let mut st = state(false).await;
+    st.active_content_paths =
+        solid_pod_rs_server::parse_active_content_paths(&["/app".to_string()]).unwrap();
+    st.storage
+        .put("/apple/page.html", Bytes::from("<p>x</p>"), "text/html")
+        .await
+        .unwrap();
+    st.storage
+        .put("/app/sub/tool.js", Bytes::from("1"), "text/javascript")
+        .await
+        .unwrap();
+    let app = test::init_service(build_app(st)).await;
+    for (uri, accept) in [
+        ("/app/index.html", None),
+        ("/app/", Some("text/html")),
+        ("/app/sub/tool.js", None),
+    ] {
+        let (s, hd) = fetch(&app, "GET", uri, accept).await;
+        assert_eq!(s, 200, "{uri}");
+        assert!(
+            h(&hd, "content-security-policy").is_none(),
+            "{uri} is under an opted-in prefix"
+        );
+    }
+    for uri in ["/site/page.html", "/site/app.js", "/apple/page.html"] {
+        let (s, hd) = fetch(&app, "GET", uri, None).await;
+        assert_eq!(s, 200, "{uri}");
+        assert_eq!(h(&hd, "content-security-policy"), Some(CSP), "{uri}");
+    }
+}
+
+/// The opt-in never reaches `/remotestorage/`: a prefix under it is refused
+/// when the configuration is read, and even `/` leaves it hardened.
+#[actix_web::test]
+async fn the_opt_in_never_reaches_remotestorage() {
+    let parse = |p: &str| solid_pod_rs_server::parse_active_content_paths(&[p.to_string()]);
+    assert!(parse("/remotestorage/alice/").is_err());
+    let mut st = state(false).await;
+    st.active_content_paths = parse("/").unwrap();
+    st.storage
+        .put(
+            "/remotestorage/alice/x.html",
+            Bytes::from("<p>x</p>"),
+            "text/html",
+        )
+        .await
+        .unwrap();
+    let app = test::init_service(build_app(st)).await;
+    let (_, hd) = fetch(&app, "GET", "/remotestorage/alice/x.html", None).await;
+    assert_eq!(h(&hd, "content-security-policy"), Some(CSP));
+    let (_, hd) = fetch(&app, "GET", "/site/page.html", None).await;
+    assert!(
+        h(&hd, "content-security-policy").is_none(),
+        "/ opts in the rest"
+    );
+}
+
+/// Prefixes are canonical pod paths ending in `/`; anything else is refused
+/// when the configuration is read, so a typo cannot silently widen or miss.
+#[actix_web::test]
+async fn active_content_prefixes_are_validated() {
+    let parse = |p: &str| solid_pod_rs_server::parse_active_content_paths(&[p.to_string()]);
+    assert_eq!(
+        parse("/alice/public/apps").unwrap(),
+        ["/alice/public/apps/"]
+    );
+    assert_eq!(parse("//alice//apps/").unwrap(), ["/alice/apps/"]);
+    for bad in [
+        "",
+        "alice/apps/",
+        "/a/../b/",
+        "/a/./b/",
+        "/a\\b/",
+        "/a/%2e%2e/b/",
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?} accepted");
+    }
+    assert!(AppState::new(Arc::new(MemoryBackend::new()))
+        .active_content_paths
+        .is_empty());
+}

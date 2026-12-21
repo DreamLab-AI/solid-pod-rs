@@ -67,7 +67,13 @@ and unlisted types are sandboxed.
 
 `--serve-active-content` (or `JSS_SERVE_ACTIVE_CONTENT=true`), off by default,
 serves them without that policy, as earlier releases did; use it only when you
-host web apps from pod storage and every writer is trusted. It never applies
+host web apps from pod storage and every writer is trusted.
+`--active-content-path <prefix>` (repeatable; `JSS_ACTIVE_CONTENT_PATHS` takes a
+comma-separated list) does the same for the listed pod path prefixes only, for
+example `--active-content-path /alice/public/apps/`; every other path stays
+sandboxed. A prefix is checked at start-up (absolute, no `.` or `..` segment,
+not under `/remotestorage/`) and matches whole segments. Neither flag can be set
+by a pod's content or ACL. Both never apply
 under `/remotestorage/`, whose documents are always sandboxed, `nosniff` and a
 download. `--live-reload` injects a script, so it also needs this flag to take
 effect. Apps deployed by a git push to `/public/apps/` are stored resources and
@@ -398,6 +404,26 @@ OPTIONS preflights for `/_git/{pubkey}/**` are handled automatically
 (feature `git` required, which is on by default in this binary).
 
 ### Deployment
+
+> **Upgrading to 0.5.0-alpha.29: stored active content is sandboxed.** Every
+> stored resource whose type is not exactly one of `text/plain`, `text/turtle`,
+> `application/ld+json`, `application/json`, `application/n-triples`,
+> `application/octet-stream`, `image/png`, `image/jpeg`, `image/gif`,
+> `image/webp`, `audio/*` or `video/*` is now served with
+> `Content-Security-Policy: default-src 'none'; sandbox`. In a browser:
+> `text/html` and `application/xhtml+xml` (pages, a container's `index.html`)
+> render without script, styles, images, fonts or form submission and with an
+> opaque origin, so web apps and static sites hosted from pod storage (including
+> `/public/apps/`) stop working; `text/javascript` and `application/javascript`
+> run as a web or service worker lose `fetch`, `importScripts` and every other
+> network access; SVG and XML opened directly run no script; a PDF opened directly
+> is sandboxed and some browsers will not show it inline. Turtle, JSON-LD and
+> JSON are unchanged, so data clients (Mashlib, SolidOS) loaded from elsewhere
+> work as before. To opt out, use `--serve-active-content` for the whole server
+> or `--active-content-path <prefix>` for chosen paths (see
+> [Stored HTML is sandboxed by default](#stored-html-is-sandboxed-by-default));
+> only where every writer under the path is trusted. `/remotestorage/` is never
+> opted out.
 
 For the full agentbox mesh deployment (solid-pod-rs-server alongside
 `auth-worker`, R2, and the forum client) see:

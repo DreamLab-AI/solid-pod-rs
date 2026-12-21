@@ -12,6 +12,34 @@ connection to the addresses it judged. Webhook delivery, which had no check at a
 delete` finds pods made by admin provisioning, and an MRC20 deposit is credited only once its trail is confirmed and
 only on a chain the pod configured.
 
+> **Upgrade note: stored active content is sandboxed by default (SP-LDP-HTML-SANDBOX).** Every `GET`/`HEAD` of a
+> stored resource whose type is not exactly one of `text/plain`, `text/turtle`, `application/ld+json`,
+> `application/json`, `application/n-triples`, `application/octet-stream`, `image/png`, `image/jpeg`, `image/gif`,
+> `image/webp`, `audio/*` or `video/*` now carries `Content-Security-Policy: default-src 'none'; sandbox`. What
+> changes in a browser:
+>
+> - `text/html`, `application/xhtml+xml` (a page, or a container's `index.html`): renders, but runs no script, loads
+>   no stylesheet, image, font or other sub-resource, submits no form, and has an opaque origin (no cookies, no
+>   storage). Web apps and static sites hosted from pod storage, including apps pushed to `/public/apps/`, stop
+>   working; `--live-reload` stops reloading.
+> - `text/javascript`, `application/javascript`: run as a web worker or service worker, the worker inherits
+>   `default-src 'none'` and loses `fetch`, `importScripts`, WebSocket and every other network access; a service
+>   worker also cannot be registered from a sandboxed page. A script loaded by a page that is *not* served from pod
+>   storage is not affected (a sub-resource's own policy does not govern it).
+> - `image/svg+xml`, `application/xml` and other XML opened directly: render without script or sub-resources.
+> - `application/pdf` opened directly: sandboxed; browsers that show PDFs through a plugin-style viewer may refuse to
+>   display it inline (not tested here).
+> - `text/css`, fonts, `text/markdown`, `text/csv` and any other unlisted, missing, multi-valued or `multipart/*` type
+>   carry the policy too; it matters only when one is opened as a document.
+>
+> Data reads are unchanged: Turtle, JSON-LD and JSON keep their headers, so clients such as Mashlib or SolidOS loaded
+> from elsewhere work as before. To opt out, the operator sets `--serve-active-content`
+> (`JSS_SERVE_ACTIVE_CONTENT=true`) for the whole process, or, new, `--active-content-path <prefix>` (repeatable;
+> `JSS_ACTIVE_CONTENT_PATHS` takes a comma-separated list) for named pod path prefixes only, for example
+> `--active-content-path /alice/public/apps/`. Anyone who can write under an opted-out path can run script as the pod
+> origin, so opt out only where every writer is trusted. Neither applies under `/remotestorage/`, and neither can be
+> set by a pod's content or ACL.
+
 Release preparation (not released): every crate of the workspace moves together, so this is `0.5.0-alpha.29` for all
 eight (`solid-pod-rs`, `-git`, `-nostr`, `-idp`, `-didkey`, `-activitypub`, `-forge`, `-server`). It carries breaking
 API changes, which the pre-release line permits but which a caret requirement such as `"0.5.0-alpha.28"` picks up on
@@ -23,7 +51,8 @@ API changes, which the pre-release line permits but which a caret requirement su
   (`pinned_client_builder`) are additions, as is `security::contained::check_within`; no existing signature
   changed.
 - `solid-pod-rs-server` (library): `cli::run_account_delete` returns `AccountDeleteOutcome`; `AppState` gains the
-  public field `serve_active_content` (a struct literal must name it).
+  public fields `serve_active_content` and `active_content_paths` (a struct literal must name them), and
+  `parse_active_content_paths` is an addition.
 - `solid-pod-rs`: additions `oidc::check_webid_profile_declares_issuer`, `webid::extract_oidc_issuers_for_webid`;
   `oidc::check_profile_declares_issuer` is deprecated.
 - `solid-pod-rs-nostr`: `Relay::store()` is no longer public. `solid-pod-rs-idp`: `DiscoveryDocument` loses
@@ -34,7 +63,7 @@ API changes, which the pre-release line permits but which a caret requirement su
   `NETWORK_ENV`, `NETWORK_ENV_REMOVED`, and `hardened_git()` now allows no transport (a behaviour change for a
   library caller that cloned or fetched with it). `solid-pod-rs-activitypub`: `store::registrable_domain` and `Store::follower_count_for_domain`
   are additions.
-- Wire: stored documents over LDP are sandboxed by default (`--serve-active-content` opts out); git error bodies are
+- Wire: stored documents over LDP are sandboxed by default (`--serve-active-content`, or `--active-content-path` per prefix, opts out); git error bodies are
   generic; IdP discovery lists fewer endpoints and grants; a lock timeout on a paid resource is 503;
   `/.well-known/solid` no longer carries `solid_oidc_issuer`; `/_admin/provision` answers 409 for a deleted key;
   `/pay/.deposit` answers 409 for an unconfirmed trail and 400 for an unconfigured chain.
@@ -115,6 +144,14 @@ API changes, which the pre-release line permits but which a caret requirement su
   base URL on a private address must set one, or verification of pod-hosted issue bodies is refused.
 - The proxy route and the MCP `call_remote_pod` tool use the shared check (each redirect hop of the proxy is approved
   again, as before). A public IPv6 literal target, previously refused by a lookup quirk, is now accepted.
+- **Per-path opt-out of the stored-content sandbox (SP-LDP-HTML-SANDBOX follow-up).** `--active-content-path
+  <prefix>` (repeatable) and `JSS_ACTIVE_CONTENT_PATHS` (comma-separated) serve stored active documents without the
+  sandbox under the listed pod path prefixes only, where before the only way back was the process-wide
+  `--serve-active-content`. Off (empty) by default and set only by the operator. Prefixes are validated at start-up
+  (`parse_active_content_paths`, new: absolute, no `.`/`..`/backslash/NUL segment, not under `/remotestorage/`, made
+  canonical with a trailing `/`, so `/app/` never matches `/apple/`); a request matches only when the path it read is
+  already canonical and starts with a prefix. **Breaking (server library API):** `AppState` gains the public field
+  `active_content_paths`.
 - **Behaviour change: stored documents are sandboxed over LDP by default (SP-LDP-HTML-SANDBOX, owner decision of
   2026-11-21).** A `GET` or `HEAD` of a stored resource now carries `Content-Security-Policy: default-src 'none';
   sandbox` unless its stored `Content-Type` parses as exactly one type on a passive allowlist (`text/plain`,

@@ -82,6 +82,20 @@ struct Cli {
     #[arg(long, env = "JSS_SERVE_ACTIVE_CONTENT")]
     serve_active_content: bool,
 
+    /// Serve stored active documents without the sandbox under this pod
+    /// path prefix only (repeatable; the environment variable takes a
+    /// comma-separated list), for example `/alice/public/apps/`. Narrower
+    /// than `--serve-active-content`: every other path stays sandboxed.
+    /// Anyone who can write under a listed prefix can run script with the
+    /// pod origin's authority, so list only paths whose writers are trusted.
+    /// Never applies under `/remotestorage/`.
+    #[arg(
+        long = "active-content-path",
+        env = "JSS_ACTIVE_CONTENT_PATHS",
+        value_delimiter = ','
+    )]
+    active_content_paths: Vec<String>,
+
     /// Optional TLS key PEM path. When set together with
     /// `--ssl-cert`, the server binds via rustls on the chosen port.
     #[cfg(feature = "tls")]
@@ -567,6 +581,9 @@ async fn main() -> anyhow::Result<()> {
     state.mashlib_cdn = cli.mashlib_cdn.clone();
     state.live_reload = cli.live_reload;
     state.serve_active_content = cli.serve_active_content;
+    state.active_content_paths =
+        solid_pod_rs_server::parse_active_content_paths(&cli.active_content_paths)
+            .map_err(|e| anyhow::anyhow!("--active-content-path: {e}"))?;
 
     state.conneg_enabled = cli.conneg || cfg.extras.conneg_enabled == Some(true);
     state.trust_proxy = cli.trust_proxy || cfg.extras.trust_proxy == Some(true);
