@@ -135,7 +135,8 @@ impl GitRequest {
     pub fn is_write(&self) -> bool {
         let segs = self.path_segments();
         segs.last() == Some(&"git-receive-pack")
-            || (ends_with_info_refs(&segs) && self.service_values().any(|v| v == "git-receive-pack"))
+            || (ends_with_info_refs(&segs)
+                && self.service_values().any(|v| v == "git-receive-pack"))
     }
 
     /// `true` if this request fetches repository data (clone/fetch/ls).
@@ -157,11 +158,7 @@ impl GitRequest {
         segs.last() == Some(&"git-upload-pack")
             || segs.last() == Some(&"HEAD")
             || ends_with_info_refs(&segs)
-            || segs
-                .iter()
-                .rev()
-                .skip(1)
-                .any(|s| *s == "objects")
+            || segs.iter().rev().skip(1).any(|s| *s == "objects")
     }
 
     /// `true` only for the two request shapes that may create a missing
@@ -942,7 +939,11 @@ mod tests {
         let r = classify_req("GET", "/git-receive-pack-notes/info/refs", "");
         assert!(!r.is_write(), "repo name must not make a read a write");
         assert!(r.is_read());
-        let r = classify_req("GET", "/git-receive-pack-notes/info/refs", "service=git-upload-pack");
+        let r = classify_req(
+            "GET",
+            "/git-receive-pack-notes/info/refs",
+            "service=git-upload-pack",
+        );
         assert!(!r.is_write());
         assert!(r.is_read());
         let r = classify_req("GET", "/git-upload-pack-x/HEAD", "");

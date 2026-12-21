@@ -86,5 +86,8 @@ async fn backend_failure_answers_generically_without_stderr_or_paths() {
         !text.contains(root.to_str().unwrap()),
         "data-root path leaked: {text}"
     );
-    assert!(text.contains("git backend error"), "unexpected body: {text}");
+    assert!(
+        text.contains("git backend error"),
+        "unexpected body: {text}"
+    );
 }

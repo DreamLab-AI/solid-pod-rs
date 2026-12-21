@@ -1558,8 +1558,14 @@ mod tests {
                 })
                 .collect();
             let keys: Vec<[u8; 32]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-            assert!(keys.windows(2).all(|w| w[0] == w[1]), "threads saw different keys");
-            assert_eq!(std::fs::read(dir.join(".forge-token-key")).unwrap(), keys[0]);
+            assert!(
+                keys.windows(2).all(|w| w[0] == w[1]),
+                "threads saw different keys"
+            );
+            assert_eq!(
+                std::fs::read(dir.join(".forge-token-key")).unwrap(),
+                keys[0]
+            );
             let stray: Vec<_> = std::fs::read_dir(&dir)
                 .unwrap()
                 .map(|e| e.unwrap().file_name())
