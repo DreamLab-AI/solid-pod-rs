@@ -121,7 +121,8 @@ API changes, which the pre-release line permits but which a caret requirement su
   operator-configured mirror clone URL that redirects no longer works.
 - Operators: `account delete` refuses (deleting nothing) when `pods/` or `.server/` under `--root` is a symbolic link.
 - Wire, NIP-98: a verified credential over its key's, address's or network's share is `429` with `Retry-After`
-  (see the upgrade note); git `*` credentials are now replay-checked.
+  (see the upgrade note); git `*` credentials are now replay-checked. Forge: an announcement to a relay that the SSRF
+  check approved by address is sent over a connection pinned to that address.
 
 ### Fixed
 
@@ -143,6 +144,9 @@ API changes, which the pre-release line permits but which a caret requirement su
   holds at most 4,096, drops a never-used registration after an hour and a used one after 30 days idle, and, when
   full, drops lapsed ones, then the oldest never-used one, then the least recently used, so a flood of registrations
   displaces only itself. Boot-time clients (`ClientStore::insert`) are never dropped.
+- **Forge: relay publish is pinned to the approved address.** `publish_to_relay` checked the relay host with the SSRF
+  policy and then let the socket resolve the name again (a DNS-rebinding window). It now connects to the address the
+  check approved, keeping the host for TLS and `Host`, as the mirror's relay sessions do.
 
 - **Behaviour change: `account delete` finds every pod an account owns, however it was created
   (SP-ACCOUNT-DELETE-MISSES-ADMIN-PODS).** Before, it found only pods `POST /.pods` made (`<root>/<name>/`), so a pod
