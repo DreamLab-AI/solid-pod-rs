@@ -209,6 +209,9 @@ pub const ENV_MAX_PER_KEY: &str = "SOLID_POD_NIP98_REPLAY_MAX_PER_KEY";
 pub const ENV_MAX_PER_ADDRESS: &str = "SOLID_POD_NIP98_REPLAY_MAX_PER_ADDRESS";
 /// Environment variable for [`Nip98GuardConfig::max_per_network`].
 pub const ENV_MAX_PER_NETWORK: &str = "SOLID_POD_NIP98_REPLAY_MAX_PER_NETWORK";
+/// Environment variable for [`Nip98GuardConfig::refuse_before_start`]:
+/// `false` (or `0`, `off`, `no`) turns it off; default on.
+pub const ENV_REFUSE_BEFORE_START: &str = "SOLID_POD_NIP98_REPLAY_REFUSE_BEFORE_START";
 /// Environment variable for [`Nip98GuardConfig::session_max_uses`].
 pub const ENV_SESSION_MAX_USES: &str = "SOLID_POD_NIP98_REPLAY_SESSION_MAX_USES";
 /// The predecessor's TTL variable. The guard derives how long to keep an id
@@ -483,6 +486,13 @@ pub struct Nip98GuardConfig {
     pub max_per_network: usize,
     /// Uses of one git `*` session token ([`DEFAULT_SESSION_MAX_USES`]).
     pub session_max_uses: u32,
+    /// For one window after the guard starts, refuse events dated more than
+    /// a second before its start ([`ENV_REFUSE_BEFORE_START`]; default
+    /// `true`), so a restart does not grant one more use of an event captured
+    /// before it. The refusal is `RateLimited { scope: Restart, .. }`
+    /// (`429` with `Retry-After`): a client signs a new event and is
+    /// admitted. It does not help across replicas, which share no state.
+    pub refuse_before_start: bool,
 }
 
 impl Default for Nip98GuardConfig {
@@ -494,6 +504,7 @@ impl Default for Nip98GuardConfig {
             max_per_address: DEFAULT_MAX_PER_ADDRESS,
             max_per_network: DEFAULT_MAX_PER_NETWORK,
             session_max_uses: DEFAULT_SESSION_MAX_USES,
+            refuse_before_start: true,
         }
     }
 }
@@ -642,6 +653,14 @@ impl Nip98GuardConfig {
             max_per_address: read(ENV_MAX_PER_ADDRESS, d.max_per_address),
             max_per_network: read(ENV_MAX_PER_NETWORK, d.max_per_network),
             session_max_uses: read(ENV_SESSION_MAX_USES, d.session_max_uses),
+            refuse_before_start: std::env::var(ENV_REFUSE_BEFORE_START)
+                .ok()
+                .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "on" | "yes" => Some(true),
+                    "0" | "false" | "off" | "no" => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(d.refuse_before_start),
         }
     }
 
@@ -676,6 +695,9 @@ pub struct Nip98GuardStats {
     pub network_refusals: u64,
     /// Refused because the global bound was reached.
     pub global_refusals: u64,
+    /// Refused because the event was dated before the guard started, inside
+    /// its first window ([`Nip98GuardConfig::refuse_before_start`]).
+    pub restart_refusals: u64,
     /// Live ids evicted. Always 0: the guard never evicts a live id (kept so
     /// that a monitor reading it can confirm that).
     pub evictions: u64,
@@ -754,6 +776,10 @@ impl Bucket {
         }
     }
 }
+
+/// Seconds of grace before the guard's start within which an event is not
+/// treated as dated before it ([`Nip98GuardConfig::refuse_before_start`]).
+const START_GRACE_SECS: u64 = 1;
 
 /// Hash-map capacity (slots) below which the guard never bothers to shrink a
 /// map after a purge.
@@ -999,6 +1025,9 @@ impl State {
 pub struct Nip98ReplayGuard {
     inner: Arc<Mutex<State>>,
     config: Nip98GuardConfig,
+    /// Unix second the guard started, when
+    /// [`Nip98GuardConfig::refuse_before_start`] is on.
+    started_at: Option<u64>,
 }
 
 impl Default for Nip98ReplayGuard {
@@ -1010,10 +1039,25 @@ impl Default for Nip98ReplayGuard {
 impl Nip98ReplayGuard {
     /// A guard with `config` (each count raised to at least 1).
     #[must_use]
+    ///
+    /// With [`Nip98GuardConfig::refuse_before_start`] on, the guard's start
+    /// is the system clock now.
     pub fn new(config: Nip98GuardConfig) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        Self::with_start(config, now)
+    }
+
+    /// [`Self::new`] with an explicit start (Unix seconds), for tests and
+    /// embedders with their own clock.
+    #[must_use]
+    pub fn with_start(config: Nip98GuardConfig, started_at: u64) -> Self {
+        let config = config.normalised();
         Self {
             inner: Arc::new(Mutex::new(State::default())),
-            config: config.normalised(),
+            started_at: config.refuse_before_start.then_some(started_at),
+            config,
         }
     }
 
@@ -1217,6 +1261,23 @@ impl Nip98ReplayGuard {
             return Err(ReplayError::WindowPassed {
                 behind: Duration::from_secs(latest - valid_until),
             });
+        }
+
+        // A restart must not grant one more use of an event captured before
+        // it (review r15, finding 7). Only inside the first window (later an
+        // event dated before the start no longer verifies anyway), and only
+        // once the clock has reached the start. One second of grace covers
+        // the rounding of both times to whole seconds.
+        if let Some(start) = self.started_at {
+            if (start..=start.saturating_add(cfg.window.max_age_secs)).contains(&latest)
+                && verified.created_at.saturating_add(START_GRACE_SECS) < start
+            {
+                s.stats.restart_refusals = s.stats.restart_refusals.saturating_add(1);
+                return Err(ReplayError::RateLimited {
+                    scope: ReplayScope::Restart,
+                    retry_after: Duration::from_secs((start - verified.created_at).max(1)),
+                });
+            }
         }
 
         let key: Arc<str> = Arc::from(verified.pubkey.as_str());
@@ -1599,6 +1660,38 @@ mod tests {
         g.admit_session(&strict, ip("192.0.2.1"), 100).unwrap();
         assert!(g.admit_session(&strict, ip("192.0.2.1"), 100).is_err());
         assert_eq!(g.len(), 3, "re-uses take no extra slot");
+    }
+
+    /// Review r15, finding 7: inside the first window after the start, an
+    /// event dated before it is refused (retryable); outside it, with the
+    /// setting off, or while the clock has not reached the start, it is not.
+    #[test]
+    fn r15_f7_events_dated_before_the_start_are_refused_for_one_window() {
+        let start = 10_000;
+        let g = Nip98ReplayGuard::with_start(Nip98GuardConfig::default(), start);
+        match g.admit(&verified("old", "k", start - 30, "GET"), None, start + 5) {
+            Err(ReplayError::RateLimited { scope, retry_after }) => {
+                assert_eq!(scope, ReplayScope::Restart);
+                assert_eq!(retry_after, Duration::from_secs(30));
+            }
+            other => panic!("expected a restart refusal, got {other:?}"),
+        }
+        // One second of grace for rounding.
+        g.admit(&verified("edge", "k", start - 1, "GET"), None, start)
+            .unwrap();
+        g.admit(&verified("new", "k", start + 5, "GET"), None, start + 5)
+            .unwrap();
+        assert_eq!(g.stats().restart_refusals, 1);
+
+        let mut off = Nip98GuardConfig::default();
+        off.refuse_before_start = false;
+        let h = Nip98ReplayGuard::with_start(off, start);
+        h.admit(&verified("old", "k", start - 30, "GET"), None, start + 5)
+            .unwrap();
+
+        // A guard whose clock is before its start (test clocks) is unaffected.
+        let t = Nip98ReplayGuard::with_start(Nip98GuardConfig::default(), start);
+        t.admit(&verified("x", "k", 100, "GET"), None, 100).unwrap();
     }
 
     /// Review r15, finding 4: hash maps never shrink on their own, so a

@@ -240,11 +240,20 @@ impl actix_web::ResponseError for Nip98Throttled {
     }
 
     fn error_response(&self) -> HttpResponse {
+        let (error, reason) =
+            if self.scope == solid_pod_rs::auth::replay_store::ReplayScope::Restart {
+                (
+                    "NIP-98 event dated before this server started; sign a new event and retry",
+                    "nip98_event_predates_start",
+                )
+            } else {
+                ("too many NIP-98 requests", "nip98_rate_limited")
+            };
         HttpResponse::TooManyRequests()
             .insert_header((header::RETRY_AFTER, self.retry_after_secs.to_string()))
             .json(serde_json::json!({
-                "error": "too many NIP-98 requests",
-                "reason": "nip98_rate_limited",
+                "error": error,
+                "reason": reason,
                 "scope": self.scope.as_str(),
                 "retry_after": self.retry_after_secs,
             }))
@@ -7202,6 +7211,10 @@ pub fn build_app(
         InitError = (),
     >,
 > {
+    // Start the NIP-98 replay guard now, so its start (before which events
+    // are refused for one window, so a restart grants no extra use of a
+    // captured event) is when the server was built, not its first request.
+    std::sync::LazyLock::force(&NIP98_GUARD);
     let body_cap = state.body_cap;
     let dotfiles = state.dotfiles.clone();
     let allowed_origins = Arc::new(state.allowed_origins.clone());

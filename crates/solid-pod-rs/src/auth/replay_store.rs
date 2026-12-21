@@ -125,10 +125,16 @@ pub enum ReplayScope {
     /// still verifying, so a new id is refused rather than any live id being
     /// evicted (ADR-2006).
     Global,
+    /// Not a partition: the event is dated before the guard started, inside
+    /// the guard's first window, so it may have been used before a restart.
+    /// Retryable: a newly signed event is admitted (`retry_after` is how long
+    /// a client whose clock lags by as much must wait).
+    Restart,
 }
 
 impl ReplayScope {
-    /// A stable lower-case name (`key`, `address`, `network`, `global`) for logs and
+    /// A stable lower-case name (`key`, `address`, `network`, `global`,
+    /// `restart`) for logs and
     /// response bodies.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -137,6 +143,7 @@ impl ReplayScope {
             Self::Address => "address",
             Self::Network => "network",
             Self::Global => "global",
+            Self::Restart => "restart",
         }
     }
 }
