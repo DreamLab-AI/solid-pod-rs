@@ -1166,7 +1166,14 @@ pub fn verify_access_token_hs256(
 /// claim falls back to a URL-shaped `sub`, the WebID-OIDC predecessor
 /// convention this crate documents (compatibility matrix, ADR-2003).
 pub fn extract_webid(claims: &SolidOidcClaims) -> Result<String, PodError> {
-    let is_http = |s: &str| s.starts_with("http://") || s.starts_with("https://");
+    // An absolute http(s) URL with a host: a bare `https://` prefix is not enough.
+    // The lower-case prefix test stays: an upper-case scheme is still refused.
+    let is_http = |s: &str| {
+        (s.starts_with("http://") || s.starts_with("https://"))
+            && url::Url::parse(s)
+                .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+                .unwrap_or(false)
+    };
     match &claims.webid {
         Some(w) if is_http(w) => return Ok(w.clone()),
         Some(_) => {
@@ -1750,6 +1757,31 @@ mod tests {
             verify_webid_issuer_binding(&FixedProfile(html_profile(&full)), &v)
                 .await
                 .is_ok()
+        );
+    }
+
+    /// SP-WEBID-SCHEME-ONLY: a WebID must parse as an absolute http(s) URL
+    /// with a host, not merely start with the scheme.
+    #[test]
+    fn extract_webid_requires_a_parsed_http_url_with_a_host() {
+        let claims = |webid: Option<&str>, sub: &str| -> SolidOidcClaims {
+            serde_json::from_value(serde_json::json!({
+                "iss": "https://op", "sub": sub, "aud": "solid", "exp": 1, "iat": 1,
+                "webid": webid,
+            }))
+            .unwrap()
+        };
+        for bad in ["https://", "http://#me", "https://exa mple.com/"] {
+            assert!(extract_webid(&claims(Some(bad), "x")).is_err(), "{bad}");
+            assert!(extract_webid(&claims(None, bad)).is_err(), "sub {bad}");
+        }
+        assert_eq!(
+            extract_webid(&claims(Some("https://me.example/#me"), "x")).unwrap(),
+            "https://me.example/#me"
+        );
+        assert_eq!(
+            extract_webid(&claims(None, "http://me.example/card#me")).unwrap(),
+            "http://me.example/card#me"
         );
     }
 
