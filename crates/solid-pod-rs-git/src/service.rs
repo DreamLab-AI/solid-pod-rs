@@ -169,7 +169,7 @@ impl GitResponse {
     #[must_use]
     pub fn error(status: u16, msg: impl Into<String>) -> Self {
         let msg = msg.into();
-        let body = Bytes::from(format!("{{\"error\":\"{msg}\"}}"));
+        let body = Bytes::from(serde_json::json!({ "error": msg }).to_string());
         let mut headers: Vec<(String, String)> =
             vec![("content-type".into(), "application/json".into())];
         headers.extend(git_cors_header_pairs());
@@ -873,6 +873,14 @@ mod tests {
         let r = GitResponse::error(404, "not found");
         assert_eq!(r.status, 404);
         assert!(!r.body.is_empty());
+    }
+
+    #[test]
+    fn error_body_is_valid_json_for_quotes_and_backslashes() {
+        let msg = "bad \"quote\" and back\\slash\nnewline";
+        let r = GitResponse::error(400, msg);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).expect("body is valid JSON");
+        assert_eq!(v["error"], msg);
     }
 
     #[tokio::test]
