@@ -1,7 +1,9 @@
-//! Gate review of 21 December 2026, finding 1: a refusal because the
+//! Gate review of 21 December 2026, findings 1 and 4: a refusal because the
 //! event's window had passed was logged by the server once per request
-//! (unbounded while a clock fault lasts). The guard logs it itself, at most
-//! once a minute, with a running count, as it does for a full partition.
+//! (unbounded while a clock fault lasts), and a refusal because the event
+//! predated the guard's start was not logged at all. The guard logs both
+//! itself, at most once a minute per kind, with a running count, as it does
+//! for a full partition.
 
 #![cfg(feature = "nip98-replay")]
 
@@ -9,7 +11,9 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use solid_pod_rs::auth::nip98::Nip98Verified;
-use solid_pod_rs::auth::replay_guard::{ClientOrigin, Nip98ReplayGuard, ReplayError};
+use solid_pod_rs::auth::replay_guard::{
+    ClientOrigin, Nip98GuardConfig, Nip98ReplayGuard, ReplayError, ReplayScope,
+};
 
 const T0: u64 = 1_800_000_000;
 
@@ -75,4 +79,35 @@ fn window_refusals_are_logged_once_a_minute_with_a_count() {
     assert_eq!(lines.len(), 1, "one line, not one per request:\n{log}");
     assert!(lines[0].contains("refusals_total=1"), "{log}");
     assert_eq!(guard.stats().window_refusals, 100);
+}
+
+#[test]
+fn restart_refusals_are_logged_once_a_minute_with_a_count() {
+    let guard = Nip98ReplayGuard::with_start(Nip98GuardConfig::default(), T0);
+    let log = captured(|| {
+        for n in 0..50 {
+            let r = guard.admit_origin(&event(&format!("r{n}"), T0 - 5), client(), T0 + 1);
+            assert!(
+                matches!(
+                    r,
+                    Err(ReplayError::RateLimited {
+                        scope: ReplayScope::Restart,
+                        ..
+                    })
+                ),
+                "{r:?}"
+            );
+        }
+    });
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("dated before this server started"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "one line, not none and not one per request:\n{log}"
+    );
+    assert!(lines[0].contains("refusals_total=1"), "{log}");
+    assert_eq!(guard.stats().restart_refusals, 50);
 }

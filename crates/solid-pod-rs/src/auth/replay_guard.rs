@@ -217,11 +217,15 @@
 //! * State is per process. For one window after start, events dated more
 //!   than a second before the start are refused
 //!   ([`Nip98GuardConfig::refuse_before_start`](crate::auth::replay_guard::Nip98GuardConfig::refuse_before_start),
-//!   scope `Restart`), so a restart grants no extra use of an event dated
-//!   before it; an event captured before a restart but dated after the
-//!   restart instant (a client clock running ahead) can still be used once
-//!   more, and **every replica allows one use** of a captured event within
-//!   its remaining window (at most 120 s).
+//!   scope `Restart`, logged at most once a minute with a count), so a
+//!   restart grants no extra use of an event dated more than a second
+//!   before it. An event captured before a restart and dated after, or
+//!   within about a second before, the restart instant (a client clock
+//!   running ahead, or an on-time event used in the last second before the
+//!   restart) can still be used once more, and **every replica allows one
+//!   use** of a captured event within its remaining window (at most 120 s).
+//!   A client whose clock lags by `L` seconds is refused for about `L - 1`
+//!   seconds after each start; one whose clock is right is never refused.
 //! * Replay protection relies on the clock it is given: after a server clock
 //!   that ran ahead is corrected, honest events can be refused for up to
 //!   about 120 s, and again for at most the length of the forward period
@@ -658,9 +662,12 @@ pub struct Nip98GuardConfig {
     /// For one window after the guard starts, refuse events dated more than
     /// a second before its start ([`ENV_REFUSE_BEFORE_START`]; default
     /// `true`), so a restart does not grant one more use of an event captured
-    /// before it. The refusal is `RateLimited { scope: Restart, .. }`
-    /// (`429` with `Retry-After`): a client signs a new event and is
-    /// admitted. It does not help across replicas, which share no state.
+    /// before it and dated more than a second before it (one dated within
+    /// that second, or after the start, can be used once more). The refusal
+    /// is `RateLimited { scope: Restart, .. }` (`429` with `Retry-After`),
+    /// counted and logged at most once per [`GUARD_WARNING_INTERVAL`]: a
+    /// client signs a new event and is admitted. It does not help across
+    /// replicas, which share no state.
     pub refuse_before_start: bool,
 }
 
@@ -1058,6 +1065,7 @@ enum Warning {
     Global,
     Clock,
     Window,
+    Restart,
 }
 
 #[derive(Debug, Default)]
@@ -1069,7 +1077,7 @@ struct State {
     networks: HashMap<Bucket, Partition>,
     seq: u64,
     stats: Nip98GuardStats,
-    last_warning: [Option<Instant>; 6],
+    last_warning: [Option<Instant>; 7],
     /// The latest Unix time this guard has been given (by an admission or
     /// [`Nip98ReplayGuard::purge_expired`]): for the backward-step warning
     /// and the restart rule's first window. Ids are purged against the
@@ -1554,9 +1562,21 @@ impl Nip98ReplayGuard {
                 && verified.created_at.saturating_add(START_GRACE_SECS) < start
             {
                 s.stats.restart_refusals = s.stats.restart_refusals.saturating_add(1);
+                let total = s.stats.restart_refusals;
+                let retry_after = Duration::from_secs((start - verified.created_at).max(1));
+                if s.warn_due(Warning::Restart) {
+                    tracing::warn!(
+                        dated_before_start_secs = start - verified.created_at,
+                        retry_after_secs = retry_after.as_secs(),
+                        refusals_total = total,
+                        "NIP-98 replay guard: refusing an event dated before this server started \
+                         (within its first window) with 429 scope restart; the client must sign \
+                         a new event. A client whose clock lags is refused for about its lag"
+                    );
+                }
                 return Err(ReplayError::RateLimited {
                     scope: ReplayScope::Restart,
-                    retry_after: Duration::from_secs((start - verified.created_at).max(1)),
+                    retry_after,
                 });
             }
         }
@@ -1591,7 +1611,7 @@ impl Nip98ReplayGuard {
                 Warning::Key => &mut s.stats.key_refusals,
                 Warning::Address => &mut s.stats.address_refusals,
                 Warning::Network => &mut s.stats.network_refusals,
-                Warning::Global | Warning::Clock | Warning::Window => {
+                Warning::Global | Warning::Clock | Warning::Window | Warning::Restart => {
                     &mut s.stats.global_refusals
                 }
             };

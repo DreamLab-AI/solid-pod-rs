@@ -349,8 +349,10 @@ Verification is hardened three ways (closeout 0.5.0-alpha.4):
   in all: a verified request whose partition is full, or that arrives while
   the guard holds its global bound, is answered `429` with `Retry-After`
   (scope `key`, `address`, `network` or `global`). For one minute after start,
-  an event dated before the start is `429` with scope `restart` (sign a new
-  event), so a restart grants no extra use of a captured one.
+  an event dated more than a second before the start is `429` with scope
+  `restart` (sign a new event; logged at most once a minute with a count), so
+  a restart grants no extra use of a captured one dated before it; one dated
+  after, or within about a second before, the restart can be used once more.
 
   Who can refuse everyone's logins, against the store this replaced (10,000
   ids for 122 s: 82 future-dated events a second from one source, everywhere):

@@ -108,8 +108,10 @@ only on a chain the pod configured.
 >   second. Neighbours on one address, /24 or /48 lock each other out at 17 or 68 a second; anyone sharing a
 >   client's exact address (or /64) can replay that client's git session tokens up to 31 times inside their window.
 >   `Retry-After` reaches about 121 s while a partition is held full.
-> - A restart refuses events dated before it for one window, but an event captured before a restart and dated after
->   the restart instant (a client clock running ahead) can still be used once more; every replica allows one use of
+> - A restart refuses events dated more than a second before it for one window (each refusal counted in
+>   `restart_refusals` and logged at most once a minute with a count), but an event captured before a restart and
+>   dated after, or within about a second before, the restart instant (a client clock running ahead, or an on-time
+>   event used in the last second before the restart) can still be used once more; every replica allows one use of
 >   a captured event within its remaining window (at most 120 s), because replicas share no state.
 > - Replay protection relies on the server's clock: after it steps back, honest events are refused until it catches
 >   up (never the reverse).
