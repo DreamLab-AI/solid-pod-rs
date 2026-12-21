@@ -4410,7 +4410,9 @@ async fn handle_glob_get(
     let origin = req_origin(&req);
     let audience = enforce_read_ctx(&state, &folder, agent.as_deref(), origin).await?;
 
-    let children = state.storage.list(&folder).await.map_err(to_actix)?;
+    // The same filter as a container listing (SP-WELLKNOWN-LISTING-DENYLIST):
+    // a dotfile or server-state name the listing hides is not merged either.
+    let children = list_visible(&state, &folder).await.map_err(to_actix)?;
     let mut merged = String::new();
     let mut audience = audience;
 

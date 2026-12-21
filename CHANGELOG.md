@@ -121,6 +121,12 @@ API changes, which the pre-release line permits but which a caret requirement su
   WebRTC relay does; without it, nothing changes. The per-delivery WAC re-check is unchanged (still one resolver walk
   per matching socket per event, bounded by the socket and subscription caps).
 
+- **Behaviour change: glob `GET <folder>/*` and MCP skill discovery apply the listing filter
+  (SP-WELLKNOWN-LISTING-DENYLIST, part).** The glob merged every WAC-readable Turtle child, including a dotfile the
+  request guard refuses to serve and a listing hides; it now merges only the children a container listing names.
+  Skill discovery no longer offers a dot-named container under `/public/apps/` or `/private/bots/` as a skill. The
+  `/.well-known` listing rule itself (a named list of server-state paths) is unchanged.
+
 ### Changed
 
 - **Behaviour change: `/.well-known/solid` from the server names no `solid_oidc_issuer` (SP-WELLKNOWN-OIDC-ISSUER).**

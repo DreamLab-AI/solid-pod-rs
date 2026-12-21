@@ -96,9 +96,11 @@ async fn list_container_names(storage: &dyn Storage, container_path: &str) -> Ve
         return Vec::new();
     }
     match storage.list(container_path).await {
+        // A dot-named container (`.git/`, `.forge/`, server state) is never a
+        // skill, as a container listing never names it.
         Ok(entries) => entries
             .into_iter()
-            .filter(|e| e.ends_with('/'))
+            .filter(|e| e.ends_with('/') && !e.starts_with('.'))
             .map(|e| e.trim_end_matches('/').to_string())
             .collect(),
         Err(_) => Vec::new(),
@@ -199,5 +201,27 @@ mod tests {
         ] {
             assert!(!is_conventional_skill_path(invalid), "{invalid}");
         }
+    }
+
+    /// SP-WELLKNOWN-LISTING-DENYLIST: discovery lists no dot-named container,
+    /// as a container listing never names one.
+    #[tokio::test]
+    async fn a_dot_named_container_is_not_discovered_as_a_skill() {
+        use bytes::Bytes;
+        use solid_pod_rs::storage::{fs::FsBackend, Storage};
+        // The filesystem backend: discovery probes the containers themselves.
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsBackend::new(dir.path()).await.unwrap();
+        for p in [
+            "/public/apps/editor/SKILL.md",
+            "/public/apps/.hidden/SKILL.md",
+        ] {
+            s.put(p, Bytes::from_static(b"# skill"), "text/markdown")
+                .await
+                .unwrap();
+        }
+        let found = super::discover_skills(&s).await.to_string();
+        assert!(found.contains("/public/apps/editor/SKILL.md"), "{found}");
+        assert!(!found.contains(".hidden"), "{found}");
     }
 }
