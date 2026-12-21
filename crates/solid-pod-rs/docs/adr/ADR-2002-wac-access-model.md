@@ -347,3 +347,76 @@ Further register rows are owner decisions, recorded beside the three above. Noth
 5. *Measured* (`crates/solid-pod-rs/tests/nip98_replay_partitions.rs`; rates assume the attacker's best case, ids future-dated by 60 s so each lives 121 s). Before: about 82 valid events a second from any keys at any address refused every NIP-98 login on the server. After: from one address, 17 a second keeps that address's own partition full, and no rate affects any other address; one /24 (four or more addresses) at 68 a second affects only that /24; the global bound needs 542 a second across at least 32 addresses in 8 networks and refuses no one; evicting an honest id needs a flood across at least 65,536/h networks. The tests show, with signed events, an honest key at another address still logging in while fresh keys flood from one address and from many, and, at the shipped sizes, that evictions take only flooding ids. Remaining exposure, shown as a test (`the_remaining_exposure_a_thinly_spread_flood_can_evict_an_honest_id`): an attacker with many real networks can evict an honest id. An operator behind a reverse proxy without `--trust-proxy` puts every client in one address partition; the upgrade note says so.
 
 `Nip98ReplayCache` and the `ReplayStore` seam (ADR-2006) remain, unchanged, for embedders; no in-repo tier uses them now. Register row `SP-NIP98-REPLAY-FILL`: fixed on `fix/estate-audit-2026-12-20`, pending review and merge.
+
+## 2026-12-21 note (estate audit wave 2, w28-solid-pod): independent review of SP-NIP98-REPLAY-FILL, never-evict restored as the default
+
+**Who decided.** The redesign recorded in the w24-solid-pod note above, and this correction of it, are the coordinating agent's recommendation under the owner's general instruction of 2026-12-21. The owner did not choose either in their own words and may reverse them. Nothing above is rewritten; no header field changes.
+
+**The principle this note holds the guard to.** Replay protection must never be worse than the non-evicting store the guard replaced (ADR-2006: "an unexpired entry is never evicted"), for any party that does not share the victim's exact client address. Availability improvements are welcome only within that. Where the two conflict, replay protection wins by default, and the operator may choose otherwise explicitly once such a choice exists.
+
+**What the independent review (r11, 2026-12-21, of `21d40ac` and the three commits after it) found.** Its verdict was "not mergeable as it stands".
+
+1. *HIGH.* Evicting the id nearest expiry in the fullest network took honest on-time ids (about 61 s left) before an attacker's future-dated ids (121 s). With 5 addresses inside the victim's /24 and 32 elsewhere (37 addresses, about 542 events a second), a victim's live id was evicted and replayed (A1). Against a victim behind a large NAT holding 500 ids, 132 IPv6 /48s were enough (A2). The 65,536/h networks bound stated in the note above held only for an attacker with no presence in the victim's network. A replay of a private `GET` hands over the private body.
+2. *HIGH.* Behind a reverse proxy without `--trust-proxy`, every client shared one 2,048-id address partition. Honest capacity fell from about 82 to about 34 requests a second, and the lockout cost from 82 to 17 events a second (A4). Nothing warned. Stratum launches the pod that way.
+3. *MEDIUM-HIGH.* Callers with no address (`ForgeService::resolve_agent`, `GitAuth::authorise`) shared one uncapped network. One host evicted an honest id (A3), a silent replay regression for embedders.
+4. *MEDIUM.* `SOLID_POD_NIP98_REPLAY_MAX_SIZE` silently changed from fail-closed to evict. At 1,000, one address in the victim's /24 got its id replayed (A8).
+5. *MEDIUM.* Neighbours sharing a public IPv4 address, a /24 or an IPv6 /48 can lock each other out at 17 to 68 events a second.
+6. *MEDIUM.* The IdP marks a registration used on any lookup, so 4,096 (register, one unauthenticated authorize) pairs displace every idle dynamic client.
+7. *LOW.* Git session tokens are bound to the event only, with no binding to the operation. If the first use had no address, a later use with none also passes. Real git used 2 to 9 authenticated requests.
+8. *LOW.* Network ties broke by address order. The legacy-variable warning is lazy and can repeat. `solid-pod-rs-git` now pulls in `nip98-replay` (`lru`, `tokio-runtime`).
+
+**Statements above that the review showed false, corrected here.**
+- "At least 65,536/h networks" to evict an honest id: false whenever the attacker can add ids to the victim's own network, or the victim shares an address with many others.
+- "No rate affects any other address": false for neighbours sharing an address or network (finding 5).
+- "A flood only displaces itself" (IdP registration): false (finding 6).
+- "Refuses no one" at the global bound: true of the withdrawn rule, but it bought availability with replayability.
+
+**What is fixed on `fix/estate-audit-2026-12-20` (w28-solid-pod; see the commit that adds this note).**
+- *Never evict, by default and for now the only behaviour.* At the global bound the guard refuses every new id with `429` (`ReplayScope::Global`) and evicts nothing. That is ADR-2006's rule. It refuses keys that already have live ids too, since admitting them would break the memory bound.
+- *Hierarchical eviction was not built.* It would evict from the fullest address within the fullest network and refuse the requester when its own network is the fullest. It would close A1 as written. Even so, no eviction order closes A2's shape, where every id at the victim's address is honest and that address is the fullest by every measure. Nor does any order close a variant of A1 that uses many addresses inside the victim's network, each holding fewer ids than the victim's. So, under the principle, never-evict is the default.
+- Tests:
+  - `crates/solid-pod-rs/tests/nip98_replay_r11_attacks.rs`: `r11_a1_…`, `r11_a2_…`, `r11_a3_…` and `r11_a8_…`. Each failed on `06666fd` and passes now.
+  - `nip98_replay_partitions.rs`: its eviction tests are rewritten to assert refusal and no eviction.
+- *No address* (`ClientOrigin::Unknown`, and `admit(…, None)`): counts as one address and one network with the normal caps (429, never eviction), on every entry point, including the unchanged `ForgeService::resolve_agent` and `GitAuth::authorise`. Test: `r11_a3_one_host_with_no_address_cannot_evict_an_unaddressed_id`.
+- *Unconfigured proxy.*
+  - A loopback or private socket peer with no trusted forwarded address (`ClientOrigin::UnforwardedPeer`, `scheme::nip98_origin`) is not given the address and network partitions. The key partitions and the global bound still apply, so capacity is about 1,074 on-time requests a second, not below the old store's 82.
+  - The guard logs once when it sees such a peer. It also logs once when an address partition fills for a loopback or private address.
+  - The server warns at start-up when the public base URL is https on a plain-HTTP listener, or the listener is bound to a loopback or private address, and `--trust-proxy` is off (`scheme::proxy_suspected`).
+  - Test: `crates/solid-pod-rs/tests/nip98_replay_proxy_capacity.rs`. Before (on `06666fd`, peer 127.0.0.1) the reviewer's table reproduced exactly: 34/s gave its first 429 at 60 s and 234 of 20,400 refused; 40/s, 3,528 of 24,000; 17/s dated +60 s gave its first 429 at 120 s; 18/s gave 560 of 10,800. After, from an unforwarded peer, the same rows and 82/s on time or dated +60 s were refused 0 times.
+- *Retired variable.* `SOLID_POD_NIP98_REPLAY_MAX_SIZE` is ignored with a warning, and the bound is now `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES`. `from_env` raises a bound below 8 × the per-network cap, or below the per-address cap, to that floor with a warning. It clamps rather than refusing to start, because the guard is built lazily in three places. Test: `nip98_replay_env_retired.rs`.
+
+**What is NOT fixed (open, parked below).**
+- Finding 5: inherent to partitioning, now documented with the numbers.
+- Finding 6: the IdP registration "used" rule.
+- Finding 7: git session binding.
+- Finding 8:
+  - the legacy warning can still log more than once, from the server, the forge and the git `PROCESS_GUARD`;
+  - the address-ordered tie-break went away with eviction.
+- Deprecation of the no-address entry points: not done. They are now capped instead.
+- A strict "refuse to start when a proxy is suspected" flag.
+- Configurable prefix lengths.
+
+**Open choices, parked for the owner, in the reviewer's terms of who pays.**
+1. *Never evict (default now) versus hierarchical eviction (opt-in, not built).*
+   - With refusal, first-time and idle users pay in availability while a flood across at least 32 addresses in at least 8 networks (about 542 events a second) holds the bound. It never creates a replay.
+   - With eviction, people whose requests were captured (logs, TLS-terminating middleboxes, shared machines) pay in confidentiality. The reviewer judged hierarchical eviction the better trade for a public pod. This note's principle says otherwise for any shape it cannot close (A2).
+   - Option: build hierarchical eviction as an explicit operator setting, documented as weakening replay protection for NAT-shared victims.
+2. *Partition sizes and prefix lengths.* Today they are 1,024 per key, 2,048 per address (IPv4, IPv6 /64), 8,192 per network (/24, /48) and 65,536 in all; the caps are configurable and the prefixes fixed.
+   - Who pays: neighbours on one address lock each other out at 17/s, and a /24 or /48 at 68/s.
+   - Larger caps raise those costs and the memory bound. Coarser IPv6 prefixes hurt carriers that number /64s out of shared /48s.
+3. *IdP registration bound.*
+   - Option: mark a registration used only when a code issued to it is redeemed at the token endpoint (the reviewer's fix), plus per-source rate limiting on `/idp/reg`.
+   - Today a displaced client gets `invalid_client` at authorize and must register again. The server binary does not mount the IdP, so only library embedders are exposed.
+4. *Git session token binding.*
+   - Option: bind a session to the repository and service of its first use, keep the 32-use limit, and refuse reuse when the first use had an address and a later one has none.
+   - Who pays today: anyone sharing the first-use address can replay a captured token up to 31 times within its window. Before this branch the git route had no replay check at all.
+5. *Stratum.* Before it bumps its pin, Stratum must set `JSS_TRUST_PROXY` in `stratum-pod-launch`'s environment list, and have the gate send `X-Forwarded-For` as the last entry it writes. Exact places and numbers: `/workspace/estate-audit-2026-12-20/w28-stratum-pod-trust-proxy.md`. Without them, a bump is no worse than alpha.28 (the unforwarded-peer rule), but members get no per-member partitions.
+
+**Residual risks an operator accepts, even after these fixes** (the reviewer's list, adjusted for never-evict):
+- Anyone sharing a client's exact public address can lock that client out at 17/s, and can replay that client's git tokens up to 31 times.
+- Anyone in the same /24 or /48 can lock out the whole network at 68/s.
+- An attacker holding at least 32 addresses in 8 networks at their caps can refuse new credentials to everyone while the flood lasts. Under the withdrawn rule it could instead make honest ids replayable.
+- State is per process: a restart or another replica reopens the replay window.
+- Everything depends on the proxy honestly writing the last `X-Forwarded-For` entry when `--trust-proxy` is on.
+
+Register row `SP-NIP98-REPLAY-FILL`: fixed on `fix/estate-audit-2026-12-20` with never-evict, pending review and merge; the parked choices above are open.

@@ -208,9 +208,10 @@ flowchart TD
 - **NIP-98 single-use replay guard** (`nip98-replay`) — the verifier
   returns a signature-bound canonical event id, and
   `auth::replay_guard::Nip98ReplayGuard` rejects a re-presented token while
-  its event still verifies. Its accounting is partitioned per signing key,
-  client address and client network, so one party's volume cannot refuse
-  another's logins (a full partition is `RateLimited`, `429` in the server).
+  its event still verifies, and never evicts a live id. Its accounting is
+  partitioned per signing key, client address and client network, so one
+  address's or network's volume refuses only that address or network (a full
+  partition, or the global bound, is `RateLimited`, `429` in the server).
   Wired into every NIP-98 route by `solid-pod-rs-server`.
 - **WAC `acl:origin` enforcement** (`acl-origin`) — the request `Origin`
   header is threaded into the evaluator by `solid-pod-rs-server`, so an

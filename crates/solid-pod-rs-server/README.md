@@ -344,15 +344,23 @@ Verification is hardened three ways (closeout 0.5.0-alpha.4):
   the git bridge use the same one) until the event stops verifying; a
   re-presented token is treated as unauthenticated, so the WAC gate denies
   with `401`. The accounting is partitioned per signing key, client address
-  and client network, so one party's volume cannot refuse anyone else: a
-  verified request whose partition is full is answered `429` with
-  `Retry-After`. Behind a reverse proxy set `--trust-proxy`, or every client
-  shares one address partition. Tunable via `SOLID_POD_NIP98_REPLAY_MAX_SIZE`,
-  `SOLID_POD_NIP98_REPLAY_MAX_PER_KEY`, `…_MAX_PER_ADDRESS`,
-  `…_MAX_PER_NETWORK`, `…_SESSION_MAX_USES` and the window
-  (`SOLID_POD_NIP98_MAX_AGE_SECS`, `SOLID_POD_NIP98_MAX_FUTURE_SECS`, at most
-  60 each); see `solid_pod_rs::auth::replay_guard`. Per-process
-  (multi-replica deployments share no state).
+  and client network: a verified request whose partition is full, or that
+  arrives while the guard holds its global bound (65,536 live ids), is
+  answered `429` with `Retry-After`. A live id is never evicted, so no flood
+  makes an admitted request replayable. Partitioning has a stated cost:
+  clients sharing one public address, /24 or /48 can lock each other out
+  (17 and 68 future-dated events a second at the defaults). Behind a reverse
+  proxy set `--trust-proxy` and have the proxy write `X-Forwarded-For`; the
+  server warns at start-up when the configuration suggests a proxy without
+  it, and a loopback or private peer with no trusted forwarded address gets
+  only the key partitions and the global bound. Tunable via
+  `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES`, `SOLID_POD_NIP98_REPLAY_MAX_PER_KEY`,
+  `…_MAX_PER_ADDRESS`, `…_MAX_PER_NETWORK`, `…_SESSION_MAX_USES` and the
+  window (`SOLID_POD_NIP98_MAX_AGE_SECS`, `SOLID_POD_NIP98_MAX_FUTURE_SECS`,
+  at most 60 each); `SOLID_POD_NIP98_REPLAY_MAX_SIZE` and `…_TTL_SECS` are
+  retired and ignored with a warning. See
+  `solid_pod_rs::auth::replay_guard`. Per-process (multi-replica deployments
+  share no state).
 - **Fail-open compile guard** — the binary references a `const fn` that exists
   only when BIP-340 Schnorr verification is compiled in, so a build that ever
   dropped signature verification fails to compile rather than silently
