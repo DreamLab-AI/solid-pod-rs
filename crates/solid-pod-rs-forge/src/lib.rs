@@ -422,12 +422,13 @@ impl ForgeService {
     /// [`ForgeAgent::Pod`] directly to [`Self::handle`] when it has a pod
     /// session; this helper is for the token/NIP-98 schemes.
     ///
-    /// Knows no client address, so the replay guard applies its per-key
-    /// partition only, and a full partition resolves to
+    /// Knows no client address, so the replay guard counts every such caller
+    /// as one address and one network with the normal caps (a flood is
+    /// refused, never evicting anyone's id), and a full partition resolves to
     /// [`ForgeAgent::Anonymous`]. An embedding server should call
     /// [`Self::resolve_agent_from`] instead.
     pub async fn resolve_agent(&self, req: &ForgeRequest) -> ForgeAgent {
-        self.resolve_agent_from(req, None)
+        self.resolve_agent_from(req, solid_pod_rs::auth::replay_guard::ClientOrigin::Unknown)
             .unwrap_or(ForgeAgent::Anonymous)
     }
 
@@ -443,8 +444,9 @@ impl ForgeService {
     pub fn resolve_agent_from(
         &self,
         req: &ForgeRequest,
-        client: Option<std::net::IpAddr>,
+        client: impl Into<solid_pod_rs::auth::replay_guard::ClientOrigin>,
     ) -> Result<ForgeAgent, solid_pod_rs::auth::replay_store::ReplayError> {
+        let client = client.into();
         // The URL a NIP-98 event is checked against comes from the configured
         // origin when there is one, never from a forged `host_url`.
         let pinned = self.pinned_host_url(req.host_url.as_deref());

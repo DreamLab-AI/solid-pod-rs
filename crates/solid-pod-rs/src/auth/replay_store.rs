@@ -81,8 +81,9 @@ pub enum ReplayError {
 
     /// One partition of a partitioned guard is full: the signing key, or the
     /// client address or network the request came from, already holds as many
-    /// live event ids as it may (`crate::auth::replay_guard`). Only that
-    /// partition is refused; other keys and addresses are unaffected. An HTTP
+    /// live event ids as it may (`crate::auth::replay_guard`), or the whole
+    /// guard holds its global bound (`ReplayScope::Global`; nothing is
+    /// evicted). For the first three only that partition is refused. An HTTP
     /// server answers `429 Too Many Requests` with `Retry-After:
     /// retry_after` (whole seconds, rounded up), not `401`.
     #[error("NIP-98 {scope} partition full; retry after {retry_after:?}")]
@@ -105,10 +106,14 @@ pub enum ReplayScope {
     Address,
     /// The client network (an IPv4 /24, or an IPv6 /48).
     Network,
+    /// The guard as a whole: it holds its global bound of live ids, every one
+    /// still verifying, so a new id is refused rather than any live id being
+    /// evicted (ADR-2006).
+    Global,
 }
 
 impl ReplayScope {
-    /// A stable lower-case name (`key`, `address`, `network`) for logs and
+    /// A stable lower-case name (`key`, `address`, `network`, `global`) for logs and
     /// response bodies.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -116,6 +121,7 @@ impl ReplayScope {
             Self::Key => "key",
             Self::Address => "address",
             Self::Network => "network",
+            Self::Global => "global",
         }
     }
 }

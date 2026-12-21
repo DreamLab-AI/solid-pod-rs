@@ -1,95 +1,135 @@
 //! Partitioned NIP-98 replay guard (SP-NIP98-REPLAY-FILL).
 //!
+//! # The rule every change is held to
+//!
+//! **Replay protection must never be worse than the non-evicting store this
+//! guard replaced** ([`crate::auth::replay::Nip98ReplayCache`], ADR-2006:
+//! "an unexpired entry is never evicted") for any party that does not share
+//! the victim's exact client address. Availability improvements are welcome
+//! only within that. Where the two conflict, replay protection wins.
+//!
 //! # What the guard is for
 //!
 //! A NIP-98 event authorises one HTTP request. The verifier proves the event
-//! is signed, for this URL and method, and inside the [`Nip98Window`](crate::auth::nip98::Nip98Window); it
-//! keeps no state, so a captured `Authorization` header could be presented
-//! again until it leaves the window. The guard remembers each accepted event
-//! id until the event can no longer verify, and refuses a second sighting.
-//! That is all it must do: stop a captured request being replayed inside its
-//! window.
+//! is signed, for this URL and method, and inside the
+//! [`Nip98Window`](crate::auth::nip98::Nip98Window); it keeps no state, so a
+//! captured `Authorization` header could be presented again until it leaves
+//! the window. The guard remembers each accepted event id until the event can
+//! no longer verify, and refuses a second sighting. For a `GET` of a private
+//! resource a replay would hand the attacker the private body; for a write it
+//! would repeat the write.
 //!
-//! # Why it is partitioned
+//! # Partitions
 //!
-//! Its predecessor, [`crate::auth::replay::Nip98ReplayCache`], is one
-//! bounded store shared by everyone. Valid signed events are cheap to make
-//! (any key may sign, about 15,000 a second on one core), so about 82 a
-//! second from fresh keys kept its default store full, and a full store
-//! refused every NIP-98 login on the server. The guard instead keeps the
-//! accounting in partitions, so that one party's volume can only exhaust its
-//! own share:
+//! Its predecessor is one bounded store shared by everyone: about 82 valid
+//! signed events a second from fresh keys (any key may sign, about 15,000 a
+//! second on one core) kept its default store full, and a full store refused
+//! every NIP-98 login. The guard keeps the accounting in partitions, so one
+//! party's volume first exhausts its own share:
 //!
-//! * **per signing key** ([`Nip98GuardConfig::max_per_key`](crate::auth::replay_guard::Nip98GuardConfig::max_per_key)): only the holder
-//!   of a key can add ids under it, and a replay of someone else's event adds
-//!   nothing (it is refused before it takes a slot), so nobody can fill
-//!   another key's partition;
-//! * **per client address** ([`Nip98GuardConfig::max_per_address`](crate::auth::replay_guard::Nip98GuardConfig::max_per_address): an IPv4
-//!   address or an IPv6 /64) and **per client network**
-//!   ([`Nip98GuardConfig::max_per_network`](crate::auth::replay_guard::Nip98GuardConfig::max_per_network): an IPv4 /24 or an IPv6 /48), so
-//!   that a flood of fresh keys from one place fills only that place's share.
-//!   The address must be the one the server trusts (the socket peer, or the
-//!   last forwarded entry behind a configured trusted proxy); a guard given
-//!   no address applies the key partition only.
+//! * **per signing key** ([`Nip98GuardConfig::max_per_key`](crate::auth::replay_guard::Nip98GuardConfig::max_per_key)):
+//!   only the holder of a key can add ids under it, and a replay of someone
+//!   else's event is refused before it takes a slot;
+//! * **per client address** ([`Nip98GuardConfig::max_per_address`](crate::auth::replay_guard::Nip98GuardConfig::max_per_address):
+//!   an IPv4 address or an IPv6 /64) and **per client network**
+//!   ([`Nip98GuardConfig::max_per_network`](crate::auth::replay_guard::Nip98GuardConfig::max_per_network):
+//!   an IPv4 /24 or an IPv6 /48).
+//!
+//! Where the client address comes from is a [`ClientOrigin`](crate::auth::replay_guard::ClientOrigin):
+//!
+//! * [`ClientOrigin::Address`](crate::auth::replay_guard::ClientOrigin::Address):
+//!   an address the server trusts (the socket peer, or the last forwarded
+//!   entry behind a configured trusted proxy); all three partitions apply.
+//! * [`ClientOrigin::Unknown`](crate::auth::replay_guard::ClientOrigin::Unknown):
+//!   no address at all (library entry points that are given none). Every such
+//!   caller counts as **one address and one network with the normal caps**,
+//!   so a flood from them is refused `429` like any other address.
+//! * [`ClientOrigin::UnforwardedPeer`](crate::auth::replay_guard::ClientOrigin::UnforwardedPeer):
+//!   the socket peer is a loopback or private address and no trusted
+//!   forwarded address is available: almost always a reverse proxy the server
+//!   was not told to trust (`--trust-proxy`). Every client behind it would
+//!   share one address partition (2,048 ids: honest capacity about 34 on-time
+//!   requests a second, and 17 future-dated events a second lock everyone
+//!   out), which is worse than the store this replaced (about 82 a second
+//!   either way). So for such a peer the address and network partitions are
+//!   **not** applied; the key partitions and the global bound still are. The
+//!   guard logs this once, naming the setting.
 //!
 //! A full partition refuses only requests that fall in it, with
-//! [`ReplayError::RateLimited`](crate::auth::replay_store::ReplayError::RateLimited) (an HTTP server answers `429` with
-//! `Retry-After`), never with a refusal for everyone.
+//! [`ReplayError::RateLimited`](crate::auth::replay_store::ReplayError::RateLimited)
+//! (an HTTP server answers `429` with `Retry-After`).
 //!
 //! # How long an id is kept
 //!
 //! An event verifies while `now <= created_at + max_age_secs`
-//! ([`Nip98Window::valid_until`](crate::auth::nip98::Nip98Window::valid_until)), so its id is kept until then and no
-//! longer: about 60 s for a client whose clock is right, at most
-//! `max_future_secs + max_age_secs` (120 s at the default ±60 s window) for
-//! an event dated ahead. Its predecessor kept every id for a fixed 122 s from
-//! first sight. Expiry is judged on the same Unix clock the verifier uses, so
-//! an id is never forgotten while its event still verifies.
+//! ([`Nip98Window::valid_until`](crate::auth::nip98::Nip98Window::valid_until)),
+//! so its id is kept until then and no longer: about 60 s for a client whose
+//! clock is right, at most `max_future_secs + max_age_secs` (120 s at the
+//! default ±60 s window) for an event dated ahead. Expiry is judged on the
+//! same Unix clock the verifier uses, so an id is never forgotten while its
+//! event still verifies.
 //!
-//! # The global bound, and what an eviction costs
+//! # The global bound: refuse, never evict
 //!
-//! [`Nip98GuardConfig::max_entries`](crate::auth::replay_guard::Nip98GuardConfig::max_entries) bounds memory whatever the number of keys
-//! and addresses. When it is reached the guard first drops expired ids; if
-//! every id is still live it **evicts one**, and it chooses which: the id
-//! nearest expiry within the **fullest client network** (the network
-//! partition holding the most live ids; ids with no address form one network
-//! of their own). An evicted id could be replayed for the rest of its window,
-//! at most `valid_until - now` seconds and never more than the window. That
-//! is the whole of the replay exposure the bound creates, and it falls as
-//! follows:
+//! [`Nip98GuardConfig::max_entries`](crate::auth::replay_guard::Nip98GuardConfig::max_entries)
+//! bounds memory whatever the number of keys and addresses. When it is
+//! reached the guard drops expired ids; if every id is still live it
+//! **refuses the new id** with `RateLimited { scope: Global, .. }` and evicts
+//! nothing, exactly as ADR-2006 requires of a replay store. A live id is
+//! never forgotten, so no flood of any size, from any number of addresses,
+//! can make an admitted event replayable.
 //!
-//! * An eviction needs `max_entries` live ids at once. Each address holds at
-//!   most `max_per_address` and each network at most `max_per_network`, so
-//!   reaching the bound takes at least `max_entries / max_per_network`
-//!   networks (8 at the defaults) and `max_entries / max_per_address`
-//!   addresses (32), every one of them already refused `429` for new ids
-//!   while it holds its share. A party with fewer cannot trigger an eviction
-//!   at all, at any rate.
-//! * When it is triggered, the id taken is from the network holding the most
-//!   ids, which during a flood is a flooding network: replaying a flooder's
-//!   own event authenticates only as the flooder's key, which the flooder can
-//!   do anyway by signing a new event. An honest id is taken only if the
-//!   honest client's network holds at least as many live ids as every other
-//!   network, so a flood must be spread over at least
-//!   `max_entries / h` networks to reach one whose busiest honest network
-//!   holds `h` ids (6,554 networks for a network with 10 live ids at the
-//!   defaults), and the replay then also needs a captured copy of that
-//!   honest request.
+//! Who pays: while a multi-network flood holds the bound, **first-time and
+//! idle users** pay in availability (new credentials are refused `429`). That
+//! takes an attacker able to hold at least
+//! `max_entries / max_per_address` addresses (32 at the defaults) in at least
+//! `max_entries / max_per_network` networks (8), each at its cap, at about
+//! 542 future-dated events a second. It never creates a replay.
 //!
-//! The remaining exposure is an attacker with that many real networks (a
-//! large botnet, or many IPv6 /48s): it can make an honest id replayable for
-//! the rest of its window, and cannot lock anyone out by doing so. No honest
-//! request is ever refused because the global bound was reached.
+//! An earlier revision evicted a live id at the bound (the one nearest expiry
+//! in the fullest network). The independent review of 2026-12-21 showed that
+//! made a victim's live id replayable with 37 addresses when 5 sit inside the
+//! victim's /24, with 132 IPv6 /48s against a victim behind a large NAT, and
+//! by one host on the entry points with no address. With eviction, **people
+//! whose requests were captured** (logs, TLS-terminating middleboxes, shared
+//! machines) pay in confidentiality. No eviction order closes the NAT case,
+//! because every id at the victim's address is honest and that address is the
+//! fullest by every measure. The tests in `tests/nip98_replay_r11_attacks.rs`
+//! keep those attacks closed.
+//!
+//! # Residual risks an operator accepts
+//!
+//! The partitions are a trade-off, not a free gain; at the defaults, with
+//! events dated 60 s ahead (each id lives 121 s):
+//!
+//! * anyone sharing a client's exact public address (CGNAT commonly puts tens
+//!   to hundreds of subscribers on one IPv4 address) can lock that client out
+//!   at **17 events a second**, and can replay that client's git session
+//!   tokens up to 31 times inside their window;
+//! * anyone in the same IPv4 /24 or IPv6 /48 (four addresses) can lock out the
+//!   whole network at **68 events a second**; on a CGNAT pool, a campus or an
+//!   office that can be thousands of people; a mobile carrier numbering /64s
+//!   out of shared /48s may let one subscriber do it (depends on the carrier);
+//! * an attacker holding 32 addresses in 8 networks at their caps can refuse
+//!   new credentials to everyone while it lasts (the global bound);
+//! * `Retry-After` reaches about 121 s while a partition is held full; the
+//!   only remedy is raising the caps;
+//! * state is per process: a restart or another replica reopens the replay
+//!   window for at most one window;
+//! * everything depends on the proxy honestly writing the last
+//!   `X-Forwarded-For` entry when `--trust-proxy` is on.
 //!
 //! # Git session tokens
 //!
 //! Stock git clients reuse one credential across the requests of a single
 //! clone, fetch or push, so the git bridge signs method `*` and the
-//! repository URL (`MatchPolicy::GitLenient`). [`Nip98ReplayGuard::admit_session`](crate::auth::replay_guard::Nip98ReplayGuard::admit_session)
-//! accepts such an event up to [`Nip98GuardConfig::session_max_uses`](crate::auth::replay_guard::Nip98GuardConfig::session_max_uses) times
-//! inside its window, and only from the client address of its first use; a
-//! presentation from any other address is a replay. Any event not signed for
-//! method `*` is single-use there too.
+//! repository URL (`MatchPolicy::GitLenient`).
+//! [`Nip98ReplayGuard::admit_session`](crate::auth::replay_guard::Nip98ReplayGuard::admit_session)
+//! accepts such an event up to
+//! [`Nip98GuardConfig::session_max_uses`](crate::auth::replay_guard::Nip98GuardConfig::session_max_uses)
+//! times inside its window, and only from the client address of its first
+//! use; a presentation from any other address is a replay. Any event not
+//! signed for method `*` is single-use there too.
 //!
 //! # Tier limit
 //!
@@ -109,7 +149,7 @@ pub use super::replay_store::{ReplayError, ReplayScope};
 
 /// Default [`Nip98GuardConfig::max_entries`]: 65,536 live ids in all (a few
 /// tens of MB at most). On-time clients keep an id about 60 s, so this holds
-/// about 1,000 distinct NIP-98 requests a second before any eviction.
+/// about 1,000 distinct NIP-98 requests a second before new ids are refused.
 pub const DEFAULT_MAX_ENTRIES: usize = 65_536;
 
 /// Default [`Nip98GuardConfig::max_per_key`]: 1,024 live ids per signing key,
@@ -117,7 +157,7 @@ pub const DEFAULT_MAX_ENTRIES: usize = 65_536;
 pub const DEFAULT_MAX_PER_KEY: usize = 1_024;
 
 /// Default [`Nip98GuardConfig::max_per_address`]: 2,048 live ids per IPv4
-/// address or IPv6 /64 (two busy clients behind one address).
+/// address or IPv6 /64 (about 34 on-time requests a second).
 pub const DEFAULT_MAX_PER_ADDRESS: usize = 2_048;
 
 /// Default [`Nip98GuardConfig::max_per_network`]: 8,192 live ids per IPv4 /24
@@ -125,12 +165,19 @@ pub const DEFAULT_MAX_PER_ADDRESS: usize = 2_048;
 pub const DEFAULT_MAX_PER_NETWORK: usize = 8_192;
 
 /// Default [`Nip98GuardConfig::session_max_uses`]: a git `*` token may serve
-/// 32 requests (discovery, then the protocol's POST rounds).
+/// 32 requests (discovery, then the protocol's POST rounds; real git uses 2
+/// to 9).
 pub const DEFAULT_SESSION_MAX_USES: u32 = 32;
 
-/// Environment variable for [`Nip98GuardConfig::max_entries`]; the same name
-/// the predecessor used for its single capacity.
-pub const ENV_MAX_ENTRIES: &str = "SOLID_POD_NIP98_REPLAY_MAX_SIZE";
+/// The smallest global bound, as a multiple of
+/// [`Nip98GuardConfig::max_per_network`], that
+/// [`Nip98GuardConfig::from_env`] accepts: below it a few networks reach the
+/// bound and refuse everyone's new credentials. A smaller value is raised,
+/// with a warning.
+pub const MIN_NETWORKS_AT_BOUND: usize = 8;
+
+/// Environment variable for [`Nip98GuardConfig::max_entries`].
+pub const ENV_MAX_ENTRIES: &str = "SOLID_POD_NIP98_REPLAY_MAX_ENTRIES";
 /// Environment variable for [`Nip98GuardConfig::max_per_key`].
 pub const ENV_MAX_PER_KEY: &str = "SOLID_POD_NIP98_REPLAY_MAX_PER_KEY";
 /// Environment variable for [`Nip98GuardConfig::max_per_address`].
@@ -142,10 +189,112 @@ pub const ENV_SESSION_MAX_USES: &str = "SOLID_POD_NIP98_REPLAY_SESSION_MAX_USES"
 /// The predecessor's TTL variable. The guard derives how long to keep an id
 /// from the [`Nip98Window`], so this is ignored, with a warning when set.
 pub const ENV_LEGACY_TTL_SECS: &str = "SOLID_POD_NIP98_REPLAY_TTL_SECS";
+/// The predecessor's capacity variable, retired: it sized a store that
+/// refused when full, and reading it as the guard's global bound silently
+/// changed its meaning. It is ignored, with a warning when set; use
+/// [`ENV_MAX_ENTRIES`].
+pub const ENV_LEGACY_MAX_SIZE: &str = "SOLID_POD_NIP98_REPLAY_MAX_SIZE";
 
 /// Shortest interval between two warnings of the same kind (a partition
-/// full, or an eviction): under a flood each would otherwise log per request.
+/// full, or the global bound reached): under a flood each would otherwise log
+/// per request.
 pub const GUARD_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Where a request came from, as far as the guard's address and network
+/// partitions are concerned (see the [module documentation](self)).
+///
+/// `From<Option<IpAddr>>` maps `Some` to [`Self::Address`] and `None` to
+/// [`Self::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ClientOrigin {
+    /// The client's address, as the server trusts it: the socket peer, or the
+    /// last forwarded entry behind a configured trusted proxy. Never a
+    /// forwarding header from an untrusted peer.
+    Address(IpAddr),
+    /// No address is known. All such callers count as one address and one
+    /// network, with the normal caps.
+    Unknown,
+    /// The socket peer is a loopback or private address
+    /// ([`is_local_peer`]) and no trusted forwarded address is available:
+    /// usually a reverse proxy that the server was not told to trust. The
+    /// address and network partitions are not applied; the key partitions
+    /// and the global bound are.
+    UnforwardedPeer(IpAddr),
+}
+
+impl From<Option<IpAddr>> for ClientOrigin {
+    fn from(client: Option<IpAddr>) -> Self {
+        client.map_or(Self::Unknown, Self::Address)
+    }
+}
+
+impl From<IpAddr> for ClientOrigin {
+    fn from(client: IpAddr) -> Self {
+        Self::Address(client)
+    }
+}
+
+impl ClientOrigin {
+    /// The origin of a request whose socket peer is `peer` and whose trusted
+    /// forwarded address (only when the server trusts its proxy, and only the
+    /// entry that proxy wrote) is `forwarded`: the forwarded address when
+    /// there is one; otherwise the peer, as
+    /// [`Self::UnforwardedPeer`] when it is a loopback or private address.
+    ///
+    /// ```
+    /// use solid_pod_rs::auth::replay_guard::ClientOrigin;
+    ///
+    /// let proxy = "127.0.0.1".parse().unwrap();
+    /// let client = "203.0.113.7".parse().unwrap();
+    /// assert_eq!(ClientOrigin::from_peer(Some(proxy), Some(client)), ClientOrigin::Address(client));
+    /// assert_eq!(ClientOrigin::from_peer(Some(proxy), None), ClientOrigin::UnforwardedPeer(proxy));
+    /// assert_eq!(ClientOrigin::from_peer(Some(client), None), ClientOrigin::Address(client));
+    /// assert_eq!(ClientOrigin::from_peer(None, None), ClientOrigin::Unknown);
+    /// ```
+    #[must_use]
+    pub fn from_peer(peer: Option<IpAddr>, forwarded: Option<IpAddr>) -> Self {
+        match (forwarded, peer) {
+            (Some(f), _) => Self::Address(f),
+            (None, Some(p)) if is_local_peer(p) => Self::UnforwardedPeer(p),
+            (None, Some(p)) => Self::Address(p),
+            (None, None) => Self::Unknown,
+        }
+    }
+}
+
+/// `true` for an address that a public client cannot have as its own on the
+/// open internet, so a socket peer with it is a local process or a proxy:
+/// loopback, unspecified, IPv4 private (RFC 1918) and link-local, IPv6
+/// unique-local (`fc00::/7`) and link-local (`fe80::/10`). IPv4-mapped IPv6
+/// is judged as IPv4. Shared address space (`100.64.0.0/10`, CGNAT) is not
+/// included: there it is a subscriber's address.
+///
+/// ```
+/// use solid_pod_rs::auth::replay_guard::is_local_peer;
+///
+/// assert!(is_local_peer("127.0.0.1".parse().unwrap()));
+/// assert!(is_local_peer("10.1.2.3".parse().unwrap()));
+/// assert!(is_local_peer("::ffff:192.168.0.9".parse().unwrap()));
+/// assert!(is_local_peer("fd00::1".parse().unwrap()));
+/// assert!(!is_local_peer("203.0.113.7".parse().unwrap()));
+/// assert!(!is_local_peer("100.64.0.1".parse().unwrap()));
+/// ```
+#[must_use]
+pub fn is_local_peer(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => {
+            a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified()
+        }
+        IpAddr::V6(a) => {
+            let first = a.segments()[0];
+            a.is_loopback()
+                || a.is_unspecified()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
 
 /// Sizes and window of a [`Nip98ReplayGuard`].
 ///
@@ -165,7 +314,8 @@ pub const GUARD_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 pub struct Nip98GuardConfig {
     /// The verification window; ids are kept until their event leaves it.
     pub window: Nip98Window,
-    /// Hard bound on live ids in all ([`DEFAULT_MAX_ENTRIES`]).
+    /// Hard bound on live ids in all ([`DEFAULT_MAX_ENTRIES`]); at the bound
+    /// new ids are refused, never evicted.
     pub max_entries: usize,
     /// Live ids per signing key ([`DEFAULT_MAX_PER_KEY`]).
     pub max_per_key: usize,
@@ -193,7 +343,10 @@ impl Default for Nip98GuardConfig {
 impl Nip98GuardConfig {
     /// The defaults, overridden by [`Nip98Window::from_env`] and the
     /// `ENV_*` variables of this module. An unparseable or zero value is
-    /// ignored.
+    /// ignored. The two retired variables ([`ENV_LEGACY_TTL_SECS`],
+    /// [`ENV_LEGACY_MAX_SIZE`]) are ignored with a warning. A global bound
+    /// below [`MIN_NETWORKS_AT_BOUND`] × `max_per_network`, or below
+    /// `max_per_address`, is raised to that floor with a warning.
     #[must_use]
     pub fn from_env() -> Self {
         fn read<T: std::str::FromStr + PartialEq + Default>(name: &str, default: T) -> T {
@@ -210,15 +363,43 @@ impl Nip98GuardConfig {
                  verification window (SOLID_POD_NIP98_MAX_AGE_SECS / SOLID_POD_NIP98_MAX_FUTURE_SECS)"
             );
         }
+        if std::env::var_os(ENV_LEGACY_MAX_SIZE).is_some() {
+            tracing::warn!(
+                variable = ENV_LEGACY_MAX_SIZE,
+                replacement = ENV_MAX_ENTRIES,
+                "ignored: the NIP-98 replay guard's global bound is set by {ENV_MAX_ENTRIES}"
+            );
+        }
         let d = Self::default();
-        Self {
+        let mut cfg = Self {
             window: Nip98Window::from_env(),
             max_entries: read(ENV_MAX_ENTRIES, d.max_entries),
             max_per_key: read(ENV_MAX_PER_KEY, d.max_per_key),
             max_per_address: read(ENV_MAX_PER_ADDRESS, d.max_per_address),
             max_per_network: read(ENV_MAX_PER_NETWORK, d.max_per_network),
             session_max_uses: read(ENV_SESSION_MAX_USES, d.session_max_uses),
+        };
+        let floor = cfg.min_entries();
+        if cfg.max_entries < floor {
+            tracing::warn!(
+                variable = ENV_MAX_ENTRIES,
+                configured = cfg.max_entries,
+                raised_to = floor,
+                "NIP-98 replay guard: global bound below {MIN_NETWORKS_AT_BOUND} x the per-network \
+                 cap (or below the per-address cap); raised so a few networks cannot refuse \
+                 everyone's new credentials"
+            );
+            cfg.max_entries = floor;
         }
+        cfg
+    }
+
+    /// The smallest global bound [`Self::from_env`] accepts for these caps.
+    #[must_use]
+    pub fn min_entries(&self) -> usize {
+        self.max_per_network
+            .saturating_mul(MIN_NETWORKS_AT_BOUND)
+            .max(self.max_per_address)
     }
 
     fn normalised(mut self) -> Self {
@@ -232,9 +413,9 @@ impl Nip98GuardConfig {
 }
 
 /// Counters of a [`Nip98ReplayGuard`] since it was built
-/// ([`Nip98ReplayGuard::stats`]). Each refusal and eviction is also logged at
-/// `warn`, at most once per [`GUARD_WARNING_INTERVAL`] per kind, with keys
-/// shortened to 8 hex digits and addresses to their network.
+/// ([`Nip98ReplayGuard::stats`]). Each refusal is also logged at `warn`, at
+/// most once per [`GUARD_WARNING_INTERVAL`] per kind, with keys shortened to
+/// 8 hex digits and addresses to their network.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Nip98GuardStats {
@@ -250,11 +431,16 @@ pub struct Nip98GuardStats {
     pub address_refusals: u64,
     /// Refused because the client network's partition was full.
     pub network_refusals: u64,
-    /// Live ids evicted because the global bound was reached.
+    /// Refused because the global bound was reached.
+    pub global_refusals: u64,
+    /// Live ids evicted. Always 0: the guard never evicts a live id (kept so
+    /// that a monitor reading it can confirm that).
     pub evictions: u64,
 }
 
-/// An address bucket: `bits` is the address masked to `prefix` bits.
+/// An address bucket: `bits` is the address masked to `prefix` bits. The
+/// callers with no address share [`Bucket::UNADDRESSED`] (prefix 0, which no
+/// real address bucket has).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Bucket {
     v6: bool,
@@ -263,6 +449,12 @@ struct Bucket {
 }
 
 impl Bucket {
+    const UNADDRESSED: Self = Self {
+        v6: false,
+        prefix: 0,
+        bits: 0,
+    };
+
     fn of(ip: IpAddr, v4_prefix: u8, v6_prefix: u8) -> Self {
         match ip.to_canonical() {
             IpAddr::V4(a) => {
@@ -294,9 +486,11 @@ impl Bucket {
         Self::of(ip, 24, 48)
     }
 
-    /// The bucket written as a prefix (`192.0.2.0/24`).
+    /// The bucket written as a prefix (`192.0.2.0/24`), or `unaddressed`.
     fn label(self) -> String {
-        if self.v6 {
+        if self == Self::UNADDRESSED {
+            "unaddressed".into()
+        } else if self.v6 {
             format!("{}/{}", std::net::Ipv6Addr::from(self.bits), self.prefix)
         } else {
             // A v4 bucket holds a masked 32-bit address.
@@ -305,15 +499,16 @@ impl Bucket {
         }
     }
 
-    /// A network bucket, or the ids with no address, written for a log line:
-    /// safe to log, since it never names one host.
-    fn network_label(network: Option<Self>) -> String {
-        network.map_or_else(|| "unaddressed".into(), Self::label)
-    }
-
-    /// The network of `ip`, written for a log line.
-    fn masked(ip: Option<IpAddr>) -> String {
-        Self::network_label(ip.map(Self::network))
+    /// The network of `origin`, written for a log line: safe to log, since it
+    /// never names one host.
+    fn masked(origin: ClientOrigin) -> String {
+        match origin {
+            ClientOrigin::Address(ip) => Self::network(ip).label(),
+            ClientOrigin::UnforwardedPeer(ip) => {
+                format!("{} (unforwarded local peer)", Self::network(ip).label())
+            }
+            _ => Self::UNADDRESSED.label(),
+        }
     }
 }
 
@@ -336,8 +531,9 @@ type Expiry = (u64, u64);
 struct Entry {
     at: Expiry,
     key: Arc<str>,
+    /// `None` when the address and network partitions do not apply
+    /// ([`ClientOrigin::UnforwardedPeer`]).
     address: Option<Bucket>,
-    /// `None` is the network of ids that came with no address.
     network: Option<Bucket>,
     /// `Some(uses)` for an id admitted as a git session token.
     session_uses: Option<u32>,
@@ -360,7 +556,7 @@ enum Warning {
     Key,
     Address,
     Network,
-    Eviction,
+    Global,
 }
 
 #[derive(Debug, Default)]
@@ -369,13 +565,16 @@ struct State {
     order: BTreeMap<Expiry, String>,
     keys: HashMap<Arc<str>, Partition>,
     addresses: HashMap<Bucket, Partition>,
-    networks: HashMap<Option<Bucket>, Partition>,
-    /// `(live ids, network)` for every network with live ids, so the fullest
-    /// is the last element.
-    network_load: BTreeSet<(usize, Option<Bucket>)>,
+    networks: HashMap<Bucket, Partition>,
     seq: u64,
     stats: Nip98GuardStats,
     last_warning: [Option<Instant>; 4],
+    /// Logged once: a loopback or private peer reached the guard with no
+    /// trusted forwarded address.
+    warned_unforwarded: bool,
+    /// Logged once: an address partition filled for a loopback or private
+    /// address.
+    warned_local_full: bool,
 }
 
 impl State {
@@ -389,15 +588,6 @@ impl State {
         due
     }
 
-    fn set_load(&mut self, network: Option<Bucket>, before: usize, after: usize) {
-        if before > 0 {
-            self.network_load.remove(&(before, network));
-        }
-        if after > 0 {
-            self.network_load.insert((after, network));
-        }
-    }
-
     fn insert(&mut self, id: String, entry: Entry) {
         let at = entry.at;
         self.keys
@@ -408,41 +598,31 @@ impl State {
         if let Some(a) = entry.address {
             self.addresses.entry(a).or_default().live.insert(at);
         }
-        let net = self.networks.entry(entry.network).or_default();
-        let before = net.live.len();
-        net.live.insert(at);
-        let after = net.live.len();
-        self.set_load(entry.network, before, after);
+        if let Some(n) = entry.network {
+            self.networks.entry(n).or_default().live.insert(at);
+        }
         self.order.insert(at, id.clone());
         self.entries.insert(id, entry);
     }
 
     fn remove(&mut self, id: &str) -> Option<Entry> {
-        let entry = self.entries.remove(id)?;
-        let at = entry.at;
-        self.order.remove(&at);
-        if let Some(p) = self.keys.get_mut(&entry.key) {
-            p.live.remove(&at);
-            if p.live.is_empty() {
-                self.keys.remove(&entry.key);
-            }
-        }
-        if let Some(a) = entry.address {
-            if let Some(p) = self.addresses.get_mut(&a) {
-                p.live.remove(&at);
+        fn drop_from<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Partition>, k: &K, at: &Expiry) {
+            if let Some(p) = map.get_mut(k) {
+                p.live.remove(at);
                 if p.live.is_empty() {
-                    self.addresses.remove(&a);
+                    map.remove(k);
                 }
             }
         }
-        if let Some(p) = self.networks.get_mut(&entry.network) {
-            let before = p.live.len();
-            p.live.remove(&at);
-            let after = p.live.len();
-            if after == 0 {
-                self.networks.remove(&entry.network);
-            }
-            self.set_load(entry.network, before, after);
+        let entry = self.entries.remove(id)?;
+        let at = entry.at;
+        self.order.remove(&at);
+        drop_from(&mut self.keys, &entry.key, &at);
+        if let Some(a) = entry.address {
+            drop_from(&mut self.addresses, &a, &at);
+        }
+        if let Some(n) = entry.network {
+            drop_from(&mut self.networks, &n, &at);
         }
         Some(entry)
     }
@@ -461,15 +641,10 @@ impl State {
         removed
     }
 
-    /// Evict the id nearest expiry in the fullest network; returns its
-    /// remaining validity in seconds and its network.
-    fn evict_one(&mut self, now: u64) -> Option<(u64, Option<Bucket>)> {
-        let &(_, network) = self.network_load.last()?;
-        let at = *self.networks.get(&network)?.live.first()?;
-        let id = self.order.get(&at)?.clone();
-        let entry = self.remove(&id)?;
-        self.stats.evictions = self.stats.evictions.saturating_add(1);
-        Some((entry.at.0.saturating_sub(now), network))
+    /// Seconds until the oldest live id expires, so a global slot frees.
+    fn global_retry_after(&self, now: u64) -> Duration {
+        let first = self.order.first_key_value().map_or(now, |(e, _)| e.0);
+        Duration::from_secs(first.saturating_sub(now).saturating_add(1))
     }
 }
 
@@ -576,62 +751,111 @@ impl Nip98ReplayGuard {
         self.lock().purge(now)
     }
 
-    /// Record a verified event as used.
-    ///
-    /// `verified` must come from a NIP-98 verification at `now` (Unix
-    /// seconds) with [`Self::window`]; `client` is the address the server
-    /// trusts for the request (never a forwarding header from an untrusted
-    /// peer), or `None` when there is none.
+    /// Record a verified event as used; [`Self::admit_origin`] with
+    /// `ClientOrigin::from(client)`: `Some` is a trusted client address,
+    /// `None` counts as the one shared unaddressed client (capped like any
+    /// address).
     ///
     /// # Errors
     ///
-    /// * [`ReplayError::Replayed`]: the id was already used inside its
-    ///   window. A replay takes no slot.
-    /// * [`ReplayError::RateLimited`]: the signing key's, address's or
-    ///   network's partition is full; nothing was recorded.
+    /// As [`Self::admit_origin`].
     pub fn admit(
         &self,
         verified: &Nip98Verified,
         client: Option<IpAddr>,
         now: u64,
     ) -> Result<(), ReplayError> {
-        self.admit_inner(verified, client, now, false)
+        self.admit_inner(verified, client.into(), now, false)
     }
 
-    /// [`Self::admit`] for the git bridge, where one event signed for method
-    /// `*` serves the several requests of one git operation: such an event
-    /// may be presented up to [`Nip98GuardConfig::session_max_uses`] times
-    /// inside its window, and only from the address of its first use (or, when
-    /// that use had no address, only with no address). An event signed for
-    /// any other method is single-use, as with [`Self::admit`].
+    /// Record a verified event as used.
+    ///
+    /// `verified` must come from a NIP-98 verification at `now` (Unix
+    /// seconds) with [`Self::window`]; `origin` says where the request came
+    /// from ([`ClientOrigin`]).
     ///
     /// # Errors
     ///
-    /// As [`Self::admit`]; a re-use from another address, or past the limit,
-    /// is [`ReplayError::Replayed`].
+    /// * [`ReplayError::Replayed`]: the id was already used inside its
+    ///   window. A replay takes no slot.
+    /// * [`ReplayError::RateLimited`]: the signing key's, address's or
+    ///   network's partition is full, or the global bound is reached (scope
+    ///   [`ReplayScope::Global`]); nothing was recorded and nothing evicted.
+    pub fn admit_origin(
+        &self,
+        verified: &Nip98Verified,
+        origin: ClientOrigin,
+        now: u64,
+    ) -> Result<(), ReplayError> {
+        self.admit_inner(verified, origin, now, false)
+    }
+
+    /// [`Self::admit`] for the git bridge; [`Self::admit_session_origin`]
+    /// with `ClientOrigin::from(client)`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::admit_session_origin`].
     pub fn admit_session(
         &self,
         verified: &Nip98Verified,
         client: Option<IpAddr>,
         now: u64,
     ) -> Result<(), ReplayError> {
-        self.admit_inner(verified, client, now, verified.method == "*")
+        self.admit_inner(verified, client.into(), now, verified.method == "*")
+    }
+
+    /// [`Self::admit_origin`] for the git bridge, where one event signed for
+    /// method `*` serves the several requests of one git operation: such an
+    /// event may be presented up to [`Nip98GuardConfig::session_max_uses`]
+    /// times inside its window, and only from the address of its first use
+    /// (an IPv4 address or IPv6 /64; the unaddressed callers count as one
+    /// address, and so do the unforwarded local peers). An event signed for
+    /// any other method is single-use.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::admit_origin`]; a re-use from another origin, or past the
+    /// limit, is [`ReplayError::Replayed`].
+    pub fn admit_session_origin(
+        &self,
+        verified: &Nip98Verified,
+        origin: ClientOrigin,
+        now: u64,
+    ) -> Result<(), ReplayError> {
+        self.admit_inner(verified, origin, now, verified.method == "*")
     }
 
     fn admit_inner(
         &self,
         verified: &Nip98Verified,
-        client: Option<IpAddr>,
+        origin: ClientOrigin,
         now: u64,
         session: bool,
     ) -> Result<(), ReplayError> {
         let cfg = self.config;
-        let address = client.map(Bucket::address);
-        let network = client.map(Bucket::network);
+        let (address, network) = match origin {
+            ClientOrigin::Address(ip) => (Some(Bucket::address(ip)), Some(Bucket::network(ip))),
+            ClientOrigin::UnforwardedPeer(_) => (None, None),
+            _ => (Some(Bucket::UNADDRESSED), Some(Bucket::UNADDRESSED)),
+        };
         let mut guard = self.lock();
         // Borrow the fields separately (an entry and the counters together).
         let s = &mut *guard;
         s.purge(now);
+
+        if let ClientOrigin::UnforwardedPeer(peer) = origin {
+            if !s.warned_unforwarded {
+                s.warned_unforwarded = true;
+                tracing::warn!(
+                    peer = %peer,
+                    "NIP-98 replay guard: requests arrive from a loopback or private peer with no \
+                     trusted forwarded address, so per-address and per-network limits are not \
+                     applied to them. Behind a reverse proxy, set --trust-proxy (JSS_TRUST_PROXY) \
+                     and have the proxy write X-Forwarded-For"
+                );
+            }
+        }
 
         if let Some(e) = s.entries.get_mut(&verified.event_id) {
             let remaining = Duration::from_secs(e.at.0.saturating_sub(now).saturating_add(1));
@@ -653,16 +877,25 @@ impl Nip98ReplayGuard {
             address.and_then(|a| full_partition(s.addresses.get(&a), cfg.max_per_address))
         {
             Some((ReplayScope::Address, p.retry_after(now), Warning::Address))
+        } else if let Some(p) =
+            network.and_then(|n| full_partition(s.networks.get(&n), cfg.max_per_network))
+        {
+            Some((ReplayScope::Network, p.retry_after(now), Warning::Network))
+        } else if s.entries.len() >= cfg.max_entries {
+            Some((
+                ReplayScope::Global,
+                s.global_retry_after(now),
+                Warning::Global,
+            ))
         } else {
-            network
-                .and_then(|n| full_partition(s.networks.get(&Some(n)), cfg.max_per_network))
-                .map(|p| (ReplayScope::Network, p.retry_after(now), Warning::Network))
+            None
         };
         if let Some((scope, retry_after, kind)) = refusal {
-            let counter = match scope {
-                ReplayScope::Key => &mut s.stats.key_refusals,
-                ReplayScope::Address => &mut s.stats.address_refusals,
-                _ => &mut s.stats.network_refusals,
+            let counter = match kind {
+                Warning::Key => &mut s.stats.key_refusals,
+                Warning::Address => &mut s.stats.address_refusals,
+                Warning::Network => &mut s.stats.network_refusals,
+                Warning::Global => &mut s.stats.global_refusals,
             };
             *counter = counter.saturating_add(1);
             let total = *counter;
@@ -670,27 +903,26 @@ impl Nip98ReplayGuard {
                 tracing::warn!(
                     scope = scope.as_str(),
                     key = %short_key(&key),
-                    network = %Bucket::masked(client),
+                    network = %Bucket::masked(origin),
                     retry_after_secs = retry_after.as_secs(),
                     refusals_total = total,
-                    "NIP-98 replay guard: partition full; refusing this partition's new credentials with 429"
+                    "NIP-98 replay guard: partition full; refusing this partition's new credentials \
+                     with 429 (nothing is evicted)"
                 );
             }
-            return Err(ReplayError::RateLimited { scope, retry_after });
-        }
-
-        if s.entries.len() >= cfg.max_entries {
-            if let Some((remaining_secs, evicted_network)) = s.evict_one(now) {
-                if s.warn_due(Warning::Eviction) {
+            if let (Warning::Address, ClientOrigin::Address(ip)) = (kind, origin) {
+                if is_local_peer(ip) && !s.warned_local_full {
+                    s.warned_local_full = true;
                     tracing::warn!(
-                        capacity = cfg.max_entries,
-                        evicted_network = %Bucket::network_label(evicted_network),
-                        replayable_for_secs = remaining_secs,
-                        evictions_total = s.stats.evictions,
-                        "NIP-98 replay guard: global bound reached; evicted the live id nearest expiry in the fullest network"
+                        network = %Bucket::masked(origin),
+                        "NIP-98 replay guard: the address partition of a loopback or private \
+                         address is full. If this is a reverse proxy, every client behind it \
+                         shares that partition: set --trust-proxy (JSS_TRUST_PROXY) and have the \
+                         proxy write X-Forwarded-For"
                     );
                 }
             }
+            return Err(ReplayError::RateLimited { scope, retry_after });
         }
 
         let valid_until = cfg.window.valid_until(verified.created_at).max(now);
@@ -843,12 +1075,10 @@ mod tests {
     }
 
     #[test]
-    fn the_global_bound_evicts_nearest_expiry_in_the_fullest_network() {
+    fn the_global_bound_refuses_and_never_evicts() {
         let g = Nip98ReplayGuard::new(cfg(4, 100, 100, 100));
-        // Honest: one id from 198.51.100.0/24, the oldest of all.
         g.admit(&verified("honest", "h", 90, "GET"), ip("198.51.100.7"), 90)
             .unwrap();
-        // Flood: three ids from 192.0.2.0/24.
         for (i, t) in [(1, 95), (2, 96), (3, 97)] {
             g.admit(
                 &verified(&format!("f{i}"), &format!("k{i}"), t, "GET"),
@@ -857,24 +1087,125 @@ mod tests {
             )
             .unwrap();
         }
-        // Full: the next id evicts f1 (nearest expiry in the fullest network),
-        // never the honest id, though the honest id is nearer expiry.
-        g.admit(&verified("f4", "k4", 98, "GET"), ip("192.0.2.1"), 98)
-            .unwrap();
-        assert_eq!(g.len(), 4);
-        assert_eq!(g.stats().evictions, 1);
+        match g.admit(&verified("f4", "k4", 98, "GET"), ip("203.0.113.1"), 98) {
+            Err(ReplayError::RateLimited { scope, retry_after }) => {
+                assert_eq!(scope, ReplayScope::Global);
+                // The oldest id (valid until 150) frees at 151.
+                assert_eq!(retry_after, Duration::from_secs(53));
+            }
+            other => panic!("expected a global refusal, got {other:?}"),
+        }
+        let s = g.stats();
+        assert_eq!((s.live_entries, s.evictions, s.global_refusals), (4, 0, 1));
+        // Every admitted id is still a replay, from anywhere.
         assert!(matches!(
-            g.admit(&verified("honest", "h", 90, "GET"), ip("198.51.100.7"), 98),
+            g.admit(&verified("honest", "h", 90, "GET"), ip("192.0.2.200"), 98),
             Err(ReplayError::Replayed { .. })
         ));
-        // The evicted flooder id is the one that became re-presentable.
-        assert!(g
-            .admit(&verified("f1", "k1", 95, "GET"), ip("192.0.2.1"), 98)
-            .is_ok());
+        // Once the oldest id expires, a new one fits.
+        g.admit(&verified("f5", "k5", 151, "GET"), ip("203.0.113.1"), 151)
+            .unwrap();
     }
 
     #[test]
-    fn expired_ids_are_dropped_before_anything_is_evicted() {
+    fn unaddressed_callers_share_one_capped_address() {
+        let g = Nip98ReplayGuard::new(cfg(100, 100, 2, 100));
+        g.admit(&verified("1", "a", 100, "GET"), None, 100).unwrap();
+        g.admit(&verified("2", "b", 100, "GET"), None, 100).unwrap();
+        assert!(matches!(
+            g.admit(&verified("3", "c", 100, "GET"), None, 100),
+            Err(ReplayError::RateLimited {
+                scope: ReplayScope::Address,
+                ..
+            })
+        ));
+        // An addressed client is unaffected.
+        g.admit(&verified("4", "d", 100, "GET"), ip("192.0.2.1"), 100)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_unforwarded_local_peer_gets_key_partitions_and_the_global_bound_only() {
+        let g = Nip98ReplayGuard::new(cfg(6, 2, 1, 1));
+        let proxy = ClientOrigin::UnforwardedPeer("127.0.0.1".parse().unwrap());
+        for i in 0..4 {
+            g.admit_origin(
+                &verified(&i.to_string(), &format!("k{i}"), 100, "GET"),
+                proxy,
+                100,
+            )
+            .unwrap();
+        }
+        // The key partition still applies.
+        g.admit_origin(&verified("k0b", "k0", 100, "GET"), proxy, 100)
+            .unwrap();
+        assert!(matches!(
+            g.admit_origin(&verified("k0c", "k0", 100, "GET"), proxy, 100),
+            Err(ReplayError::RateLimited {
+                scope: ReplayScope::Key,
+                ..
+            })
+        ));
+        // And the global bound.
+        g.admit_origin(&verified("5", "k5", 100, "GET"), proxy, 100)
+            .unwrap();
+        assert!(matches!(
+            g.admit_origin(&verified("6", "k6", 100, "GET"), proxy, 100),
+            Err(ReplayError::RateLimited {
+                scope: ReplayScope::Global,
+                ..
+            })
+        ));
+        // The same peer as a trusted address would have been capped at 1.
+        let h = Nip98ReplayGuard::new(cfg(6, 2, 1, 1));
+        h.admit(&verified("1", "a", 100, "GET"), ip("127.0.0.1"), 100)
+            .unwrap();
+        assert!(h
+            .admit(&verified("2", "b", 100, "GET"), ip("127.0.0.1"), 100)
+            .is_err());
+    }
+
+    #[test]
+    fn origins_follow_the_forwarded_address_then_the_peer() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let pubip: IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(
+            ClientOrigin::from_peer(Some(lo), Some(pubip)),
+            ClientOrigin::Address(pubip)
+        );
+        assert_eq!(
+            ClientOrigin::from_peer(Some(lo), None),
+            ClientOrigin::UnforwardedPeer(lo)
+        );
+        assert_eq!(
+            ClientOrigin::from_peer(Some(pubip), None),
+            ClientOrigin::Address(pubip)
+        );
+        assert_eq!(ClientOrigin::from_peer(None, None), ClientOrigin::Unknown);
+        for local in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.0.1",
+            "::1",
+            "fd12::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(is_local_peer(local.parse().unwrap()), "{local}");
+        }
+        for public in [
+            "203.0.113.7",
+            "100.64.0.1",
+            "2001:db8::1",
+            "::ffff:203.0.113.7",
+        ] {
+            assert!(!is_local_peer(public.parse().unwrap()), "{public}");
+        }
+    }
+
+    #[test]
+    fn expired_ids_are_dropped_before_the_bound_refuses() {
         let g = Nip98ReplayGuard::new(cfg(1, 10, 10, 10));
         g.admit(&verified("old", "a", 100, "GET"), None, 100)
             .unwrap();
@@ -919,9 +1250,12 @@ mod tests {
 
     #[test]
     fn masked_addresses_never_name_a_host() {
-        assert_eq!(Bucket::masked(ip("203.0.113.77")), "203.0.113.0/24");
-        assert_eq!(Bucket::masked(ip("2001:db8:1:2:3::9")), "2001:db8:1::/48");
-        assert_eq!(Bucket::masked(None), "unaddressed");
+        assert_eq!(Bucket::masked(ip("203.0.113.77").into()), "203.0.113.0/24");
+        assert_eq!(
+            Bucket::masked(ip("2001:db8:1:2:3::9").into()),
+            "2001:db8:1::/48"
+        );
+        assert_eq!(Bucket::masked(ClientOrigin::Unknown), "unaddressed");
         assert_eq!(short_key(&"ab".repeat(32)), "abababab…");
     }
 }

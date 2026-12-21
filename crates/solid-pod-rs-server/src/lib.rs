@@ -213,8 +213,9 @@ pub(crate) static NIP98_GUARD: std::sync::LazyLock<Nip98ReplayGuard> =
 
 /// A NIP-98 credential that verified but was not admitted because its
 /// partition of the replay guard (its signing key, or the client's address or
-/// network) is full. Answered `429 Too Many Requests` with `Retry-After`;
-/// other keys and addresses are unaffected (SP-NIP98-REPLAY-FILL).
+/// network) is full, or the guard holds its global bound (scope `global`;
+/// nothing is evicted). Answered `429 Too Many Requests` with `Retry-After`
+/// (SP-NIP98-REPLAY-FILL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nip98Throttled {
     /// Which partition was full.
@@ -1214,7 +1215,7 @@ pub(crate) async fn extract_pubkey_with_body(
         &url,
         req.method().as_str(),
         body,
-        scheme::client_ip(req),
+        scheme::nip98_origin(req),
         now,
     )
 }
@@ -1241,9 +1242,10 @@ pub(crate) fn nip98_verify_and_record(
     url: &str,
     method: &str,
     body: Option<&[u8]>,
-    client: Option<std::net::IpAddr>,
+    client: impl Into<solid_pod_rs::auth::replay_guard::ClientOrigin>,
     now: u64,
 ) -> Result<Option<String>, Nip98Throttled> {
+    let client = client.into();
     let Ok(verified) = nip98::verify_at_with_window(
         header,
         url,
@@ -1255,7 +1257,8 @@ pub(crate) fn nip98_verify_and_record(
     ) else {
         return Ok(None);
     };
-    nip98_admission(guard.admit(&verified, client, now)).map(|ok| ok.then_some(verified.pubkey))
+    nip98_admission(guard.admit_origin(&verified, client, now))
+        .map(|ok| ok.then_some(verified.pubkey))
 }
 
 /// Map a guard's answer: admitted is `Ok(true)`, a replay (or any refusal that
@@ -2223,7 +2226,7 @@ fn append_vary(rsp: &mut HttpResponse, field: &str) {
 /// Validate operator-supplied path prefixes for
 /// [`AppState::active_content_paths`].
 ///
-/// Each prefix is made canonical ([`canonical_pod_path`]: percent-decoded once,
+/// Each prefix is made canonical (`canonical_pod_path`: percent-decoded once,
 /// empty segments collapsed, leading `/`) and given a trailing `/`, so it
 /// matches whole segments only (`/app/` never matches `/apple/`). A prefix
 /// that is empty, relative, has a `.` or `..` segment, a backslash or NUL, or
@@ -6637,7 +6640,7 @@ async fn handle_git(
     // full replay-guard partition is 429 (SP-NIP98-REPLAY-FILL).
     let agent = match BasicNostrExtractor::new()
         .with_replay_guard(NIP98_GUARD.clone())
-        .authorise_from(&git_req, scheme::client_ip(&req))
+        .authorise_from(&git_req, scheme::nip98_origin(&req))
     {
         Ok(pk) => Some(format!("did:nostr:{pk}")),
         Err(GitAuthRefusal::RateLimited { scope, retry_after }) => {
@@ -7106,7 +7109,7 @@ async fn handle_forge(
     // is Anonymous and the service's guards decide, fail-closed. (A pod
     // session, when present, would be injected as a `Pod` agent instead.)
     // A verified NIP-98 event whose replay-guard partition is full is 429.
-    let agent = match service.resolve_agent_from(&forge_req, scheme::client_ip(&req)) {
+    let agent = match service.resolve_agent_from(&forge_req, scheme::nip98_origin(&req)) {
         Ok(agent) => agent,
         Err(e) => {
             return match nip98_admission(Err(e)) {

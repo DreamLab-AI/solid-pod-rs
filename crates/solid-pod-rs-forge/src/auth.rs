@@ -18,9 +18,7 @@
 //! that as [`ReplayError::RateLimited`] so the server can answer `429`
 //! (SP-NIP98-REPLAY-FILL).
 
-use std::net::IpAddr;
-
-use solid_pod_rs::auth::replay_guard::Nip98ReplayGuard;
+use solid_pod_rs::auth::replay_guard::{ClientOrigin, Nip98ReplayGuard};
 use solid_pod_rs::auth::replay_store::ReplayError;
 use solid_pod_rs::auth::{nip98, replay::ReplayStore};
 use solid_pod_rs::did_nostr_types::is_valid_hex_pubkey;
@@ -35,8 +33,9 @@ const _: () = solid_pod_rs::auth::nip98::assert_schnorr_verification_enabled();
 ///
 /// `token_key` is the forge instance HMAC key; `client` is the address the
 /// embedding server trusts for the request (the socket peer, or the last
-/// forwarded entry behind a configured trusted proxy), `None` when it has
-/// none; `now` is the current Unix time (injected for deterministic testing).
+/// forwarded entry behind a configured trusted proxy), as an
+/// `Option<IpAddr>` (`None`: one shared, capped unaddressed client) or a
+/// [`ClientOrigin`]; `now` is the current Unix time (injected for deterministic testing).
 /// NIP-98 is verified with the guard's window, and the event id is recorded
 /// only once the whole event verified.
 ///
@@ -49,9 +48,10 @@ pub fn resolve_agent_guarded(
     req: &ForgeRequest,
     token_key: &[u8],
     guard: &Nip98ReplayGuard,
-    client: Option<IpAddr>,
+    client: impl Into<ClientOrigin>,
     now: u64,
 ) -> Result<ForgeAgent, ReplayError> {
+    let client = client.into();
     let Some(authz) = req.header("authorization") else {
         return Ok(ForgeAgent::Anonymous);
     };
@@ -84,7 +84,7 @@ pub fn resolve_agent_guarded(
             guard.window(),
         ) {
             if is_valid_hex_pubkey(&v.pubkey) {
-                match guard.admit(&v, client, now) {
+                match guard.admit_origin(&v, client, now) {
                     Ok(()) => {
                         return Ok(ForgeAgent::Nostr {
                             pubkey_hex: v.pubkey,
@@ -173,7 +173,8 @@ mod tests {
         guard: &Nip98ReplayGuard,
         now: u64,
     ) -> ForgeAgent {
-        resolve_agent_guarded(req, token_key, guard, None, now).expect("no partition is full")
+        resolve_agent_guarded(req, token_key, guard, ClientOrigin::Unknown, now)
+            .expect("no partition is full")
     }
 
     const KEY: &[u8] = b"forge-instance-hmac-key-0123456789";
@@ -337,7 +338,7 @@ mod tests {
         let mut cfg = Nip98GuardConfig::default();
         cfg.max_per_address = 3;
         let guard = Nip98ReplayGuard::new(cfg);
-        let flooder: Option<IpAddr> = Some("192.0.2.1".parse().unwrap());
+        let flooder: Option<std::net::IpAddr> = Some("192.0.2.1".parse().unwrap());
         let signed = |i: u8| {
             let tok = nip98::mint(
                 "https://pod.example/forge/x",
@@ -361,7 +362,7 @@ mod tests {
                 ..
             })
         ));
-        let honest: Option<IpAddr> = Some("198.51.100.7".parse().unwrap());
+        let honest: Option<std::net::IpAddr> = Some("198.51.100.7".parse().unwrap());
         assert!(matches!(
             resolve_agent_guarded(&signed(9), KEY, &guard, honest, t),
             Ok(ForgeAgent::Nostr { .. })

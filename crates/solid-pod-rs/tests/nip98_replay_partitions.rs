@@ -4,7 +4,9 @@
 //! the lockout pending a decision. The design was chosen on 2026-12-21 by the
 //! coordinating agent of the estate audit, applying the owner's general
 //! instruction of that day ("keep pushing on, follow your own
-//! recommendations"); see ADR-2002, note of 2026-12-21 (w24-solid-pod).
+//! recommendations"); see ADR-2002, notes of 2026-12-21 (w24-solid-pod, and
+//! w28-solid-pod after the independent review: the global bound now refuses
+//! and never evicts).
 //!
 //! Each test drives the sequence the server, the forge and the git bridge
 //! run: `nip98::verify_at_with_window` with the guard's window, then
@@ -133,12 +135,14 @@ fn after_a_fresh_key_flood_from_one_address_refuses_only_that_address() {
     ));
 }
 
-/// AFTER, many addresses, signed events: fresh keys from many addresses push
-/// the guard past its global bound; ids are evicted from the fullest
-/// network, and the honest key, holding live ids, still logs in and its ids
-/// stay single-use.
+/// AFTER, many addresses, signed events: fresh keys from many addresses
+/// bring the guard to its global bound; past it every new id is refused 429
+/// (scope `global`) and nothing is evicted, so the honest key's admitted
+/// event stays single-use. While the flood holds the bound the honest key's
+/// NEW credential is refused too: that is who pays under the never-evict
+/// rule (first-time and idle users, in availability).
 #[test]
-fn after_a_many_address_flood_the_honest_key_still_logs_in_and_stays_single_use() {
+fn after_a_many_address_flood_the_bound_refuses_and_the_honest_id_stays_single_use() {
     let mut cfg = Nip98GuardConfig::default();
     cfg.max_entries = 32;
     cfg.max_per_address = 8;
@@ -150,7 +154,7 @@ fn after_a_many_address_flood_the_honest_key_still_logs_in_and_stays_single_use(
 
     // Six networks of two addresses, eight fresh keys each: 96 events.
     let mut n = 0;
-    let mut throttled = 0;
+    let mut global = 0;
     for net in 1..=6 {
         for host in 1..=2 {
             let client = ip(&format!("192.0.{net}.{host}"));
@@ -158,23 +162,30 @@ fn after_a_many_address_flood_the_honest_key_still_logs_in_and_stays_single_use(
                 n += 1;
                 match login(&guard, &signed(n, NOW), client) {
                     Ok(_) => {}
-                    Err(ReplayError::RateLimited { .. }) => throttled += 1,
+                    Err(ReplayError::RateLimited {
+                        scope: ReplayScope::Global,
+                        ..
+                    }) => global += 1,
                     Err(e) => panic!("unexpected {e:?}"),
                 }
             }
         }
     }
-    assert_eq!(throttled, 0, "no attacker partition was over its share");
     let stats = guard.stats();
     assert_eq!(stats.live_entries, 32, "memory stays at the global bound");
-    assert!(stats.evictions >= 64, "{stats:?}");
+    assert_eq!(global, 96 - 31);
+    assert_eq!(stats.evictions, 0);
 
-    // The honest key logs in again, and its first event is still a replay:
-    // every eviction came from a fuller (flooding) network.
-    login(&guard, &signed(9_999, NOW - 1), honest).expect("honest login");
     assert!(matches!(
-        login(&guard, &first, honest),
+        login(&guard, &first, ip("203.0.113.9")),
         Err(ReplayError::Replayed { .. })
+    ));
+    assert!(matches!(
+        login(&guard, &signed(9_999, NOW - 1), honest),
+        Err(ReplayError::RateLimited {
+            scope: ReplayScope::Global,
+            ..
+        })
     ));
 }
 
@@ -238,7 +249,7 @@ fn at_the_shipped_sizes_one_address_or_one_network_cannot_reach_other_users() {
         stats.live_entries,
         DEFAULT_MAX_PER_ADDRESS + DEFAULT_MAX_PER_NETWORK
     );
-    assert_eq!(stats.evictions, 0, "far below the global bound");
+    assert_eq!(stats.global_refusals, 0, "far below the global bound");
     // An honest key elsewhere is unaffected.
     guard
         .admit(&record(u64::MAX, &key(1), NOW), ip("198.51.100.7"), NOW)
@@ -246,11 +257,10 @@ fn at_the_shipped_sizes_one_address_or_one_network_cannot_reach_other_users() {
 }
 
 /// The shipped sizes, many networks (verified-event records): 40 /24s at
-/// their share exceed the 65,536 global bound. Evictions take flooding ids
-/// only; the honest client's live ids are never evicted and it is never
-/// refused.
+/// their share exceed the 65,536 global bound. Past it new ids are refused
+/// and nothing is evicted: every honest id stays a replay.
 #[test]
-fn at_the_shipped_sizes_a_many_network_flood_evicts_only_flooding_ids() {
+fn at_the_shipped_sizes_a_many_network_flood_is_refused_and_evicts_nothing() {
     let guard = Nip98ReplayGuard::default();
     assert_eq!(guard.config().max_entries, DEFAULT_MAX_ENTRIES);
     let honest = ip("198.51.100.7");
@@ -271,7 +281,8 @@ fn at_the_shipped_sizes_a_many_network_flood_evicts_only_flooding_ids() {
     }
     let stats = guard.stats();
     assert_eq!(stats.live_entries, DEFAULT_MAX_ENTRIES);
-    assert!(stats.evictions > 0);
+    assert_eq!(stats.evictions, 0);
+    assert!(stats.global_refusals > 0);
     for i in 0..5 {
         assert!(
             matches!(
@@ -281,18 +292,14 @@ fn at_the_shipped_sizes_a_many_network_flood_evicts_only_flooding_ids() {
             "honest id {i} was evicted"
         );
     }
-    guard
-        .admit(&record(u64::MAX - 100, &key(1), NOW), honest, NOW)
-        .expect("the honest key is never refused for the global bound");
 }
 
-/// The remaining exposure, stated as a test: a flood spread over more
-/// networks than `max_entries / h`, each holding fewer ids than the honest
-/// client's network (h), makes the honest network the fullest, so an honest
-/// id nearest expiry is evicted and could be replayed for the rest of its
-/// window. The honest client is still not refused.
+/// A thinly spread flood (more networks than `max_entries / h`, each holding
+/// fewer ids than the honest network) made the honest network the fullest
+/// and, under the withdrawn eviction rule, got an honest id evicted. Under
+/// the never-evict rule it only reaches the bound.
 #[test]
-fn the_remaining_exposure_a_thinly_spread_flood_can_evict_an_honest_id() {
+fn a_thinly_spread_flood_cannot_evict_an_honest_id() {
     let mut cfg = Nip98GuardConfig::default();
     cfg.max_entries = 16;
     let guard = Nip98ReplayGuard::new(cfg);
@@ -302,22 +309,18 @@ fn the_remaining_exposure_a_thinly_spread_flood_can_evict_an_honest_id() {
             .admit(&record(1_000 + i, &key(1), NOW - 20 + i), honest, NOW)
             .unwrap();
     }
-    // 12 networks, one id each, fill the bound; the 13th forces an eviction.
     for net in 1..=13u64 {
-        guard
-            .admit(
-                &record(net, &format!("{net:064x}"), NOW),
-                ip(&format!("192.0.{net}.1")),
-                NOW,
-            )
-            .unwrap();
+        let _ = guard.admit(
+            &record(net, &format!("{net:064x}"), NOW),
+            ip(&format!("192.0.{net}.1")),
+            NOW,
+        );
     }
-    assert_eq!(guard.stats().evictions, 1);
-    // The honest id nearest expiry (created NOW-20, valid 40 s more) was taken
-    // and is now re-presentable: the stated exposure.
+    assert_eq!(guard.stats().evictions, 0);
+    assert_eq!(guard.stats().global_refusals, 1);
     assert!(guard
         .admit(&record(1_000, &key(1), NOW - 20), honest, NOW)
-        .is_ok());
+        .is_err());
 }
 
 /// The arithmetic for the report: events a second needed to affect another
@@ -336,12 +339,9 @@ fn rates_needed_to_affect_another_user_before_and_after() {
     // One /24 (needs four addresses at their share) affects only that /24.
     assert_eq!((DEFAULT_MAX_PER_NETWORK as u64).div_ceil(longest), 68);
     // The global bound needs 542 a second across at least 32 addresses in at
-    // least 8 networks, and then evicts from the fullest network; no
-    // request is refused for it.
+    // least 8 networks; it then refuses new credentials (everyone's) while
+    // the flood lasts, and never evicts a live id.
     assert_eq!((DEFAULT_MAX_ENTRIES as u64).div_ceil(longest), 542);
     assert_eq!(DEFAULT_MAX_ENTRIES / DEFAULT_MAX_PER_ADDRESS, 32);
     assert_eq!(DEFAULT_MAX_ENTRIES / DEFAULT_MAX_PER_NETWORK, 8);
-    // To evict an honest id from a network holding 10 live ids, the flood
-    // must span at least 6,554 networks.
-    assert_eq!((DEFAULT_MAX_ENTRIES as u64).div_ceil(10), 6_554);
 }

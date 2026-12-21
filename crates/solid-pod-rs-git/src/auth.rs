@@ -20,13 +20,12 @@
 //! explicit guard ([`BasicNostrExtractor::with_replay_guard`]) every
 //! extractor in the process shares one guard built from the environment.
 
-use std::net::IpAddr;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use solid_pod_rs::auth::replay_guard::Nip98ReplayGuard;
+use solid_pod_rs::auth::replay_guard::{ClientOrigin, Nip98ReplayGuard};
 use solid_pod_rs::auth::replay_store::{ReplayError, ReplayScope};
 use thiserror::Error;
 
@@ -140,6 +139,8 @@ impl BasicNostrExtractor {
     /// the embedding server trusts for it (the socket peer, or the last
     /// forwarded entry behind a configured trusted proxy), so the replay
     /// guard can partition by address and bind a git session token to it.
+    /// `client` is an `Option<IpAddr>` (`None`: one shared, capped
+    /// unaddressed client) or a [`ClientOrigin`].
     ///
     /// # Errors
     ///
@@ -148,7 +149,7 @@ impl BasicNostrExtractor {
     pub fn authorise_from(
         &self,
         req: &GitRequest,
-        client: Option<IpAddr>,
+        client: impl Into<ClientOrigin>,
     ) -> Result<String, GitAuthRefusal> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -165,9 +166,10 @@ impl BasicNostrExtractor {
     pub fn authorise_at(
         &self,
         req: &GitRequest,
-        client: Option<IpAddr>,
+        client: impl Into<ClientOrigin>,
         now: u64,
     ) -> Result<String, GitAuthRefusal> {
+        let client = client.into();
         // Pull the Authorization header (case-insensitive match).
         let auth_header = req
             .headers
@@ -221,7 +223,7 @@ impl BasicNostrExtractor {
         }
 
         // Only now, with the whole event verified, is its id recorded.
-        match guard.admit_session(&verified, client, now) {
+        match guard.admit_session_origin(&verified, client, now) {
             Ok(()) => Ok(verified.pubkey),
             Err(ReplayError::RateLimited { scope, retry_after }) => {
                 Err(GitAuthRefusal::RateLimited { scope, retry_after })
@@ -266,10 +268,11 @@ impl GitAuth for BasicNostrExtractor {
     /// replay guard partitions by key only, and a full partition is reported
     /// as [`AuthError::Verification`].
     async fn authorise(&self, req: &GitRequest) -> Result<String, AuthError> {
-        self.authorise_from(req, None).map_err(|e| match e {
-            GitAuthRefusal::Auth(a) => a,
-            other => AuthError::Verification(other.to_string()),
-        })
+        self.authorise_from(req, ClientOrigin::Unknown)
+            .map_err(|e| match e {
+                GitAuthRefusal::Auth(a) => a,
+                other => AuthError::Verification(other.to_string()),
+            })
     }
 }
 

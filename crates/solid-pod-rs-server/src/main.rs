@@ -607,6 +607,26 @@ async fn main() -> anyhow::Result<()> {
         .collect();
     if state.trust_proxy {
         info!("trusting X-Forwarded-Proto / cf-visitor for the request scheme");
+    } else {
+        #[cfg(feature = "tls")]
+        let listener_tls = cli.ssl_key.is_some() && cli.ssl_cert.is_some();
+        #[cfg(not(feature = "tls"))]
+        let listener_tls = false;
+        if let Some(reason) = solid_pod_rs_server::scheme::proxy_suspected(
+            state.public_base_url.as_deref(),
+            listener_tls,
+            &host,
+        ) {
+            tracing::warn!(
+                reason,
+                "a reverse proxy appears to be in front of this server ({reason}) but \
+                 --trust-proxy (JSS_TRUST_PROXY) is off: every client then arrives from the \
+                 proxy's address. NIP-98 replay accounting treats a loopback or private peer \
+                 with no trusted forwarded address as one shared client without per-address \
+                 limits, and other per-address limits (WebRTC, notifications) count all \
+                 clients as one. Set --trust-proxy and have the proxy write X-Forwarded-For."
+            );
+        }
     }
 
     // Row 60: did:nostr to WebID cross-identity for NIP-98 callers. Local

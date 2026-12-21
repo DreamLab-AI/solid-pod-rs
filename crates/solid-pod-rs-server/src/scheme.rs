@@ -153,6 +153,100 @@ pub fn client_ip(req: &HttpRequest) -> Option<std::net::IpAddr> {
     client_ip_with(req, trust)
 }
 
+/// Where a NIP-98 request came from, for the replay guard's address and
+/// network partitions (`solid_pod_rs::auth::replay_guard::ClientOrigin`).
+///
+/// With `trust_proxy` on and a forwarded address present, that address (as
+/// [`client_ip_with`]). Otherwise the socket peer; when the peer is a loopback
+/// or private address (`replay_guard::is_local_peer`) it is an
+/// `UnforwardedPeer`: almost always a reverse proxy the server was not told to
+/// trust, or one that sends no `X-Forwarded-For`. Every client behind it would
+/// otherwise share one 2,048-id address partition (about 34 on-time requests a
+/// second in all, and 17 future-dated events a second would lock everyone
+/// out), so the guard applies only its key partitions and global bound to it:
+/// no worse than the single store it replaced (about 82 a second).
+///
+/// ```
+/// use actix_web::test::TestRequest;
+/// use solid_pod_rs::auth::replay_guard::ClientOrigin;
+/// use solid_pod_rs_server::scheme::nip98_origin_with;
+///
+/// let req = TestRequest::get()
+///     .peer_addr("127.0.0.1:4000".parse().unwrap())
+///     .insert_header(("x-forwarded-for", "203.0.113.7"))
+///     .to_http_request();
+/// assert_eq!(nip98_origin_with(&req, true), ClientOrigin::Address("203.0.113.7".parse().unwrap()));
+/// assert_eq!(nip98_origin_with(&req, false), ClientOrigin::UnforwardedPeer("127.0.0.1".parse().unwrap()));
+/// ```
+pub fn nip98_origin_with(
+    req: &HttpRequest,
+    trust_proxy: bool,
+) -> solid_pod_rs::auth::replay_guard::ClientOrigin {
+    let peer = req.peer_addr().map(|a| a.ip());
+    let forwarded = if trust_proxy {
+        nearest_forwarded_ip(req)
+    } else {
+        None
+    };
+    solid_pod_rs::auth::replay_guard::ClientOrigin::from_peer(peer, forwarded)
+}
+
+/// [`nip98_origin_with`] using the server's configured trusted-proxy flag.
+pub fn nip98_origin(req: &HttpRequest) -> solid_pod_rs::auth::replay_guard::ClientOrigin {
+    let trust = req
+        .app_data::<web::Data<AppState>>()
+        .map(|s| s.trust_proxy)
+        .unwrap_or(false);
+    nip98_origin_with(req, trust)
+}
+
+/// Why the start-up configuration suggests a reverse proxy in front of this
+/// server, or `None`. Used to warn when `--trust-proxy` is off, because then
+/// every client behind the proxy shares the proxy's address.
+///
+/// The heuristic, in order: the public base URL is `https` but this listener
+/// serves plain HTTP (TLS is terminated in front of it); or the listener is
+/// bound to a loopback or private address (`localhost`, `127.0.0.1`, `::1`,
+/// RFC 1918, IPv6 unique-local), so only a local process (in practice a
+/// proxy) can reach it. A listener on `0.0.0.0` or `::` is not a sign either
+/// way.
+///
+/// ```
+/// use solid_pod_rs_server::scheme::proxy_suspected;
+///
+/// assert!(proxy_suspected(Some("https://pod.example"), false, "0.0.0.0").is_some());
+/// assert!(proxy_suspected(None, false, "127.0.0.1").is_some());
+/// assert!(proxy_suspected(Some("https://pod.example"), true, "0.0.0.0").is_none());
+/// assert!(proxy_suspected(None, false, "0.0.0.0").is_none());
+/// ```
+#[must_use]
+pub fn proxy_suspected(
+    public_base_url: Option<&str>,
+    listener_tls: bool,
+    bind_host: &str,
+) -> Option<&'static str> {
+    if !listener_tls
+        && public_base_url.is_some_and(|u| {
+            u.get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        })
+    {
+        return Some("the public base URL is https but this listener serves plain HTTP");
+    }
+    let host = bind_host.trim_start_matches('[').trim_end_matches(']');
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+            !ip.is_unspecified()
+                && match ip.to_canonical() {
+                    std::net::IpAddr::V4(a) => a.is_loopback() || a.is_private(),
+                    std::net::IpAddr::V6(a) => {
+                        a.is_loopback() || (a.segments()[0] & 0xfe00) == 0xfc00
+                    }
+                }
+        });
+    local.then_some("the listener is bound to a loopback or private address")
+}
+
 /// The address the nearest proxy recorded (see [`client_ip_with`]), or `None`
 /// when no forwarding header is present or its last entry is not an address.
 fn nearest_forwarded_ip(req: &HttpRequest) -> Option<std::net::IpAddr> {
