@@ -103,6 +103,9 @@ API changes, which the pre-release line permits but which a caret requirement su
   `authorise_at`; `GitAuth::authorise` keeps its signature and now records each event in a process-wide guard (a
   full partition is `AuthError::Verification`). `solid-pod-rs-server` (library): additions `Nip98Throttled`
   (`ResponseError`, `429`) and `scheme::client_ip`.
+- `solid-pod-rs-idp`: additions `MAX_REGISTERED_CLIENTS`, `UNUSED_REGISTRATION_TTL`, `REGISTRATION_IDLE_TTL` and
+  `ClientStore::registered_len`; a dynamically registered client now lapses (a behaviour change for an embedder that
+  registers a client and leaves it unused for an hour, or idle for 30 days).
 - `solid-pod-rs-nostr`: `Relay::store()` is no longer public. `solid-pod-rs-idp`: `DiscoveryDocument` loses
   `introspection_endpoint`, `revocation_endpoint` and `end_session_endpoint`; additions `ClientStore::with_ssrf_policy`,
   `CLIENT_FAILURE_CACHE_TTL`, `MAX_CLIENT_DOCUMENT_BYTES` and `MAX_CLIENT_CACHE_ENTRIES`, and `RegError` derives
@@ -136,6 +139,10 @@ API changes, which the pre-release line permits but which a caret requirement su
   `crates/solid-pod-rs/tests/nip98_replay_partitions.rs` (replacing the pinned
   `nip98_replay_owner_decision_pinned.rs`), `nip98_conformance_corpus.rs` (the forum's 17-vector corpus, vendored),
   and unit tests in each crate.
+- **IdP: dynamic client registration is bounded.** `register_client` held every registration for ever; a store now
+  holds at most 4,096, drops a never-used registration after an hour and a used one after 30 days idle, and, when
+  full, drops lapsed ones, then the oldest never-used one, then the least recently used, so a flood of registrations
+  displaces only itself. Boot-time clients (`ClientStore::insert`) are never dropped.
 
 - **Behaviour change: `account delete` finds every pod an account owns, however it was created
   (SP-ACCOUNT-DELETE-MISSES-ADMIN-PODS).** Before, it found only pods `POST /.pods` made (`<root>/<name>/`), so a pod

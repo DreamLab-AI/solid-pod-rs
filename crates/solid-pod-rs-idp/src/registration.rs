@@ -25,6 +25,15 @@
 //! holds at most [`MAX_CLIENT_CACHE_ENTRIES`] documents, and a failed fetch
 //! is remembered for [`CLIENT_FAILURE_CACHE_TTL`] so that a URL that fails
 //! cannot be used to make the server fetch it on every request.
+//!
+//! Dynamically registered (opaque) clients ([`register_client`]) are bounded
+//! the same way: at most [`MAX_REGISTERED_CLIENTS`], a registration never
+//! used in a lookup lapses after [`UNUSED_REGISTRATION_TTL`] and a used one
+//! after [`REGISTRATION_IDLE_TTL`] without use, and a full store drops lapsed
+//! registrations first, then the oldest never-used one, then the least
+//! recently used. So a flood of registrations, which are never used, displaces
+//! its own entries before any client that is in use. Clients inserted with
+//! [`ClientStore::insert`] (boot-time configuration) are never dropped.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -58,6 +67,17 @@ pub const MAX_CLIENT_DOCUMENT_BYTES: usize = 256 * 1024;
 /// first, then the oldest, so many distinct URLs cannot grow it without
 /// bound.
 pub const MAX_CLIENT_CACHE_ENTRIES: usize = 1024;
+
+/// Most dynamically registered (opaque) clients a [`ClientStore`] holds.
+pub const MAX_REGISTERED_CLIENTS: usize = 4096;
+
+/// A dynamically registered client that no lookup has used lapses after this
+/// (one hour): a real client registers and then authorises within minutes.
+pub const UNUSED_REGISTRATION_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// A dynamically registered client lapses after this long (30 days) without
+/// a lookup.
+pub const REGISTRATION_IDLE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Timeout for one Client Identifier Document fetch.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -185,11 +205,43 @@ impl Default for ClientStore {
 
 #[derive(Default)]
 struct ClientStoreInner {
-    /// Explicitly-registered clients (opaque id path).
-    registered: HashMap<String, ClientDocument>,
+    /// Registered clients (opaque id path): boot-time ones and, at most
+    /// [`MAX_REGISTERED_CLIENTS`], dynamic ones.
+    registered: HashMap<String, Registered>,
     /// Fetched Client Identifier Documents and remembered failures, keyed by
     /// URL; at most [`MAX_CLIENT_CACHE_ENTRIES`].
     cache: HashMap<String, CacheEntry>,
+}
+
+/// One registered (opaque) client.
+struct Registered {
+    doc: ClientDocument,
+    /// `None` for a boot-time client ([`ClientStore::insert`]), which never
+    /// lapses; otherwise when it was registered and last looked up.
+    dynamic: Option<Usage>,
+}
+
+#[derive(Clone, Copy)]
+struct Usage {
+    registered_at: Instant,
+    last_used: Option<Instant>,
+}
+
+impl Usage {
+    fn live(&self, now: Instant) -> bool {
+        match self.last_used {
+            None => now.saturating_duration_since(self.registered_at) < UNUSED_REGISTRATION_TTL,
+            Some(t) => now.saturating_duration_since(t) < REGISTRATION_IDLE_TTL,
+        }
+    }
+
+    /// Eviction order when full: never-used before used, then oldest first.
+    fn eviction_key(&self) -> (bool, Instant) {
+        match self.last_used {
+            None => (false, self.registered_at),
+            Some(t) => (true, t),
+        }
+    }
 }
 
 /// One cached Client Identifier Document lookup.
@@ -215,6 +267,57 @@ impl CacheEntry {
 }
 
 impl ClientStoreInner {
+    /// Hold a dynamically registered client within
+    /// [`MAX_REGISTERED_CLIENTS`]: lapsed registrations are dropped first,
+    /// then the oldest never-used one, then the least recently used.
+    fn register(&mut self, doc: ClientDocument, now: Instant) {
+        self.registered
+            .retain(|_, r| r.dynamic.is_none_or(|u| u.live(now)));
+        let dynamic = self
+            .registered
+            .values()
+            .filter(|r| r.dynamic.is_some())
+            .count();
+        if dynamic >= MAX_REGISTERED_CLIENTS && !self.registered.contains_key(&doc.client_id) {
+            if let Some(victim) = self
+                .registered
+                .iter()
+                .filter_map(|(k, r)| r.dynamic.map(|u| (u.eviction_key(), k)))
+                .min()
+                .map(|(_, k)| k.clone())
+            {
+                self.registered.remove(&victim);
+            }
+        }
+        self.registered.insert(
+            doc.client_id.clone(),
+            Registered {
+                doc,
+                dynamic: Some(Usage {
+                    registered_at: now,
+                    last_used: None,
+                }),
+            },
+        );
+    }
+
+    /// The registered client `client_id`, marking a dynamic one used; a
+    /// lapsed one is dropped and not returned.
+    fn use_registered(&mut self, client_id: &str, now: Instant) -> Option<ClientDocument> {
+        let entry = self.registered.get_mut(client_id)?;
+        match entry.dynamic.as_mut() {
+            None => Some(entry.doc.clone()),
+            Some(u) if u.live(now) => {
+                u.last_used = Some(now);
+                Some(entry.doc.clone())
+            }
+            Some(_) => {
+                self.registered.remove(client_id);
+                None
+            }
+        }
+    }
+
     /// Cache `outcome` for `url` within [`MAX_CLIENT_CACHE_ENTRIES`]: expired
     /// entries are dropped, then the oldest if the cache is still full.
     fn remember(&mut self, url: &str, outcome: Result<ClientDocument, RegError>, now: Instant) {
@@ -285,10 +388,29 @@ impl ClientStore {
         self
     }
 
-    /// Explicitly insert a registered client (test / boot-time).
+    /// Explicitly insert a registered client (test / boot-time). Such a
+    /// client is never dropped by the [`MAX_REGISTERED_CLIENTS`] bound.
     pub fn insert(&self, client: ClientDocument) {
         let mut inner = self.inner.write();
-        inner.registered.insert(client.client_id.clone(), client);
+        inner.registered.insert(
+            client.client_id.clone(),
+            Registered {
+                doc: client,
+                dynamic: None,
+            },
+        );
+    }
+
+    /// Hold a dynamically registered client (see [`register_client`]),
+    /// within [`MAX_REGISTERED_CLIENTS`].
+    fn insert_registered(&self, client: ClientDocument) {
+        self.inner.write().register(client, Instant::now());
+    }
+
+    /// How many registered (opaque) clients are held, boot-time and dynamic.
+    #[must_use]
+    pub fn registered_len(&self) -> usize {
+        self.inner.read().registered.len()
     }
 
     /// Look up a client by id. If the id is a URL and not locally
@@ -296,7 +418,7 @@ impl ClientStore {
     /// Document.
     pub async fn find(&self, client_id: &str) -> Result<Option<ClientDocument>, RegError> {
         // Registered (opaque) client hit.
-        if let Some(doc) = self.inner.read().registered.get(client_id).cloned() {
+        if let Some(doc) = self.inner.write().use_registered(client_id, Instant::now()) {
             return Ok(Some(doc));
         }
 
@@ -517,7 +639,7 @@ pub async fn register_client(
         scope: req.scope.or_else(|| Some("openid webid".into())),
         client_id_document_url: None,
     };
-    store.insert(doc.clone());
+    store.insert_registered(doc.clone());
     Ok(doc)
 }
 
@@ -578,6 +700,78 @@ async fn read_capped(mut resp: reqwest::Response) -> Result<Vec<u8>, RegError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flood of registrations stays within the bound and displaces its own
+    /// never-used entries, not a client in use or a boot-time one.
+    #[test]
+    fn dynamic_registrations_are_bounded_and_a_flood_displaces_only_itself() {
+        let mut inner = ClientStoreInner::default();
+        let t0 = Instant::now();
+        inner.registered.insert(
+            "boot".into(),
+            Registered {
+                doc: doc("boot"),
+                dynamic: None,
+            },
+        );
+        inner.register(doc("in-use"), t0);
+        assert!(inner.use_registered("in-use", t0).is_some());
+        for i in 0..(MAX_REGISTERED_CLIENTS * 2) {
+            inner.register(
+                doc(&format!("flood-{i}")),
+                t0 + Duration::from_millis(i as u64),
+            );
+        }
+        let dynamic = inner
+            .registered
+            .values()
+            .filter(|r| r.dynamic.is_some())
+            .count();
+        assert_eq!(dynamic, MAX_REGISTERED_CLIENTS);
+        assert!(inner.registered.contains_key("boot"));
+        assert!(inner.registered.contains_key("in-use"));
+        assert!(
+            !inner.registered.contains_key("flood-0"),
+            "oldest unused went first"
+        );
+        assert!(inner
+            .registered
+            .contains_key(&format!("flood-{}", MAX_REGISTERED_CLIENTS * 2 - 1)));
+    }
+
+    /// Lapsed registrations are dropped and no longer found.
+    #[test]
+    fn unused_and_idle_registrations_lapse() {
+        let mut inner = ClientStoreInner::default();
+        let t0 = Instant::now();
+        inner.register(doc("never-used"), t0);
+        inner.register(doc("used"), t0);
+        assert!(inner.use_registered("used", t0).is_some());
+        let later = t0 + UNUSED_REGISTRATION_TTL;
+        assert!(inner.use_registered("never-used", later).is_none());
+        assert!(!inner.registered.contains_key("never-used"));
+        assert!(inner.use_registered("used", later).is_some());
+        let idle = later + REGISTRATION_IDLE_TTL;
+        assert!(inner.use_registered("used", idle).is_none());
+    }
+
+    #[tokio::test]
+    async fn register_client_goes_through_the_bound() {
+        let store = ClientStore::new();
+        let req = RegistrationRequest {
+            redirect_uris: vec!["https://app.example/cb".into()],
+            ..RegistrationRequest::default()
+        };
+        let a = register_client(&store, req).await.unwrap();
+        assert_eq!(store.registered_len(), 1);
+        assert!(store.inner.read().registered[&a.client_id]
+            .dynamic
+            .is_some());
+        assert_eq!(
+            store.find(&a.client_id).await.unwrap().unwrap().client_id,
+            a.client_id
+        );
+    }
 
     #[test]
     fn the_pinned_cid_client_uses_no_proxy() {
