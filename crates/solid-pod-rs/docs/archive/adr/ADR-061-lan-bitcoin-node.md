@@ -1,4 +1,4 @@
-# ADR-061: LAN Bitcoin node (192.168.2.27) as the anchoring + Lightning substrate
+# ADR-061: LAN Bitcoin node as the anchoring + Lightning substrate
 
 **Status**: Accepted (design); cutover **blocked on the acceptance checklist below** — the node was unreachable from the mesh at design time (2026-08-25: no ping, no open service ports from either agentbox or its host)
 **Date**: 2026-08-25
@@ -21,12 +21,12 @@ Three ecosystem threads need a Bitcoin node and today settle for less:
    the pathway box were decommissioned) — the node identity survives; it needs
    a host.
 3. **Infrastructure succession.** VM 107 `bitcoin (chain-only)` was destroyed in
-   the compute consolidation. The new node at **192.168.2.27** (trusted server
+   the compute consolidation. The new LAN node (trusted server
    segment) is its successor.
 
 ## Decision
 
-192.168.2.27 is the mesh's Bitcoin substrate, expected to expose:
+The LAN node is the mesh's Bitcoin substrate, expected to expose:
 
 | Service | API | Consumer | Suggested port |
 |---|---|---|---|
@@ -43,10 +43,10 @@ own electrs, and its own REST port. Consumers select by URL:
 
 ```
 # Mainnet (real money — Lightning + cheap anchoring tests)
-JSS_PAY_MEMPOOL_URL=http://192.168.2.27:3000
+JSS_PAY_MEMPOOL_URL=http://<lan-node>:3000
 
 # Testnet4 (development + CI)
-JSS_PAY_MEMPOOL_URL=http://192.168.2.27:3001
+JSS_PAY_MEMPOOL_URL=http://<lan-node>:3001
 
 # Core-Lightning connects to the mainnet bitcoind for the NWC rail
 ```
@@ -69,20 +69,20 @@ env var is not needed — the URL itself selects the network.
 ## Acceptance checklist (gates the cutover — run when .27 is reachable)
 
 1. **Both networks synced:**
-   - `curl http://192.168.2.27:3000/api/blocks/tip/height` returns the current
+   - `curl http://<lan-node>:3000/api/blocks/tip/height` returns the current
      mainnet tip (within 1 block of a public explorer).
-   - `curl http://192.168.2.27:3001/api/blocks/tip/height` returns the current
+   - `curl http://<lan-node>:3001/api/blocks/tip/height` returns the current
      testnet4 tip.
 2. The four contract endpoints above respond with mempool.space-compatible
    schemas on both ports (the crate's fixture tests document the exact shapes).
 3. A full anchor round-trip on **testnet4** against the LAN URL:
-   `_prov/anchor` → txid → confirmed lookup, with `JSS_PAY_MEMPOOL_URL=http://192.168.2.27:3001`
+   `_prov/anchor` → txid → confirmed lookup, with `JSS_PAY_MEMPOOL_URL=http://<lan-node>:3001`
    in a staging pod. Then a cheap mainnet test (balance lookup only, no spend)
    against `:3000`.
 4. Firewall: REST port reachable from the agentbox/pod segment; bitcoind RPC
    and P2P **not** reachable from it.
 5. Update: agentbox `.env` (+ compose env passthrough), this ADR's Status →
-   "cut over", `env-vars.md` LAN note, and a `192.168.2.27` row in
+   "cut over", `env-vars.md` LAN note, and a `<lan-node>` row in
    dreamlab-cumbria `infrastructure/compute/README.md`.
 6. (Phase 3, separate) Core-Lightning restored from the preserved `hsm_secret`
    with NWC reachable via the mesh relay — tracked by PRD-015 C10, not this ADR.

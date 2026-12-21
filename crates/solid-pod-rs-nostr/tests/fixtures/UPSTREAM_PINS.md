@@ -104,21 +104,21 @@ Per ADR-082 D2. Each fixture file in this directory derives vectors from an upst
 - Vectors: 27 (18 basic encodings + 4 leading-zero + 2 case-insensitive + 3 negative)
 
 ### did-doc-conformance (DreamLab-internal)
-- Source: `/home/devuser/workspace/project/docs/adr/ADR-074-cross-system-did-nostr-canonicalisation.md` D2 (DID Document canonical shape)
+- Source: VisionClaw `docs/adr/ADR-074-cross-system-did-nostr-canonicalisation.md` D2 (DID Document canonical shape)
 - Pinned commit: in-tree (this monorepo)
 - Last refresh: 2026-05-07
 - Refresh policy: on ADR-074 amendment
 - Vectors: 7 (2 positive Tier-3/Tier-1 + 5 negative for each major D-rule violation: stale-suite-2022, stale-suite-2025, missing-context, uppercase-id, mismatched-controller)
 
 ### is-envelope-v1 (DreamLab-internal)
-- Source: `/home/devuser/workspace/project/docs/adr/ADR-075-is-envelope-message-contract.md` D1+D3 (envelope schema, per-kind body shapes)
+- Source: VisionClaw `docs/adr/ADR-075-is-envelope-message-contract.md` D1+D3 (envelope schema, per-kind body shapes)
 - Pinned commit: in-tree
 - Last refresh: 2026-05-07
 - Refresh policy: on ADR-075 amendment
 - Vectors: 11 (8 positive — one per envelope kind + delegation-mirrored + 3 negative — missing-from, unknown-kind, version-mismatch)
 
 ### mesh-federation (DreamLab-internal)
-- Source: `/home/devuser/workspace/project/docs/adr/ADR-073-private-nostr-relay-mesh-topology.md` D2/D6/D9 + ADR-074 D9 (kind-30033 mesh service-list)
+- Source: VisionClaw `docs/adr/ADR-073-private-nostr-relay-mesh-topology.md` D2/D6/D9 + ADR-074 D9 (kind-30033 mesh service-list)
 - Pinned commit: in-tree
 - Last refresh: 2026-05-07
 - Refresh policy: on ADR-073 or ADR-074 D9 amendment

@@ -20,7 +20,7 @@ lineage: "Distils archived ADR-061 (LAN Bitcoin node substrate — non-goals: no
 ## Context
 
 Block-trail anchoring needs a mempool.space-style REST backend for UTXO lookup
-and tx broadcast. A sovereign LAN node (192.168.2.27) is intended but was
+and tx broadcast. A sovereign LAN node is intended but was
 unreachable at design time. The obvious convenience — an ordered LAN→public
 fallback so anchoring "just works" — would let a broken LAN node hide behind a
 public explorer and silently reintroduce the third-party dependency the LAN node

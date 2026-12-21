@@ -240,7 +240,7 @@ the pod lane still refuses push (ER-28).
    and the main pod resource routes still do not consume the OIDC verifier.
    See the refreshed compatibility matrix and ADR-2003's 2026-11-01 extension.
 
-6. **LAN Bitcoin node cutover unverified (legacy ADR-061).** `192.168.2.27` was
+6. **LAN Bitcoin node cutover unverified (legacy ADR-061).** The node was
    unreachable at design time (2026-08-25); the shipped default stays public
    `mempool.space/testnet4`. The LAN URL is deployment config, gated on the
    acceptance checklist, not a crate default.

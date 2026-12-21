@@ -4,7 +4,7 @@
 // `new Parser({ baseIRI })` from n3.js (^1.26.0) with no format option.
 //
 // Usage: node gen.mjs <path-to-n3-module-dir> > expected.json
-//   e.g. node gen.mjs /home/devuser/workspace/.tmp/jss221/plugins/node_modules/n3
+//   e.g. node gen.mjs <plugins checkout>/node_modules/n3
 //
 // Each entry is either { error } (JSS threw) or { triples, restricted };
 // `restricted` is true when the document used quoted graphs or variables,
