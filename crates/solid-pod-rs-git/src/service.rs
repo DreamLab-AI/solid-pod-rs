@@ -357,7 +357,11 @@ impl GitHttpService {
                 .auth
                 .as_ref()
                 .ok_or_else(|| GitError::Unauthorised("no auth provider configured".into()))?;
-            match auth.authorise(&req).await {
+            // The service is given no client address; `GitAuth::authorise`
+            // is the trait's only entry point (deprecated for that reason).
+            #[allow(deprecated)]
+            let outcome = auth.authorise(&req).await;
+            match outcome {
                 Ok(id) => remote_user = id,
                 Err(AuthError::Missing) => {
                     return Err(GitError::Unauthorised("missing Authorization".into()));

@@ -188,6 +188,13 @@ pub const DEFAULT_MAX_PER_ADDRESS: usize = 2_048;
 /// or IPv6 /48.
 pub const DEFAULT_MAX_PER_NETWORK: usize = 8_192;
 
+/// Default [`Nip98GuardConfig::max_unaddressed`]: 10,000 live ids shared by
+/// every caller with no address ([`ClientOrigin::Unknown`]: the library
+/// entry points that are given none). That is the capacity of the store this
+/// guard replaced, so those callers keep its availability: about 82
+/// future-dated events a second before anything is refused (164 on time).
+pub const DEFAULT_MAX_UNADDRESSED: usize = 10_000;
+
 /// Default [`Nip98GuardConfig::session_max_uses`]: a git `*` token may serve
 /// 32 requests (discovery, then the protocol's POST rounds; real git uses 2
 /// to 9).
@@ -209,6 +216,8 @@ pub const ENV_MAX_PER_KEY: &str = "SOLID_POD_NIP98_REPLAY_MAX_PER_KEY";
 pub const ENV_MAX_PER_ADDRESS: &str = "SOLID_POD_NIP98_REPLAY_MAX_PER_ADDRESS";
 /// Environment variable for [`Nip98GuardConfig::max_per_network`].
 pub const ENV_MAX_PER_NETWORK: &str = "SOLID_POD_NIP98_REPLAY_MAX_PER_NETWORK";
+/// Environment variable for [`Nip98GuardConfig::max_unaddressed`].
+pub const ENV_MAX_UNADDRESSED: &str = "SOLID_POD_NIP98_REPLAY_MAX_UNADDRESSED";
 /// Environment variable for [`Nip98GuardConfig::refuse_before_start`]:
 /// `false` (or `0`, `off`, `no`) turns it off; default on.
 pub const ENV_REFUSE_BEFORE_START: &str = "SOLID_POD_NIP98_REPLAY_REFUSE_BEFORE_START";
@@ -241,7 +250,8 @@ pub enum ClientOrigin {
     /// forwarding header from an untrusted peer.
     Address(IpAddr),
     /// No address is known. All such callers count as one address and one
-    /// network, with the normal caps.
+    /// network, capped together at [`Nip98GuardConfig::max_unaddressed`]
+    /// (10,000 by default, the original store's capacity).
     Unknown,
     /// The socket peer is a proxy named by the operator
     /// ([`PeerPolicy::with_proxy`]), or a loopback or private address
@@ -484,6 +494,11 @@ pub struct Nip98GuardConfig {
     pub max_per_address: usize,
     /// Live ids per IPv4 /24 or IPv6 /48 ([`DEFAULT_MAX_PER_NETWORK`]).
     pub max_per_network: usize,
+    /// Live ids shared by every caller with no address
+    /// ([`DEFAULT_MAX_UNADDRESSED`]): they count as one address and one
+    /// network with this cap instead of the per-address and per-network
+    /// caps. Non-evicting, like every partition.
+    pub max_unaddressed: usize,
     /// Uses of one git `*` session token ([`DEFAULT_SESSION_MAX_USES`]).
     pub session_max_uses: u32,
     /// For one window after the guard starts, refuse events dated more than
@@ -503,6 +518,7 @@ impl Default for Nip98GuardConfig {
             max_per_key: DEFAULT_MAX_PER_KEY,
             max_per_address: DEFAULT_MAX_PER_ADDRESS,
             max_per_network: DEFAULT_MAX_PER_NETWORK,
+            max_unaddressed: DEFAULT_MAX_UNADDRESSED,
             session_max_uses: DEFAULT_SESSION_MAX_USES,
             refuse_before_start: true,
         }
@@ -536,6 +552,8 @@ fn warn_once(flag: &std::sync::atomic::AtomicBool) -> bool {
 static WARNED_NETWORK_LOWERED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static WARNED_ADDRESS_LOWERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WARNED_UNADDRESSED_LOWERED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static WARNED_CEILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -618,6 +636,17 @@ impl Nip98GuardConfig {
             }
             self.max_per_address = self.max_per_network;
         }
+        if self.max_unaddressed > self.max_entries {
+            if warn_once(&WARNED_UNADDRESSED_LOWERED) {
+                tracing::warn!(
+                    variable = ENV_MAX_UNADDRESSED,
+                    configured = self.max_unaddressed,
+                    lowered_to = self.max_entries,
+                    "NIP-98 replay guard: unaddressed cap lowered to the global bound"
+                );
+            }
+            self.max_unaddressed = self.max_entries;
+        }
         self
     }
 
@@ -652,6 +681,7 @@ impl Nip98GuardConfig {
             max_per_key: read(ENV_MAX_PER_KEY, d.max_per_key),
             max_per_address: read(ENV_MAX_PER_ADDRESS, d.max_per_address),
             max_per_network: read(ENV_MAX_PER_NETWORK, d.max_per_network),
+            max_unaddressed: read(ENV_MAX_UNADDRESSED, d.max_unaddressed),
             session_max_uses: read(ENV_SESSION_MAX_USES, d.session_max_uses),
             refuse_before_start: std::env::var(ENV_REFUSE_BEFORE_START)
                 .ok()
@@ -669,6 +699,7 @@ impl Nip98GuardConfig {
         self.max_per_key = self.max_per_key.max(1);
         self.max_per_address = self.max_per_address.max(1);
         self.max_per_network = self.max_per_network.max(1);
+        self.max_unaddressed = self.max_unaddressed.max(1);
         self.session_max_uses = self.session_max_uses.max(1);
         self
     }
@@ -1281,14 +1312,19 @@ impl Nip98ReplayGuard {
         }
 
         let key: Arc<str> = Arc::from(verified.pubkey.as_str());
+        let (address_cap, network_cap) = if address == Some(Bucket::UNADDRESSED) {
+            (cfg.max_unaddressed, cfg.max_unaddressed)
+        } else {
+            (cfg.max_per_address, cfg.max_per_network)
+        };
         let refusal = if let Some(p) = full_partition(s.keys.get(&key), cfg.max_per_key) {
             Some((ReplayScope::Key, p.retry_after(now), Warning::Key))
         } else if let Some(p) =
-            address.and_then(|a| full_partition(s.addresses.get(&a), cfg.max_per_address))
+            address.and_then(|a| full_partition(s.addresses.get(&a), address_cap))
         {
             Some((ReplayScope::Address, p.retry_after(now), Warning::Address))
         } else if let Some(p) =
-            network.and_then(|n| full_partition(s.networks.get(&n), cfg.max_per_network))
+            network.and_then(|n| full_partition(s.networks.get(&n), network_cap))
         {
             Some((ReplayScope::Network, p.retry_after(now), Warning::Network))
         } else if s.entries.len() >= cfg.max_entries {
@@ -1523,7 +1559,9 @@ mod tests {
 
     #[test]
     fn unaddressed_callers_share_one_capped_address() {
-        let g = Nip98ReplayGuard::new(cfg(100, 100, 2, 100));
+        let mut c = cfg(100, 100, 100, 100);
+        c.max_unaddressed = 2;
+        let g = Nip98ReplayGuard::new(c);
         g.admit(&verified("1", "a", 100, "GET"), None, 100).unwrap();
         g.admit(&verified("2", "b", 100, "GET"), None, 100).unwrap();
         assert!(matches!(
@@ -1683,8 +1721,10 @@ mod tests {
             .unwrap();
         assert_eq!(g.stats().restart_refusals, 1);
 
-        let mut off = Nip98GuardConfig::default();
-        off.refuse_before_start = false;
+        let off = Nip98GuardConfig {
+            refuse_before_start: false,
+            ..Nip98GuardConfig::default()
+        };
         let h = Nip98ReplayGuard::with_start(off, start);
         h.admit(&verified("old", "k", start - 30, "GET"), None, start + 5)
             .unwrap();

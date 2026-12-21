@@ -423,10 +423,19 @@ impl ForgeService {
     /// session; this helper is for the token/NIP-98 schemes.
     ///
     /// Knows no client address, so the replay guard counts every such caller
-    /// as one address and one network with the normal caps (a flood is
-    /// refused, never evicting anyone's id), and a full partition resolves to
-    /// [`ForgeAgent::Anonymous`]. An embedding server should call
-    /// [`Self::resolve_agent_from`] instead.
+    /// as one shared client, capped at
+    /// [`Nip98GuardConfig::max_unaddressed`](solid_pod_rs::auth::replay_guard::Nip98GuardConfig::max_unaddressed)
+    /// (10,000 live ids by default, the capacity of the store this replaced:
+    /// anyone at about 82 future-dated events a second refuses every such
+    /// caller, never evicting anyone's id), and a full partition resolves to
+    /// [`ForgeAgent::Anonymous`]. Call [`Self::resolve_agent_from`] with the
+    /// client's address instead.
+    #[deprecated(
+        since = "0.5.0-alpha.29",
+        note = "knows no client address: every caller shares one 10,000-id replay partition, so \
+                about 82 future-dated NIP-98 events a second from anyone refuse every caller \
+                (as with the alpha.28 store); use resolve_agent_from with the client's address"
+    )]
     pub async fn resolve_agent(&self, req: &ForgeRequest) -> ForgeAgent {
         self.resolve_agent_from(req, solid_pod_rs::auth::replay_guard::ClientOrigin::Unknown)
             .unwrap_or(ForgeAgent::Anonymous)
@@ -1672,6 +1681,7 @@ mod tests {
     /// M1: with `base_url` configured, a forged `host_url` cannot make an
     /// event signed for the attacker's host satisfy the NIP-98 URL match.
     #[tokio::test]
+    #[allow(deprecated)] // exercises the no-address entry point
     async fn nip98_url_comes_from_base_url_not_a_forged_host() {
         use solid_pod_rs::auth::nip98;
         const SK: &str = "5555555555555555555555555555555555555555555555555555555555555555";
@@ -2391,6 +2401,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)] // exercises the no-address entry point
     async fn token_mint_then_resolves() {
         let (_td, svc) = service();
         // Mint a token for a NIP-98-authenticated nostr caller.

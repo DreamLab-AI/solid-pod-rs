@@ -83,6 +83,23 @@ pub trait GitAuth: Send + Sync {
     /// Inspect `req` and either return `Ok(webid_or_pubkey)` — the
     /// identity string the CGI layer will expose in `REMOTE_USER` —
     /// or `Err(AuthError)`.
+    ///
+    /// Knows no client address. For [`BasicNostrExtractor`] every caller of
+    /// this method shares one replay partition of 10,000 live ids (the
+    /// guard's `max_unaddressed`): about 82 future-dated NIP-98 events a
+    /// second from anyone refuse every such caller, and a git session token
+    /// first used here can be reused by any other caller without an address.
+    /// Call [`BasicNostrExtractor::authorise_from`] with the client's address
+    /// instead. ([`crate::GitHttpService::handle`] calls this method, so an
+    /// embedder that wants per-address accounting authorises with
+    /// `authorise_from` before handing the request to the service.)
+    #[deprecated(
+        since = "0.5.0-alpha.29",
+        note = "knows no client address: with BasicNostrExtractor every caller shares one \
+                10,000-id replay partition, so about 82 future-dated NIP-98 events a second \
+                from anyone refuse every caller; use BasicNostrExtractor::authorise_from with \
+                the client's address"
+    )]
     async fn authorise(&self, req: &GitRequest) -> Result<String, AuthError>;
 }
 
