@@ -645,6 +645,99 @@ mod nip98_request_binding_tests {
         assert!(extract_pubkey(&request).await.is_none());
     }
 
+    /// Re-sign `token` (base64 NIP-98 event) after `edit`, with `SECRET`:
+    /// a validly signed event that differs only where `edit` changed it.
+    fn resigned(token: &str, edit: impl FnOnce(&mut nip98::Nip98Event)) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut ev: nip98::Nip98Event =
+            serde_json::from_slice(&b64.decode(token).unwrap()).unwrap();
+        edit(&mut ev);
+        ev.id = nip98::compute_event_id(&ev);
+        let sk = k256::schnorr::SigningKey::from_slice(&hex::decode(SECRET).unwrap()).unwrap();
+        let id: [u8; 32] = hex::decode(&ev.id).unwrap().try_into().unwrap();
+        ev.sig = hex::encode(sk.sign_raw(&id, &[0u8; 32]).unwrap().to_bytes());
+        format!("Nostr {}", b64.encode(serde_json::to_vec(&ev).unwrap()))
+    }
+
+    /// Property (SP-NIP98-REPLAY-FILL): nothing enters the replay store unless
+    /// the event's signature, kind, URL, method, time window and bound body
+    /// all verified. Each refused event below leaves a fresh store empty; the
+    /// valid control fills one slot.
+    #[actix_web::test]
+    async fn nothing_enters_the_replay_store_before_the_event_fully_verifies() {
+        let url = "http://localhost:8080/resource";
+        let body: &[u8] = b"payload";
+        let t = now();
+        let good = nip98::mint_with_payload(url, "PUT", Some(body), SECRET, t).unwrap();
+        let header = format!("Nostr {good}");
+        let unsigned = {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let mut ev: nip98::Nip98Event =
+                serde_json::from_slice(&b64.decode(&good).unwrap()).unwrap();
+            ev.sig = "0".repeat(128);
+            format!("Nostr {}", b64.encode(serde_json::to_vec(&ev).unwrap()))
+        };
+        let cases: Vec<(&str, String, &str, &str, &[u8])> = vec![
+            ("garbage", "Nostr not-base64!".into(), url, "PUT", body),
+            ("unsigned", unsigned, url, "PUT", body),
+            (
+                "wrong kind",
+                resigned(&good, |e| e.kind = 1),
+                url,
+                "PUT",
+                body,
+            ),
+            (
+                "other server",
+                resigned(&good, |e| {
+                    for tag in &mut e.tags {
+                        if tag[0] == "u" {
+                            tag[1] = "http://elsewhere.example/resource".into();
+                        }
+                    }
+                }),
+                url,
+                "PUT",
+                body,
+            ),
+            ("wrong method", header.clone(), url, "DELETE", body),
+            (
+                "other URL here",
+                header.clone(),
+                "http://localhost:8080/other",
+                "PUT",
+                body,
+            ),
+            (
+                "outside the window",
+                resigned(&good, |e| e.created_at = t - 10 * 60),
+                url,
+                "PUT",
+                body,
+            ),
+            ("other body", header.clone(), url, "PUT", b"tampered"),
+        ];
+        for (what, h, u, m, b) in cases {
+            let store = solid_pod_rs::auth::replay::Nip98ReplayCache::default();
+            assert!(
+                nip98_verify_and_record(&store, &h, u, m, Some(b), t)
+                    .await
+                    .is_none(),
+                "{what} was accepted"
+            );
+            assert!(store.is_empty().await, "{what} entered the replay store");
+        }
+        let store = solid_pod_rs::auth::replay::Nip98ReplayCache::default();
+        assert!(
+            nip98_verify_and_record(&store, &header, url, "PUT", Some(body), t)
+                .await
+                .is_some()
+        );
+        assert_eq!(store.len().await, 1);
+    }
+
     #[actix_web::test]
     async fn authentication_binds_the_exact_raw_body() {
         let expected = br#"{"value":"authorised"}"#;
@@ -980,25 +1073,56 @@ pub(crate) async fn extract_pubkey_with_body(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let verified = nip98::verify_at(header_val, &url, req.method().as_str(), body, now).ok()?;
+    nip98_verify_and_record(
+        &*NIP98_REPLAY,
+        header_val,
+        &url,
+        req.method().as_str(),
+        body,
+        now,
+    )
+    .await
+}
 
-    // F3 replay guard: reject a re-presented token. The event id is the
-    // signature-bound single-use nonce; a hit means the same signed request
-    // was already accepted within the replay window. Fail closed.
-    if NIP98_REPLAY
-        .check_and_record(&verified.event_id)
-        .await
-        .is_err()
-    {
-        tracing::warn!(
-            pubkey = %verified.pubkey,
-            method = %req.method(),
-            "NIP-98 replay rejected: token id already used within window"
-        );
-        return None;
+/// Verify a NIP-98 `Authorization` header and, only once it has verified,
+/// record its event id as used; returns the pubkey.
+///
+/// Property: nothing is recorded in `store` unless `nip98::verify_at` accepted
+/// the event: kind 27235, well-formed fields, `created_at` within the window,
+/// the `u` tag equal to this server's URL for the request, the method, the
+/// payload hash when a body is bound, and the BIP-340 signature. So filling
+/// the store takes events signed for this server's URL inside the window
+/// (from any key; see ADR-2002, SP-NIP98-REPLAY-FILL).
+///
+/// F3 replay guard: a re-presented token (same signature-bound event id inside
+/// the window) is refused. A store full of unexpired ids refuses every new
+/// credential (fail closed, ADR-2006); the store logs that, rate-limited, so it
+/// is not logged here per request.
+pub(crate) async fn nip98_verify_and_record(
+    store: &dyn ReplayStore,
+    header: &str,
+    url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    now: u64,
+) -> Option<String> {
+    let verified = nip98::verify_at(header, url, method, body, now).ok()?;
+    match store.check_and_record(&verified.event_id).await {
+        Ok(()) => Some(verified.pubkey),
+        Err(solid_pod_rs::auth::replay::ReplayError::Replayed { .. }) => {
+            tracing::warn!(
+                pubkey = %verified.pubkey,
+                method = %method,
+                "NIP-98 replay rejected: token id already used within window"
+            );
+            None
+        }
+        Err(solid_pod_rs::auth::replay::ReplayError::CapacityExhausted { .. }) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, "NIP-98 replay store refused the credential");
+            None
+        }
     }
-
-    Some(verified.pubkey)
 }
 
 pub(crate) fn agent_uri(pubkey: Option<&String>) -> Option<String> {

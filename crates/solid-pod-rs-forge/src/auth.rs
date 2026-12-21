@@ -154,6 +154,80 @@ mod tests {
         );
     }
 
+    const SIGNER: &str = "5555555555555555555555555555555555555555555555555555555555555555";
+
+    /// Re-sign a base64 NIP-98 event after `edit`, with `SIGNER`.
+    fn resigned(token: &str, edit: impl FnOnce(&mut nip98::Nip98Event)) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut ev: nip98::Nip98Event =
+            serde_json::from_slice(&b64.decode(token).unwrap()).unwrap();
+        edit(&mut ev);
+        ev.id = nip98::compute_event_id(&ev);
+        let sk = k256::schnorr::SigningKey::from_slice(&hex::decode(SIGNER).unwrap()).unwrap();
+        let id: [u8; 32] = hex::decode(&ev.id).unwrap().try_into().unwrap();
+        ev.sig = hex::encode(sk.sign_raw(&id, &[0u8; 32]).unwrap().to_bytes());
+        format!("Nostr {}", b64.encode(serde_json::to_vec(&ev).unwrap()))
+    }
+
+    /// Property (SP-NIP98-REPLAY-FILL): the forge records an event id only
+    /// after the event's signature, kind, URL, method and time window all
+    /// verified. Each refused event leaves a fresh store empty.
+    #[tokio::test]
+    async fn nothing_enters_the_replay_store_before_the_event_fully_verifies() {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let t = 1_000_000u64;
+        let good = nip98::mint("https://pod.example/forge/x", "GET", SIGNER, t).unwrap();
+        let unsigned = {
+            let mut ev: nip98::Nip98Event =
+                serde_json::from_slice(&b64.decode(&good).unwrap()).unwrap();
+            ev.sig = "0".repeat(128);
+            format!("Nostr {}", b64.encode(serde_json::to_vec(&ev).unwrap()))
+        };
+        let other_url = resigned(&good, |e| {
+            for tag in &mut e.tags {
+                if tag[0] == "u" {
+                    tag[1] = "https://elsewhere.example/forge/x".into();
+                }
+            }
+        });
+        let other_method = resigned(&good, |e| {
+            for tag in &mut e.tags {
+                if tag[0] == "method" {
+                    tag[1] = "POST".into();
+                }
+            }
+        });
+        for (what, header) in [
+            ("unsigned", unsigned),
+            ("wrong kind", resigned(&good, |e| e.kind = 1)),
+            ("other URL", other_url),
+            ("other method", other_method),
+            (
+                "outside the window",
+                resigned(&good, |e| e.created_at = t - 600),
+            ),
+            ("in the future", resigned(&good, |e| e.created_at = t + 600)),
+        ] {
+            let replay = solid_pod_rs::auth::replay::Nip98ReplayCache::default();
+            let req = req_with_auth(Some(&header));
+            assert_eq!(
+                resolve_agent(&req, KEY, &replay, t).await,
+                ForgeAgent::Anonymous,
+                "{what}"
+            );
+            assert!(replay.is_empty().await, "{what} entered the replay store");
+        }
+        let replay = solid_pod_rs::auth::replay::Nip98ReplayCache::default();
+        let req = req_with_auth(Some(&format!("Nostr {good}")));
+        assert!(matches!(
+            resolve_agent(&req, KEY, &replay, t).await,
+            ForgeAgent::Nostr { .. }
+        ));
+        assert_eq!(replay.len().await, 1);
+    }
+
     #[tokio::test]
     async fn nip98_event_is_single_use() {
         const SECRET: &str = "4444444444444444444444444444444444444444444444444444444444444444";

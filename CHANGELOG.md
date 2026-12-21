@@ -55,6 +55,8 @@ API changes, which the pre-release line permits but which a caret requirement su
   `parse_active_content_paths` is an addition.
 - `solid-pod-rs`: additions `oidc::check_webid_profile_declares_issuer`, `webid::extract_oidc_issuers_for_webid`;
   `oidc::check_profile_declares_issuer` is deprecated.
+- `solid-pod-rs`: additions `auth::replay::Nip98ReplayCache::capacity_refusals` and
+  `auth::replay::FULL_WARNING_INTERVAL`.
 - `solid-pod-rs-nostr`: `Relay::store()` is no longer public. `solid-pod-rs-idp`: `DiscoveryDocument` loses
   `introspection_endpoint`, `revocation_endpoint` and `end_session_endpoint`; additions `ClientStore::with_ssrf_policy`,
   `CLIENT_FAILURE_CACHE_TTL`, `MAX_CLIENT_DOCUMENT_BYTES`, `MAX_CLIENT_CACHE_ENTRIES`, and `RegError` derives
@@ -92,6 +94,13 @@ API changes, which the pre-release line permits but which a caret requirement su
   guards every other directory-tree removal of the server and forge: the mirror's candidate, staging and stale
   quarantine stores, the migration's staging and candidate stores, the fork's temporary clone, and the git push
   quarantine. New: `security::contained::check_within` in `solid-pod-rs`.
+- **NIP-98 replay store: a full store is counted and logged (SP-NIP98-REPLAY-FILL, part).** When
+  `Nip98ReplayCache` refuses a new credential because it is full of unexpired ids, it now counts the refusal
+  (`Nip98ReplayCache::capacity_refusals`, new) and logs one `warn` ("NIP-98 replay store full …", with the capacity,
+  TTL and running count) at most every 60 s (`FULL_WARNING_INTERVAL`, new). The server no longer logs each such
+  refusal as "replay rejected". Re-verified, unchanged: the server and the forge record an event id only after the
+  whole event verified (signature, kind, URL, method, window, bound body). How insertions are limited remains an
+  owner decision (ADR-2002, note of 2026-12-21).
 - **Behaviour change: an MRC20 deposit is credited only once its trail is confirmed (SP-MRC20-FOLLOWUPS-PREEXISTING).**
   `POST /pay/.deposit` credited a trail whose head mark was still in the mempool. Such a transaction can be replaced
   by fee (BIP-125) with one that spends the same input and pays elsewhere, and the credit outlived the coin. A deposit

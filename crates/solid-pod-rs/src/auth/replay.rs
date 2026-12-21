@@ -89,6 +89,10 @@ pub const MIN_TTL_SECS: u64 = 2 * TIMESTAMP_TOLERANCE + 2;
 /// covers the full accept window symmetrically around `now`.
 pub const DEFAULT_TTL_SECS: u64 = MIN_TTL_SECS;
 
+/// Shortest interval between two "replay store full" warnings: under a flood
+/// every request is refused, and one line per refusal would flood the log.
+pub const FULL_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Default capacity: 10_000 event ids. At ~150 bytes/entry (64-hex id
 /// string + `Instant`) this bounds worst-case memory to ~1.5 MB.
 pub const DEFAULT_MAX_SIZE: usize = 10_000;
@@ -149,6 +153,10 @@ struct Inner {
     /// `event_id` → first-seen `Instant`. Entries older than `ttl` are
     /// treated as expired and overwritten on the next sighting.
     entries: LruCache<String, Instant>,
+    /// New credentials refused because the store was full of unexpired ids.
+    capacity_refusals: u64,
+    /// When the last "store full" warning was logged.
+    last_full_warning: Option<Instant>,
 }
 
 impl Nip98ReplayCache {
@@ -173,6 +181,8 @@ impl Nip98ReplayCache {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 entries: LruCache::new(cap),
+                capacity_refusals: 0,
+                last_full_warning: None,
             })),
             ttl,
             max_size: max_size.max(1),
@@ -197,6 +207,16 @@ impl Nip98ReplayCache {
     /// `true` when no entries are tracked.
     pub async fn is_empty(&self) -> bool {
         self.len().await == 0
+    }
+
+    /// How many new credentials this store has refused because it was full
+    /// of ids still inside their window ([`ReplayError::CapacityExhausted`]),
+    /// since it was built. A rising count means the store is undersized for
+    /// the offered rate of valid, signed events, or is being filled on
+    /// purpose; each refusal also leads to a `warn` log line, at most one per
+    /// [`FULL_WARNING_INTERVAL`].
+    pub async fn capacity_refusals(&self) -> u64 {
+        self.inner.lock().await.capacity_refusals
     }
 
     /// Evict all entries whose first-seen is strictly older than the TTL.
@@ -293,6 +313,19 @@ impl ReplayStore for Nip98ReplayCache {
                 // Every live entry is unexpired. Evicting one would reopen the
                 // replay window for that credential, so refuse this one
                 // instead — fail closed on authentication, not on replay.
+                guard.capacity_refusals = guard.capacity_refusals.saturating_add(1);
+                let due = guard
+                    .last_full_warning
+                    .is_none_or(|t| now.saturating_duration_since(t) >= FULL_WARNING_INTERVAL);
+                if due {
+                    guard.last_full_warning = Some(now);
+                    tracing::warn!(
+                        capacity = self.max_size,
+                        ttl_secs = self.ttl.as_secs(),
+                        refusals_total = guard.capacity_refusals,
+                        "NIP-98 replay store full of unexpired ids: refusing every new NIP-98 credential until entries expire"
+                    );
+                }
                 return Err(ReplayError::CapacityExhausted {
                     capacity: self.max_size,
                     ttl: self.ttl,
@@ -414,6 +447,37 @@ mod tests {
             cache.check_and_record("id-2").await.unwrap_err(),
             ReplayError::Replayed { .. }
         ));
+    }
+
+    /// A full store counts each refusal; a replay or a fresh id that fits
+    /// does not.
+    #[tokio::test]
+    async fn capacity_refusals_are_counted() {
+        let cache = Nip98ReplayCache::with_config(Duration::from_secs(60), 2);
+        cache.check_and_record("a").await.unwrap();
+        cache.check_and_record("b").await.unwrap();
+        assert_eq!(cache.capacity_refusals().await, 0);
+        assert!(cache.check_and_record("a").await.is_err(), "replay");
+        assert_eq!(
+            cache.capacity_refusals().await,
+            0,
+            "a replay is not a capacity refusal"
+        );
+        for id in ["c", "d", "e"] {
+            assert!(matches!(
+                cache.check_and_record(id).await,
+                Err(ReplayError::CapacityExhausted { .. })
+            ));
+        }
+        assert_eq!(cache.capacity_refusals().await, 3);
+        let first = cache.inner.lock().await.last_full_warning;
+        assert!(first.is_some(), "the first refusal is logged");
+        cache.check_and_record("f").await.unwrap_err();
+        assert_eq!(
+            cache.inner.lock().await.last_full_warning,
+            first,
+            "no second warning within the interval"
+        );
     }
 
     #[tokio::test]
