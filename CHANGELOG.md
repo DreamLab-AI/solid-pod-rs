@@ -26,7 +26,9 @@ API changes, which the pre-release line permits but which a caret requirement su
 - `solid-pod-rs`: additions `oidc::check_webid_profile_declares_issuer`, `webid::extract_oidc_issuers_for_webid`;
   `oidc::check_profile_declares_issuer` is deprecated.
 - `solid-pod-rs-nostr`: `Relay::store()` is no longer public. `solid-pod-rs-idp`: `DiscoveryDocument` loses
-  `introspection_endpoint`, `revocation_endpoint` and `end_session_endpoint`. `solid-pod-rs-git`: `GitError` gains
+  `introspection_endpoint`, `revocation_endpoint` and `end_session_endpoint`; additions `ClientStore::with_ssrf_policy`,
+  `CLIENT_FAILURE_CACHE_TTL`, `MAX_CLIENT_DOCUMENT_BYTES`, `MAX_CLIENT_CACHE_ENTRIES`, and `RegError` derives
+  `Clone`. `solid-pod-rs-git`: `GitError` gains
   `public_message`. `solid-pod-rs-activitypub`: `store::registrable_domain` and `Store::follower_count_for_domain`
   are additions.
 - Wire: stored documents over LDP are sandboxed by default (`--serve-active-content` opts out); git error bodies are
@@ -197,6 +199,16 @@ API changes, which the pre-release line permits but which a caret requirement su
   `Provider::token` serves `authorization_code` only. Client registration metadata still lists `refresh_token`.
 - IdP documentation corrected: `Nip07SchnorrSso` verifies BIP-340 with `k256` directly, not through the core crate's
   verifier; the DPoP and SSRF function names are current (SP-ID-04).
+- **Behaviour change (IdP): Client Identifier Document fetches are bounded and use the shared SSRF policy
+  (SP-IDP-CID-FETCH-BOUNDS).** `ClientStore` cached every fetched document URL for ever (the five-minute TTL was
+  checked on read but nothing was evicted), read a body of any size, and fetched a failing URL again on every lookup.
+  A body over 256 KiB is now refused (`MAX_CLIENT_DOCUMENT_BYTES`); the cache holds at most 1,024 URLs
+  (`MAX_CLIENT_CACHE_ENTRIES`), dropping expired entries and then the oldest on insert; a failed fetch (refused by
+  the SSRF policy, a non-2xx status, a body over the cap, a document that does not validate) is remembered and
+  answered for 30 s (`CLIENT_FAILURE_CACHE_TTL`) without fetching again. The fetch is approved by
+  `SsrfPolicy::approve` (strict by default; `ClientStore::with_ssrf_policy`, new, takes the deployment's policy, so
+  its allowlist, denylist and toggles apply) and pinned to every address it approved, where before it used the
+  strict host-only `resolve_and_check` and pinned the first address. `RegError` is now `Clone`.
 
 ### Changed
 
