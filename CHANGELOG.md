@@ -85,6 +85,21 @@ API changes, which the pre-release line permits but which a caret requirement su
   base URL on a private address must set one, or verification of pod-hosted issue bodies is refused.
 - The proxy route and the MCP `call_remote_pod` tool use the shared check (each redirect hop of the proxy is approved
   again, as before). A public IPv6 literal target, previously refused by a lookup quirk, is now accepted.
+- **Behaviour change: stored documents are sandboxed over LDP by default (SP-LDP-HTML-SANDBOX, owner decision of
+  2026-11-21).** A `GET` or `HEAD` of a stored resource now carries `Content-Security-Policy: default-src 'none';
+  sandbox` unless its stored `Content-Type` parses as exactly one type on a passive allowlist (`text/plain`,
+  `text/turtle`, `application/ld+json`, `application/json`, `application/n-triples`, `application/octet-stream`,
+  `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `audio/*`, `video/*`; parameters and case ignored). HTML,
+  XHTML, SVG, XML, JavaScript, PDF, `multipart/*`, a comma-valued type (browsers take the last entry), and a missing,
+  empty or unlisted type are sandboxed: the document still renders but runs no script, loads no sub-resource and has
+  an opaque origin. Covers a plain resource, a container's `index.html` and a negotiated representation. Effect on
+  the documented feature: a pod serving a static site shows its markup without script, styles or images, a web app
+  hosted from pod storage (including apps a git push deploys to `/public/apps/`) stops working, and `--live-reload`
+  no longer reloads. `--serve-active-content` (`JSS_SERVE_ACTIVE_CONTENT=true`, off by default) restores the earlier
+  LDP headers. It never applies under `/remotestorage/`, which stays sandboxed, `nosniff` and a download; there the
+  same allowlist now decides `Content-Disposition: attachment`. Mashlib and forge pages keep their own headers.
+  Brought in from `2865c54`, `9e42a12`, `29b78a7` and `55328d2` (branch `parity3/2026-11-21`). **Breaking (server
+  library API):** `AppState` gains the public field `serve_active_content`, so a struct literal must name it.
 
 ### Changed
 
