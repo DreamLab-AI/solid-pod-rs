@@ -14,9 +14,8 @@
 //!    worse than the original store this documentation says so, with the
 //!    number.
 //!
-//! The design is the coordinating agent's, under the owner's general
-//! instruction of 2026-12-21; the owner did not choose it in their own words
-//! and may reverse it.
+//! The design, who chose it and what may still change are recorded in ADR-2002
+//! (decision note of 2026-12-21 and the notes after it).
 //!
 //! # What the guard is for
 //!
