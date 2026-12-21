@@ -59,16 +59,18 @@ API changes, which the pre-release line permits but which a caret requirement su
   `auth::replay::FULL_WARNING_INTERVAL`.
 - `solid-pod-rs-nostr`: `Relay::store()` is no longer public. `solid-pod-rs-idp`: `DiscoveryDocument` loses
   `introspection_endpoint`, `revocation_endpoint` and `end_session_endpoint`; additions `ClientStore::with_ssrf_policy`,
-  `CLIENT_FAILURE_CACHE_TTL`, `MAX_CLIENT_DOCUMENT_BYTES`, `MAX_CLIENT_CACHE_ENTRIES`, and `RegError` derives
-  `Clone`. `solid-pod-rs-git`: `GitError` gains
-  `public_message`; additions `hardened_git_transport`, `hardened_git_transport_async`, `hardened::NETWORK_CONFIG`,
-  `NETWORK_ENV`, `NETWORK_ENV_REMOVED`, and `hardened_git()` now allows no transport (a behaviour change for a
-  library caller that cloned or fetched with it). `solid-pod-rs-activitypub`: `store::registrable_domain` and `Store::follower_count_for_domain`
-  are additions.
-- Wire: stored documents over LDP are sandboxed by default (`--serve-active-content`, or `--active-content-path` per prefix, opts out); git error bodies are
-  generic; IdP discovery lists fewer endpoints and grants; a lock timeout on a paid resource is 503;
-  `/.well-known/solid` no longer carries `solid_oidc_issuer`; `/_admin/provision` answers 409 for a deleted key;
-  `/pay/.deposit` answers 409 for an unconfirmed trail and 400 for an unconfigured chain.
+  `CLIENT_FAILURE_CACHE_TTL`, `MAX_CLIENT_DOCUMENT_BYTES` and `MAX_CLIENT_CACHE_ENTRIES`, and `RegError` derives
+  `Clone`. `solid-pod-rs-git`: `GitError` gains `public_message`; additions `hardened_git_transport`,
+  `hardened_git_transport_async`, `hardened::NETWORK_CONFIG`, `NETWORK_ENV` and `NETWORK_ENV_REMOVED`, and
+  `hardened_git()` now allows no transport (a behaviour change for a library caller that cloned or fetched with it).
+  `solid-pod-rs-activitypub`: `store::registrable_domain` and `Store::follower_count_for_domain` are additions.
+- Wire: stored documents over LDP are sandboxed by default (`--serve-active-content`, or `--active-content-path` per
+  prefix, opts out); git error bodies are generic; IdP discovery lists fewer endpoints and grants; a lock timeout on a
+  paid resource is 503; `/.well-known/solid` no longer carries `solid_oidc_issuer`; `/_admin/provision` answers 409
+  for a deleted key; `/pay/.deposit` answers 409 for an unconfirmed trail and 400 for an unconfigured chain; an IdP
+  Client Identifier Document over 256 KiB is refused and a failed one is not fetched again for 30 s; an
+  operator-configured mirror clone URL that redirects no longer works.
+- Operators: `account delete` refuses (deleting nothing) when `pods/` or `.server/` under `--root` is a symbolic link.
 
 ### Fixed
 
