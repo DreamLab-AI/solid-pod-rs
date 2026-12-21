@@ -337,7 +337,33 @@ async fn a_failing_host_is_backed_off_by_a_circuit_breaker() {
         store.enqueue_delivery(&id, &url).await.unwrap();
     }
     let task = tokio::spawn(worker(&store).run(Duration::from_millis(50)));
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Wait on state, not on a fixed sleep: first until the threshold has been
+    // reached, then until the attempt count has stopped moving for a window
+    // far longer than a tick (the circuit stays open for 30 s). A loaded
+    // machine only makes this take longer; it cannot make it end early.
+    let started = std::time::Instant::now();
+    while accepted.load(Ordering::SeqCst) < 5 {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the worker never reached the breaker threshold ({} attempts)",
+            accepted.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut last = accepted.load(Ordering::SeqCst);
+    let mut steady_since = std::time::Instant::now();
+    while steady_since.elapsed() < Duration::from_secs(2) {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the attempt count never settled ({last} attempts): no breaker"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = accepted.load(Ordering::SeqCst);
+        if now != last {
+            last = now;
+            steady_since = std::time::Instant::now();
+        }
+    }
     task.abort();
     let n = accepted.load(Ordering::SeqCst);
     assert!(n >= 5, "the breaker opened too early ({n} attempts)");
