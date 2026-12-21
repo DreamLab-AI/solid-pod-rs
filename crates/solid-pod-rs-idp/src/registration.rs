@@ -27,13 +27,20 @@
 //! cannot be used to make the server fetch it on every request.
 //!
 //! Dynamically registered (opaque) clients ([`register_client`]) are bounded
-//! the same way: at most [`MAX_REGISTERED_CLIENTS`], a registration never
-//! used in a lookup lapses after [`UNUSED_REGISTRATION_TTL`] and a used one
-//! after [`REGISTRATION_IDLE_TTL`] without use, and a full store drops lapsed
-//! registrations first, then the oldest never-used one, then the least
-//! recently used. So a flood of registrations, which are never used, displaces
-//! its own entries before any client that is in use. Clients inserted with
-//! [`ClientStore::insert`] (boot-time configuration) are never dropped.
+//! the same way: at most [`MAX_REGISTERED_CLIENTS`]. A registration counts as
+//! **used** only when an authorization code issued to it is redeemed at the
+//! token endpoint (a completed login), never on a lookup: `/authorize` looks
+//! the client up before any login check, so counting lookups let anyone mark
+//! their own registrations used. A never-used registration lapses after
+//! [`UNUSED_REGISTRATION_TTL`] and a used one after [`REGISTRATION_IDLE_TTL`]
+//! without a redemption, and a full store drops lapsed registrations first,
+//! then the oldest never-used one, then the least recently used. So a flood
+//! of registrations, with or without unauthenticated `/authorize` calls,
+//! displaces its own entries and other registrations that have not yet
+//! completed a login, never a client that has. A displaced client gets
+//! `invalid_client` ("unknown: <id>") at `/authorize` and must register
+//! again. Clients inserted with [`ClientStore::insert`] (boot-time
+//! configuration) are never dropped.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -71,12 +78,13 @@ pub const MAX_CLIENT_CACHE_ENTRIES: usize = 1024;
 /// Most dynamically registered (opaque) clients a [`ClientStore`] holds.
 pub const MAX_REGISTERED_CLIENTS: usize = 4096;
 
-/// A dynamically registered client that no lookup has used lapses after this
-/// (one hour): a real client registers and then authorises within minutes.
+/// A dynamically registered client that has not completed a login (no code
+/// issued to it redeemed) lapses after this (one hour): a real client
+/// registers and then logs in within minutes.
 pub const UNUSED_REGISTRATION_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// A dynamically registered client lapses after this long (30 days) without
-/// a lookup.
+/// a completed login (a code issued to it redeemed).
 pub const REGISTRATION_IDLE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Timeout for one Client Identifier Document fetch.
@@ -217,7 +225,8 @@ struct ClientStoreInner {
 struct Registered {
     doc: ClientDocument,
     /// `None` for a boot-time client ([`ClientStore::insert`]), which never
-    /// lapses; otherwise when it was registered and last looked up.
+    /// lapses; otherwise when it was registered and when a code issued to it
+    /// was last redeemed.
     dynamic: Option<Usage>,
 }
 
@@ -301,20 +310,31 @@ impl ClientStoreInner {
         );
     }
 
-    /// The registered client `client_id`, marking a dynamic one used; a
-    /// lapsed one is dropped and not returned.
-    fn use_registered(&mut self, client_id: &str, now: Instant) -> Option<ClientDocument> {
-        let entry = self.registered.get_mut(client_id)?;
-        match entry.dynamic.as_mut() {
-            None => Some(entry.doc.clone()),
-            Some(u) if u.live(now) => {
-                u.last_used = Some(now);
-                Some(entry.doc.clone())
-            }
-            Some(_) => {
+    /// The registered client `client_id`, without marking it used; a lapsed
+    /// one is dropped and not returned.
+    fn lookup_registered(&mut self, client_id: &str, now: Instant) -> Option<ClientDocument> {
+        let entry = self.registered.get(client_id)?;
+        match entry.dynamic {
+            Some(u) if !u.live(now) => {
                 self.registered.remove(client_id);
                 None
             }
+            _ => Some(entry.doc.clone()),
+        }
+    }
+
+    /// Mark a dynamic registration used: a code issued to it was redeemed.
+    /// A lapsed one is dropped instead.
+    fn redeemed(&mut self, client_id: &str, now: Instant) {
+        let Some(entry) = self.registered.get_mut(client_id) else {
+            return;
+        };
+        match entry.dynamic.as_mut() {
+            Some(u) if u.live(now) => u.last_used = Some(now),
+            Some(_) => {
+                self.registered.remove(client_id);
+            }
+            None => {}
         }
     }
 
@@ -413,12 +433,24 @@ impl ClientStore {
         self.inner.read().registered.len()
     }
 
+    /// Record that an authorization code issued to `client_id` was redeemed:
+    /// the only thing that marks a dynamic registration used (see the module
+    /// documentation). Called by the provider's token endpoint once every
+    /// grant check has passed.
+    pub(crate) fn record_redemption(&self, client_id: &str) {
+        self.inner.write().redeemed(client_id, Instant::now());
+    }
+
     /// Look up a client by id. If the id is a URL and not locally
     /// registered, attempt to resolve it as a Client Identifier
-    /// Document.
+    /// Document. A lookup does not mark a registration used.
     pub async fn find(&self, client_id: &str) -> Result<Option<ClientDocument>, RegError> {
         // Registered (opaque) client hit.
-        if let Some(doc) = self.inner.write().use_registered(client_id, Instant::now()) {
+        if let Some(doc) = self
+            .inner
+            .write()
+            .lookup_registered(client_id, Instant::now())
+        {
             return Ok(Some(doc));
         }
 
@@ -715,7 +747,7 @@ mod tests {
             },
         );
         inner.register(doc("in-use"), t0);
-        assert!(inner.use_registered("in-use", t0).is_some());
+        inner.redeemed("in-use", t0);
         for i in 0..(MAX_REGISTERED_CLIENTS * 2) {
             inner.register(
                 doc(&format!("flood-{i}")),
@@ -746,13 +778,15 @@ mod tests {
         let t0 = Instant::now();
         inner.register(doc("never-used"), t0);
         inner.register(doc("used"), t0);
-        assert!(inner.use_registered("used", t0).is_some());
+        inner.redeemed("used", t0);
+        // A lookup is not a use.
+        assert!(inner.lookup_registered("never-used", t0).is_some());
         let later = t0 + UNUSED_REGISTRATION_TTL;
-        assert!(inner.use_registered("never-used", later).is_none());
+        assert!(inner.lookup_registered("never-used", later).is_none());
         assert!(!inner.registered.contains_key("never-used"));
-        assert!(inner.use_registered("used", later).is_some());
-        let idle = later + REGISTRATION_IDLE_TTL;
-        assert!(inner.use_registered("used", idle).is_none());
+        assert!(inner.lookup_registered("used", later).is_some());
+        let idle = t0 + REGISTRATION_IDLE_TTL;
+        assert!(inner.lookup_registered("used", idle).is_none());
     }
 
     #[tokio::test]
