@@ -63,7 +63,10 @@ only on a chain the pod configured.
 >   seconds waits up to L). Turn it off with `SOLID_POD_NIP98_REPLAY_REFUSE_BEFORE_START=false`.
 > - If the server's clock steps back, events whose window ended before the latest time the guard has seen are
 >   unauthenticated until the clock catches up (about D − 60 s for a step of D s), so a forgotten id can never be
->   used again.
+>   used again. A clock that ran ahead by D when any request succeeded therefore refuses every NIP-98 request for
+>   about D − 60 s after it is corrected: **restart the server to recover** (the restart clears it, and the start
+>   rule is then harmless because the start is the corrected clock). These refusals are counted
+>   (`Nip98ReplayGuard::stats().window_refusals`) and logged at most once a minute with a running count.
 > - Nothing else changes for a client below those rates: the window is still ±60 s, every vector of the estate's
 >   NIP-98 conformance corpus passes, and a client that signs one event per request is far from its key's share.
 > - Git: an event signed for method `*` (the stock-client `Basic nostr:` credential) is accepted for up to 32
@@ -139,8 +142,8 @@ only on a chain the pod configured.
 > deployment that set `MAX_SIZE=1000` to limit memory now uses up to the default bound's 53 to 75 MiB under attack
 > unless it sets `MAX_ENTRIES=1000`, which also lowers the per-network and per-address caps to 125). Logged at
 > `warn`, at most once a minute per kind, with keys cut to 8 hex digits and addresses to their /24 or /48:
-> "partition full" (with the scope and `Retry-After`); counters in `Nip98ReplayGuard::stats` (`global_refusals`,
-> `restart_refusals`; `evictions` is always 0). The network prefix lengths (/24, /48) are fixed in this release.
+> "partition full" (with the scope and `Retry-After`) and "window has passed" (after a clock step); counters in
+> `Nip98ReplayGuard::stats` (`global_refusals`, `restart_refusals`, `window_refusals`; `evictions` is always 0). The network prefix lengths (/24, /48) are fixed in this release.
 
 Release preparation (not released): every crate of the workspace moves together, so this is `0.5.0-alpha.29` for all
 eight (`solid-pod-rs`, `-git`, `-nostr`, `-idp`, `-didkey`, `-activitypub`, `-forge`, `-server`). It carries breaking
@@ -163,7 +166,7 @@ API changes, which the pre-release line permits but which a caret requirement su
   `nip98-replay`) with `Nip98ReplayGuard` (`new`, `with_start`, `from_env`, `admit`, `admit_origin`,
   `admit_session`, `admit_session_origin`, `purge_expired`, `stats`), `Nip98GuardConfig` (`from_env`,
   `try_from_env`; fields include `max_unaddressed` and `refuse_before_start`), `GuardConfigError`
-  (`AboveCeiling`), `Nip98GuardStats` (`global_refusals`, `restart_refusals`), the `DEFAULT_*` (including
+  (`AboveCeiling`), `Nip98GuardStats` (`global_refusals`, `restart_refusals`, `window_refusals`), the `DEFAULT_*` (including
   `DEFAULT_MAX_UNADDRESSED`), `ENV_*` (including `ENV_MAX_UNADDRESSED`, `ENV_REFUSE_BEFORE_START`),
   `MAX_ENTRIES_CEILING`, `MIN_NETWORKS_AT_BOUND` and `GUARD_WARNING_INTERVAL` constants, `ClientOrigin` (how the
   client address is known), `PeerPolicy` (named proxy peers, `proxies()`, and the local-peer switch) with `InvalidProxyPeer` (`NotAnAddress`, `TooBroad`) and `MIN_PROXY_PREFIX_V4` / `MIN_PROXY_PREFIX_V6`,

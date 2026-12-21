@@ -382,7 +382,13 @@ Verification is hardened three ways (closeout 0.5.0-alpha.4):
   at most 60 each); `SOLID_POD_NIP98_REPLAY_MAX_SIZE` and `…_TTL_SECS` are
   retired and ignored with a warning. Memory at the default bound: about 53
   to 75 MiB under a flood. Per-process: every replica allows one use of a
-  captured event within its window. See `solid_pod_rs::auth::replay_guard`
+  captured event within its window.
+
+  Server clock: if the clock ran ahead by D seconds while any NIP-98
+  request succeeded and is then corrected, every NIP-98 request is refused
+  (unauthenticated) for about D − 60 seconds; **restart the server to
+  recover**. The guard logs these refusals at most once a minute with a
+  count (`window_refusals` in its stats). See `solid_pod_rs::auth::replay_guard`
   and the CHANGELOG upgrade note for the residual risks.
 - **Fail-open compile guard** — the binary references a `const fn` that exists
   only when BIP-340 Schnorr verification is compiled in, so a build that ever

@@ -88,7 +88,11 @@
 //! given a later time. The cost: after the clock steps back by `D` seconds,
 //! events signed at the stepped-back clock are refused for about `D − 60`
 //! seconds (an event signed now is admitted once its window, `created_at +
-//! 60`, reaches the latest time seen). A restart clears it.
+//! 60`, reaches the latest time seen). **Restart the server to recover**: a
+//! restart clears it, and the start rule is then harmless because the start
+//! is the corrected clock. Each such refusal is counted
+//! ([`Nip98GuardStats::window_refusals`](crate::auth::replay_guard::Nip98GuardStats::window_refusals))
+//! and logged at most once per [`GUARD_WARNING_INTERVAL`](crate::auth::replay_guard::GUARD_WARNING_INTERVAL).
 //!
 //! # The global bound: refuse, never evict
 //!
@@ -827,6 +831,9 @@ pub struct Nip98GuardStats {
     /// Refused because the event was dated before the guard started, inside
     /// its first window ([`Nip98GuardConfig::refuse_before_start`]).
     pub restart_refusals: u64,
+    /// Refused because the event's window had passed for the guard
+    /// ([`ReplayError::WindowPassed`]), after a clock step.
+    pub window_refusals: u64,
     /// Live ids evicted. Always 0: the guard never evicts a live id (kept so
     /// that a monitor reading it can confirm that).
     pub evictions: u64,
@@ -991,6 +998,7 @@ enum Warning {
     Network,
     Global,
     Clock,
+    Window,
 }
 
 #[derive(Debug, Default)]
@@ -1002,7 +1010,7 @@ struct State {
     networks: HashMap<Bucket, Partition>,
     seq: u64,
     stats: Nip98GuardStats,
-    last_warning: [Option<Instant>; 5],
+    last_warning: [Option<Instant>; 6],
     /// The latest Unix time this guard has been given (by an admission or
     /// [`Nip98ReplayGuard::purge_expired`]). Ids are purged against it, and
     /// an event whose window ended before it is refused, so a clock that
@@ -1387,8 +1395,20 @@ impl Nip98ReplayGuard {
         // had its id purged already: refuse it rather than admit it again.
         let valid_until = cfg.window.valid_until(verified.created_at);
         if valid_until < latest {
+            let behind = latest - valid_until;
+            s.stats.window_refusals = s.stats.window_refusals.saturating_add(1);
+            let total = s.stats.window_refusals;
+            if s.warn_due(Warning::Window) {
+                tracing::warn!(
+                    behind_secs = behind,
+                    refusals_total = total,
+                    "NIP-98 replay guard: refusing an event whose window has passed for this \
+                     guard (the server clock stepped); answered as unauthenticated. If the clock \
+                     ran ahead and was corrected, restart the server to recover"
+                );
+            }
             return Err(ReplayError::WindowPassed {
-                behind: Duration::from_secs(latest - valid_until),
+                behind: Duration::from_secs(behind),
             });
         }
 
@@ -1439,7 +1459,9 @@ impl Nip98ReplayGuard {
                 Warning::Key => &mut s.stats.key_refusals,
                 Warning::Address => &mut s.stats.address_refusals,
                 Warning::Network => &mut s.stats.network_refusals,
-                Warning::Global | Warning::Clock => &mut s.stats.global_refusals,
+                Warning::Global | Warning::Clock | Warning::Window => {
+                    &mut s.stats.global_refusals
+                }
             };
             *counter = counter.saturating_add(1);
             let total = *counter;

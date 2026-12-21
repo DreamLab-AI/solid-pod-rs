@@ -913,6 +913,42 @@ mod nip98_request_binding_tests {
             .unwrap()
             .is_some());
     }
+
+    /// Gate review of 21 December 2026, finding 1: every request refused
+    /// because its window had passed was logged here at `warn`, once per
+    /// request. The guard now logs those refusals itself, at most once a
+    /// minute with a count, so the server adds no line of its own.
+    #[test]
+    fn window_refusals_are_not_logged_once_per_request() {
+        use solid_pod_rs::auth::replay_store::ReplayError;
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..50 {
+                let refused = nip98_admission(Err(ReplayError::WindowPassed {
+                    behind: std::time::Duration::from_secs(3_530),
+                }));
+                assert_eq!(refused, Ok(false));
+            }
+        });
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.is_empty(), "the server logged per request:\n{log}");
+    }
 }
 
 /// NodeInfo 2.1 body inputs. Kept here so tests can override them.
@@ -1300,6 +1336,9 @@ pub(crate) fn nip98_admission(
             tracing::warn!("NIP-98 replay rejected: token id already used while it verifies");
             Ok(false)
         }
+        // After a clock step every request can land here; the guard logs it
+        // itself, at most once a minute with a count.
+        Err(ReplayError::WindowPassed { .. }) => Ok(false),
         Err(e) => {
             tracing::warn!(error = %e, "NIP-98 replay guard refused the credential");
             Ok(false)
