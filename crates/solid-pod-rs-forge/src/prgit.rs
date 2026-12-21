@@ -1,8 +1,10 @@
 //! Hardened git runner and keyed async locks shared by the fork, compare,
 //! pull-request and merge modules.
 //!
-//! Every spawn goes through [`solid_pod_rs_git::hardened_git_async`] (hooks,
-//! fsmonitor, ssh and gpg helpers and ambient config disabled), is argv-only
+//! Every spawn goes through [`solid_pod_rs_git::hardened_git_transport_async`]
+//! (hooks, fsmonitor, ssh and gpg helpers and ambient config disabled; no
+//! redirects, no proxy from the environment, no credential helper; no
+//! transport, or only `file` for [`run_at_file`]), is argv-only
 //! (never a shell), is pinned to one bare repository with `GIT_DIR`, has the
 //! ambient `GIT_*` object and index variables removed, and is bounded by a
 //! wall-clock timeout and an output cap. Unlike the browse helpers this runner
@@ -105,7 +107,8 @@ async fn read_keep<R: AsyncRead + Unpin>(mut r: R) -> Vec<u8> {
     keep
 }
 
-/// Run `git <args>` with `cwd` as the working directory.
+/// Run `git <args>` with `cwd` as the working directory. No transport is
+/// allowed: see [`run_at_file`] for the local clone and fetch.
 ///
 /// `git_dir`, when given, is exported as `GIT_DIR` so repository discovery can
 /// never wander into a parent directory. `envs` are extra variables (author and
@@ -117,7 +120,31 @@ pub(crate) async fn run_at(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> Result<Out, ForgeError> {
-    let mut cmd = solid_pod_rs_git::hardened_git_async();
+    // Boxed: the spawn-and-read future is large, and the merge and fork
+    // paths nest many of these; on the stack it overflowed a 2 MiB test thread.
+    Box::pin(run_command(command(cwd, git_dir, args, envs, ""), args)).await
+}
+
+/// [`run_at`] allowing the `file` transport and no other: for the fork's
+/// `clone --local` and the compare `fetch` of a head path on this host.
+pub(crate) async fn run_at_file(
+    cwd: &Path,
+    git_dir: Option<&Path>,
+    args: &[&str],
+) -> Result<Out, ForgeError> {
+    Box::pin(run_command(command(cwd, git_dir, args, &[], "file"), args)).await
+}
+
+/// The command [`run_at`] and [`run_at_file`] spawn, with `protocols` as the
+/// `GIT_ALLOW_PROTOCOL` list (empty: none).
+fn command(
+    cwd: &Path,
+    git_dir: Option<&Path>,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    protocols: &str,
+) -> tokio::process::Command {
+    let mut cmd = solid_pod_rs_git::hardened_git_transport_async(protocols);
     for k in SCRUBBED_ENV {
         cmd.env_remove(k);
     }
@@ -134,6 +161,10 @@ pub(crate) async fn run_at(
     for (k, v) in envs {
         cmd.env(k, v);
     }
+    cmd
+}
+
+async fn run_command(mut cmd: tokio::process::Command, args: &[&str]) -> Result<Out, ForgeError> {
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ForgeError::Unsupported("git binary not found in PATH".into())
@@ -285,6 +316,98 @@ mod tests {
             .lock_within("a/b", Duration::from_millis(50))
             .await
             .is_ok());
+    }
+
+    fn transports(cmd: &tokio::process::Command) -> Option<String> {
+        cmd.as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_ALLOW_PROTOCOL")
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    /// The pull-request runner allows no transport, and `file` alone for the
+    /// fork clone and compare fetch; both carry the network policy.
+    #[test]
+    fn runner_commands_carry_the_network_policy() {
+        let dir = Path::new("/nonexistent.git");
+        let local = command(dir, Some(dir), &["rev-parse", "HEAD"], &[], "");
+        let file = command(
+            dir,
+            None,
+            &["clone", "--local", "--", "/a", "/b"],
+            &[],
+            "file",
+        );
+        assert_eq!(transports(&local).as_deref(), Some(""));
+        assert_eq!(transports(&file).as_deref(), Some("file"));
+        for cmd in [&local, &file] {
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            for want in [
+                "http.followRedirects=false",
+                "http.proxy=",
+                "credential.helper=",
+            ] {
+                assert!(args.iter().any(|a| a == want), "{want} missing: {args:?}");
+            }
+        }
+    }
+
+    /// A local clone through [`run_at`] is refused (no transport); through
+    /// [`run_at_file`] it succeeds.
+    #[tokio::test]
+    async fn only_run_at_file_may_clone_locally() {
+        if !git_available() {
+            return;
+        }
+        let td = tempfile::TempDir::new().unwrap();
+        let src = td.path().join("src.git");
+        let s = src.to_str().unwrap();
+        assert!(
+            run_at(td.path(), None, &["init", "--bare", "--quiet", s], &[])
+                .await
+                .unwrap()
+                .ok()
+        );
+        let refused = td.path().join("refused.git");
+        let r = run_at(
+            td.path(),
+            None,
+            &[
+                "clone",
+                "--local",
+                "--bare",
+                "--quiet",
+                "--",
+                s,
+                refused.to_str().unwrap(),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(!r.ok(), "a clone with no transport allowed succeeded");
+        assert!(r.stderr.contains("not allowed"), "{}", r.stderr);
+        let cloned = td.path().join("cloned.git");
+        let c = run_at_file(
+            td.path(),
+            None,
+            &[
+                "clone",
+                "--local",
+                "--bare",
+                "--quiet",
+                "--",
+                s,
+                cloned.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(c.ok(), "{}", c.stderr);
     }
 
     fn git_available() -> bool {

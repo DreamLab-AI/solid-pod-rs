@@ -213,9 +213,14 @@ Creates a new pod for the given owner public key.
 
 **What it does:**
 
-1. Creates the pod directory under the configured storage root.
-2. Writes an owner-only `.acl` granting full control to the pubkey.
-3. Runs `git init -b main` and sets `receive.denyCurrentBranch=updateInstead`,
+1. Records the key as the pod's owner under
+   `<root>/.server/pod-owners/<pubkey>/admin`, the same record `POST /.pods`
+   writes for a named pod, so `solid-pod-rs-server account delete <pubkey>`
+   finds this pod.
+2. Creates the pod directory `<root>/pods/<pubkey>/` under the configured
+   storage root (a repeat for an existing pod is idempotent and answers `200`).
+3. Writes an owner-only `.acl` granting full control to the pubkey.
+4. Runs `git init -b main` and sets `receive.denyCurrentBranch=updateInstead`,
    so the pod directory is a working-tree repo the owner can clone and inspect
    over HTTP. Pushing is not served (see "Git smart-HTTP endpoints").
 
@@ -225,7 +230,7 @@ Creates a new pod for the given owner public key.
 |---|---|
 | `400 Bad Request` | `pubkey` is not valid hex or fails secp256k1 key validation. |
 | `403 Forbidden` | Missing or incorrect `X-Pod-Admin-Key`. |
-| `409 Conflict` | Pod directory already exists. |
+| `409 Conflict` | The key's account was deleted with `account delete` and its name is reserved (a tombstone under `<root>/.server/deleted-pods/`; remove that file to release it). |
 | `500 Internal Server Error` | I/O error or `git init` failure. |
 
 **Security note:** This endpoint is intended for the CF Workers ↔ agentbox

@@ -63,6 +63,26 @@ pub enum GitError {
 }
 
 impl GitError {
+    /// A fixed, generic message that is safe to show a remote client.
+    ///
+    /// The `Display` form of an error carries diagnostics: the backend's
+    /// stderr, absolute server paths (`NotARepository`, auto-init failures),
+    /// OS error text. None of that may reach a client. HTTP layers answer
+    /// with this message and send the `Display` detail to the logs only.
+    #[must_use]
+    pub fn public_message(&self) -> &'static str {
+        match self {
+            GitError::PathTraversal(_) => "invalid repository path",
+            GitError::Unauthorised(_) | GitError::Auth(_) => "unauthorised",
+            GitError::PushRefused(_) => "push refused",
+            GitError::NotARepository(_) => "repository not found",
+            GitError::BackendNotAvailable(_) => "git service unavailable",
+            GitError::BackendFailed { .. } | GitError::MalformedCgi(_) | GitError::Io(_) => {
+                "git backend error"
+            }
+        }
+    }
+
     /// Recommended HTTP status code to surface to the client.
     #[must_use]
     pub fn status_code(&self) -> u16 {
@@ -75,6 +95,35 @@ impl GitError {
             | GitError::BackendFailed { .. }
             | GitError::MalformedCgi(_)
             | GitError::Io(_) => 500,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_message_never_carries_detail() {
+        let secret = "/srv/data/alice/.git fatal: secret-stderr-marker";
+        let all = [
+            GitError::PathTraversal(secret.into()),
+            GitError::Unauthorised(secret.into()),
+            GitError::NotARepository(secret.into()),
+            GitError::BackendNotAvailable(secret.into()),
+            GitError::BackendFailed {
+                exit_code: Some(128),
+                stderr: secret.into(),
+            },
+            GitError::MalformedCgi(secret.into()),
+            GitError::Io(std::io::Error::other(secret)),
+            GitError::PushRefused(secret.into()),
+        ];
+        for e in all {
+            let m = e.public_message();
+            assert!(!m.contains("secret-stderr-marker"), "{e:?} leaked: {m}");
+            assert!(!m.contains("/srv"), "{e:?} leaked: {m}");
+            assert!(!m.is_empty());
         }
     }
 }

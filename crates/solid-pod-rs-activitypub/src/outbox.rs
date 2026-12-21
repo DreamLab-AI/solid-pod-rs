@@ -10,7 +10,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::{actor::Actor, error::OutboxError, store::Store};
+use crate::{actor::Actor, error::OutboxError, inbox::MAX_DELIVERY_QUEUE, store::Store};
 
 /// Result of submitting an activity to the outbox.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,16 +92,24 @@ pub async fn handle_outbox(
             .map_err(OutboxError::Storage)?,
     };
 
+    // Fan-out honours the delivery queue's cap: a post to a large follower
+    // list cannot grow the queue without bound. Inboxes past the cap are not
+    // queued (the store logs the first refusal) and are not counted.
+    let mut queued_inboxes = 0;
     for inbox in &inboxes {
-        store
-            .enqueue_delivery(&activity_id, inbox)
+        let queued = store
+            .try_enqueue_delivery(&activity_id, inbox, MAX_DELIVERY_QUEUE)
             .await
             .map_err(OutboxError::Storage)?;
+        if queued.is_none() {
+            break;
+        }
+        queued_inboxes += 1;
     }
 
     Ok(OutboundDelivery {
         activity_id,
-        queued_inboxes: inboxes.len(),
+        queued_inboxes,
         activity,
     })
 }

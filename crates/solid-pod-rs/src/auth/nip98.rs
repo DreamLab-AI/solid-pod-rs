@@ -115,6 +115,127 @@ pub fn verify_at(
     )
 }
 
+/// The largest `created_at` distance, either side of `now`, that a
+/// [`Nip98Window`] may accept: 60 seconds, the NIP-98 suggestion and the
+/// window of JSS, the forum (`nostr-bbs-core`) and Stratum. The estate's
+/// conformance corpus (`contracts/nip98/v1`) accepts an event exactly 60 s
+/// old and refuses one 61 s old or 61 s ahead.
+pub const MAX_WINDOW_SECS: u64 = TIMESTAMP_TOLERANCE;
+
+/// Environment variable giving [`Nip98Window::max_age_secs`] for
+/// [`Nip98Window::from_env`].
+pub const ENV_MAX_AGE_SECS: &str = "SOLID_POD_NIP98_MAX_AGE_SECS";
+
+/// Environment variable giving [`Nip98Window::max_future_secs`] for
+/// [`Nip98Window::from_env`].
+pub const ENV_MAX_FUTURE_SECS: &str = "SOLID_POD_NIP98_MAX_FUTURE_SECS";
+
+/// How far an event's `created_at` may lie from the verifier's clock.
+///
+/// The two sides are separate because they absorb different things:
+/// `max_age_secs` (the past) covers a client clock running behind **and** the
+/// time between signing and verification, which for a body-bound request
+/// includes the upload; `max_future_secs` covers only a client clock running
+/// ahead. Each is at most [`MAX_WINDOW_SECS`]; the default is 60 s on both
+/// sides, which is what every verifier in the estate accepts.
+///
+/// The window also fixes how long a replay guard must remember an event id:
+/// an event stops verifying once `now > created_at + max_age_secs`
+/// ([`Self::valid_until`]), so an id need be kept no longer than that.
+///
+/// ```
+/// use solid_pod_rs::auth::nip98::Nip98Window;
+///
+/// let w = Nip98Window::new(60, 5);
+/// assert!(w.accepts(1_000, 1_060));   // 60 s old
+/// assert!(!w.accepts(1_000, 1_061));  // 61 s old
+/// assert!(w.accepts(1_005, 1_000));   // 5 s ahead
+/// assert!(!w.accepts(1_006, 1_000));  // 6 s ahead
+/// assert_eq!(w.valid_until(1_000), 1_060);
+/// // Each side is clamped to the 60 s maximum.
+/// assert_eq!(Nip98Window::new(600, 600), Nip98Window::DEFAULT);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Nip98Window {
+    /// Oldest accepted event, in seconds before `now` (1 to 60).
+    pub max_age_secs: u64,
+    /// Furthest accepted event, in seconds after `now` (0 to 60).
+    pub max_future_secs: u64,
+}
+
+impl Nip98Window {
+    /// ±60 s: the window this verifier has always applied.
+    pub const DEFAULT: Self = Self {
+        max_age_secs: MAX_WINDOW_SECS,
+        max_future_secs: MAX_WINDOW_SECS,
+    };
+
+    /// A window of `max_age_secs` into the past and `max_future_secs` into
+    /// the future, clamped to `1..=60` and `0..=60` respectively.
+    #[must_use]
+    pub const fn new(max_age_secs: u64, max_future_secs: u64) -> Self {
+        let age = if max_age_secs == 0 {
+            1
+        } else if max_age_secs > MAX_WINDOW_SECS {
+            MAX_WINDOW_SECS
+        } else {
+            max_age_secs
+        };
+        let future = if max_future_secs > MAX_WINDOW_SECS {
+            MAX_WINDOW_SECS
+        } else {
+            max_future_secs
+        };
+        Self {
+            max_age_secs: age,
+            max_future_secs: future,
+        }
+    }
+
+    /// [`Self::DEFAULT`], with either side overridden by [`ENV_MAX_AGE_SECS`]
+    /// or [`ENV_MAX_FUTURE_SECS`]. An unparseable value is ignored; a value
+    /// above 60 is clamped to 60.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let read = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(default)
+        };
+        Self::new(
+            read(ENV_MAX_AGE_SECS, Self::DEFAULT.max_age_secs),
+            read(ENV_MAX_FUTURE_SECS, Self::DEFAULT.max_future_secs),
+        )
+    }
+
+    /// `true` when an event created at `created_at` is inside the window at
+    /// `now`.
+    #[must_use]
+    pub const fn accepts(&self, created_at: u64, now: u64) -> bool {
+        if created_at <= now {
+            now - created_at <= self.max_age_secs
+        } else {
+            created_at - now <= self.max_future_secs
+        }
+    }
+
+    /// The last second (Unix time) at which an event created at
+    /// `created_at` still verifies. A replay guard must remember the event's
+    /// id until then, and need not remember it after.
+    #[must_use]
+    pub const fn valid_until(&self, created_at: u64) -> u64 {
+        created_at.saturating_add(self.max_age_secs)
+    }
+}
+
+impl Default for Nip98Window {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// `verify_at` with an explicit [`MatchPolicy`]. The git push bridge
 /// passes [`MatchPolicy::GitLenient`]; everything else uses `verify_at`.
 pub fn verify_at_with_policy(
@@ -124,6 +245,30 @@ pub fn verify_at_with_policy(
     body: Option<&[u8]>,
     now: u64,
     policy: MatchPolicy,
+) -> Result<Nip98Verified, PodError> {
+    verify_at_with_window(
+        header,
+        expected_url,
+        expected_method,
+        body,
+        now,
+        policy,
+        Nip98Window::DEFAULT,
+    )
+}
+
+/// `verify_at_with_policy` with an explicit [`Nip98Window`]. A server that
+/// shortens its window passes it here and gives the same window to its
+/// replay guard (`auth::replay_guard::Nip98ReplayGuard::window`), so the
+/// guard remembers each id for exactly as long as it can verify.
+pub fn verify_at_with_window(
+    header: &str,
+    expected_url: &str,
+    expected_method: &str,
+    body: Option<&[u8]>,
+    now: u64,
+    policy: MatchPolicy,
+    window: Nip98Window,
 ) -> Result<Nip98Verified, PodError> {
     let token = header
         .strip_prefix(NOSTR_PREFIX)
@@ -146,7 +291,7 @@ pub fn verify_at_with_policy(
         )));
     }
     check_event_hex_fields(&event)?;
-    if now.abs_diff(event.created_at) > TIMESTAMP_TOLERANCE {
+    if !window.accepts(event.created_at, now) {
         return Err(PodError::Nip98(format!(
             "timestamp outside tolerance: event={}, now={now}",
             event.created_at

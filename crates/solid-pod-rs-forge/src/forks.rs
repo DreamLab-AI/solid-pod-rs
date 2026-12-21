@@ -371,19 +371,26 @@ impl ForgeService {
         tokio::fs::create_dir_all(&owner_dir).await?;
         // Build next to the destination under a non-listed name, then rename.
         let tmp = owner_dir.join(format!(".fork-{}.tmp", uuid::Uuid::new_v4()));
+        // The temporary fork is removed on every failure below; never through
+        // a symbolic link between the repository root and it.
+        let remove_tmp = || async {
+            if solid_pod_rs::security::contained::check_within(&self.repo_root, &tmp).is_ok() {
+                let _ = tokio::fs::remove_dir_all(&tmp).await;
+            }
+        };
         if let Err(e) = self.build_fork(&src, &tmp, owner, name).await {
-            let _ = tokio::fs::remove_dir_all(&tmp).await;
+            remove_tmp().await;
             return Err(e);
         }
         if tokio::fs::metadata(&dest).await.is_ok() {
-            let _ = tokio::fs::remove_dir_all(&tmp).await;
+            remove_tmp().await;
             return Ok(ForgeResponse::error(
                 409,
                 format!("{caller}/{target} already exists"),
             ));
         }
         if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
-            let _ = tokio::fs::remove_dir_all(&tmp).await;
+            remove_tmp().await;
             return Err(ForgeError::Io(e));
         }
         tracing::info!(
@@ -430,11 +437,10 @@ pub(crate) async fn build_fork_at(
     name: &str,
 ) -> Result<(), ForgeError> {
     let (s, t) = (src.to_string_lossy(), tmp.to_string_lossy());
-    let c = prgit::run_at(
+    let c = prgit::run_at_file(
         repo_root,
         None,
         &["clone", "--local", "--bare", "--quiet", "--", &s, &t],
-        &[],
     )
     .await?;
     if !c.ok() {

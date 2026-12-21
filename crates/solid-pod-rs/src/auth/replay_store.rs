@@ -78,6 +78,83 @@ pub enum ReplayError {
     /// was recorded. The request must be refused; uncertainty is not absence.
     #[error("replay store unavailable: {detail}")]
     Unavailable { detail: String },
+
+    /// One partition of a partitioned guard is full: the signing key, or the
+    /// client address or network the request came from, already holds as many
+    /// live event ids as it may (`crate::auth::replay_guard`), or the whole
+    /// guard holds its global bound (`ReplayScope::Global`; nothing is
+    /// evicted). For the first three only that partition is refused. An HTTP
+    /// server answers `429 Too Many Requests` with `Retry-After:
+    /// retry_after` (whole seconds, rounded up), not `401`.
+    #[error("NIP-98 {scope} partition full; retry after {retry_after:?}")]
+    RateLimited {
+        /// Which partition was full.
+        scope: ReplayScope,
+        /// When the partition's oldest live id expires, so a slot frees.
+        retry_after: Duration,
+    },
+
+    /// The event's verification window ends on a second where the
+    /// partitioned guard has already forgotten ids (`crate::auth::replay_guard`:
+    /// the clock it is given stepped back after a later reading, or
+    /// `purge_expired` was given a later time), or before the time given.
+    /// An id with that window end may have been forgotten, so the event is
+    /// refused rather than risk admitting it a second time. Treat it as
+    /// unauthenticated, like an expired event; a newly signed event is
+    /// admitted once its window ends past the forgotten ones (at most about
+    /// 120 s after a clock correction).
+    #[error(
+        "NIP-98 event's window ends where the replay guard has forgotten ids ({behind:?} before the end of that range)"
+    )]
+    WindowPassed {
+        /// How far the event's window end lies before the end of the
+        /// forgotten range it falls in (or before the time given).
+        behind: Duration,
+    },
+}
+
+/// The partition of a partitioned replay guard that refused a credential
+/// ([`ReplayError::RateLimited`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ReplayScope {
+    /// The signing key's own live ids.
+    Key,
+    /// The client address (an IPv4 address, or an IPv6 /64).
+    Address,
+    /// The client network (an IPv4 /24, or an IPv6 /48).
+    Network,
+    /// The guard as a whole: it holds its global bound of live ids, every one
+    /// still verifying, so a new id is refused rather than any live id being
+    /// evicted (ADR-2006).
+    Global,
+    /// Not a partition: the event is dated before the guard started, inside
+    /// the guard's first window, so it may have been used before a restart.
+    /// Retryable: a newly signed event is admitted (`retry_after` is how long
+    /// a client whose clock lags by as much must wait).
+    Restart,
+}
+
+impl ReplayScope {
+    /// A stable lower-case name (`key`, `address`, `network`, `global`,
+    /// `restart`) for logs and
+    /// response bodies.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::Address => "address",
+            Self::Network => "network",
+            Self::Global => "global",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+impl std::fmt::Display for ReplayScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Single-use nonce store for one-shot credentials.

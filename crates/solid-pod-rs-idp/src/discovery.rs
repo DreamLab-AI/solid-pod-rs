@@ -5,10 +5,21 @@
 //!
 //! This is deliberately *not* a re-export of
 //! `solid_pod_rs::oidc::DiscoveryDocument` because the JSS profile
-//! publishes a richer field set (notably `end_session_endpoint`,
+//! publishes a richer field set (notably
 //! `code_challenge_methods_supported`,
 //! `authorization_response_iss_parameter_supported`) that Solid
 //! clients expect.
+//!
+//! The document advertises only what this crate implements: the
+//! authorisation-code grant, `/idp/auth`, `/idp/token`, `/idp/me`, the JWKS and
+//! dynamic client registration. The provider has no introspection,
+//! revocation, end-session, refresh-token or `client_credentials` support, so
+//! those are absent rather than advertised and left to answer 404. The bundled
+//! axum binder mounts the discovery, JWKS and registration endpoints (plus the
+//! account routes); `/idp/auth`, `/idp/token` and `/idp/me` are served by
+//! the consumer calling `Provider::authorize`, `Provider::token` and
+//! `Provider::userinfo`, as the binder's own documentation explains. The
+//! `solid-pod-rs-server` crate mounts no IdP routes today.
 
 use serde::{Deserialize, Serialize};
 
@@ -29,12 +40,6 @@ pub struct DiscoveryDocument {
     pub jwks_uri: String,
     /// Dynamic Client Registration endpoint.
     pub registration_endpoint: String,
-    /// Token introspection endpoint (RFC 7662).
-    pub introspection_endpoint: String,
-    /// Token revocation endpoint.
-    pub revocation_endpoint: String,
-    /// End-session / RP-initiated logout endpoint.
-    pub end_session_endpoint: String,
     /// Supported scopes.
     pub scopes_supported: Vec<String>,
     /// Supported response types.
@@ -84,23 +89,15 @@ pub fn build_discovery(issuer: &str) -> DiscoveryDocument {
         userinfo_endpoint: format!("{base}/idp/me"),
         jwks_uri: format!("{base}/.well-known/jwks.json"),
         registration_endpoint: format!("{base}/idp/reg"),
-        introspection_endpoint: format!("{base}/idp/token/introspection"),
-        revocation_endpoint: format!("{base}/idp/token/revocation"),
-        end_session_endpoint: format!("{base}/idp/session/end"),
         scopes_supported: vec![
             "openid".into(),
             "webid".into(),
             "profile".into(),
             "email".into(),
-            "offline_access".into(),
         ],
         response_types_supported: vec!["code".into()],
         response_modes_supported: vec!["query".into(), "fragment".into(), "form_post".into()],
-        grant_types_supported: vec![
-            "authorization_code".into(),
-            "refresh_token".into(),
-            "client_credentials".into(),
-        ],
+        grant_types_supported: vec!["authorization_code".into()],
         subject_types_supported: vec!["public".into()],
         id_token_signing_alg_values_supported: vec!["ES256".into()],
         token_endpoint_auth_methods_supported: vec![
@@ -156,6 +153,30 @@ mod tests {
             .any(|s| s == "S256"));
         // Solid-OIDC marker.
         assert!(d.solid_oidc_supported.contains("solid-oidc"));
+    }
+
+    /// AW1-06: nothing in this crate serves introspection, revocation,
+    /// end-session, refresh tokens or `client_credentials`, so the document
+    /// must not advertise them.
+    #[test]
+    fn discovery_advertises_only_what_is_served() {
+        let v = serde_json::to_value(build_discovery("https://pod.example")).unwrap();
+        for key in [
+            "introspection_endpoint",
+            "revocation_endpoint",
+            "end_session_endpoint",
+        ] {
+            assert!(v.get(key).is_none(), "{key} is advertised but not served");
+        }
+        assert_eq!(
+            v["grant_types_supported"],
+            serde_json::json!(["authorization_code"])
+        );
+        assert!(!v["scopes_supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "offline_access"));
     }
 
     #[test]

@@ -53,6 +53,33 @@ actual base URL. `--port 0` requests one operating-system-assigned port.
 WebSocket reload client into served HTML. It is disabled by default and is
 intended only for local development.
 
+### Stored HTML is sandboxed by default
+
+A stored document served over LDP (`GET`
+and `HEAD`, including a container's `index.html` served to a browser) is sent
+with `Content-Security-Policy: default-src 'none'; sandbox`. It still renders,
+but it runs no script, loads no sub-resources and has an opaque origin, so
+whatever a writer stores cannot act as the pod origin. Only a `Content-Type`
+that is exactly one passive type (`text/plain`, `text/turtle`, JSON, JSON-LD,
+N-Triples, `application/octet-stream`, PNG, JPEG, GIF, WebP, `audio/*`,
+`video/*`) is served without it; HTML, SVG, XML, PDF, multi-valued, missing
+and unlisted types are sandboxed.
+
+`--serve-active-content` (or `JSS_SERVE_ACTIVE_CONTENT=true`), off by default,
+serves them without that policy, as earlier releases did; use it only when you
+host web apps from pod storage and every writer is trusted.
+`--active-content-path <prefix>` (repeatable; `JSS_ACTIVE_CONTENT_PATHS` takes a
+comma-separated list) does the same for the listed pod path prefixes only, for
+example `--active-content-path /alice/public/apps/`; every other path stays
+sandboxed. A prefix is checked at start-up (absolute, no `.` or `..` segment,
+not under `/remotestorage/`) and matches whole segments. Neither flag can be set
+by a pod's content or ACL. Both never apply
+under `/remotestorage/`, whose documents are always sandboxed, `nosniff` and a
+download. `--live-reload` injects a script, so it also needs this flag to take
+effect. Apps deployed by a git push to `/public/apps/` are stored resources and
+are sandboxed like any other, so they need the flag to run. Pages the binary generates (the Mashlib wrapper, the forge UI) are not
+pod storage and are unchanged.
+
 The write-path authenticator also accepts JSS's two-part development bearer
 token when `TOKEN_SECRET` is explicitly set to at least 32 bytes. The token is
 base64url payload plus HMAC-SHA256 signature; the payload must contain valid
@@ -199,11 +226,11 @@ the target receives it with `from` set to your authenticated identity. Bounded:
 128 sockets (8 per client address, set with `--webrtc-max-per-ip` /
 `JSS_WEBRTC_MAX_PER_IP`; the address is the socket peer, or with `--trust-proxy`
 the one the reverse proxy forwarded, so behind nginx or Caddy set `--trust-proxy`
-or every client shares one budget. With it set the proxy must overwrite
-`X-Forwarded-For` with the peer it saw, not append to a client-sent value (nginx
-`proxy_set_header X-Forwarded-For $remote_addr;`, not `$proxy_add_x_forwarded_for`),
-and strip or overwrite `Forwarded`, which is read first; otherwise a client picks its
-own budget and only the 128-socket total holds), 64 KiB frames,
+or every client shares one budget. With it set the counted address is the last
+`X-Forwarded-For` entry, the one the proxy itself wrote, so a proxy that appends
+(nginx `$proxy_add_x_forwarded_for`) or overwrites (`$remote_addr`) both work; a
+proxy that sets only `Forwarded` (whose last `for=` is then read) must drop any
+`X-Forwarded-For` the client sent), 64 KiB frames,
 120 s idle, a 1 h session limit however active, 60 frames of any kind per 10 s, and
 at most 8 queued messages per sender in one recipient's queue. The relay never says
 whether a peer is online: a message to an absent or busy peer gets no reply. No
@@ -239,8 +266,9 @@ module documentation of `remotestorage.rs` for the full authority statement.
   Applications reading with `fetch` are unaffected; a stored PDF or media file
   cannot be viewed directly in a browser tab. LDP `GET`/`HEAD` under
   `/remotestorage/` carries the same headers, whatever the ACL says and whether or
-  not the feature is on. Other LDP responses carry `nosniff` only: the pod serves
-  stored `index.html` pages by design. The names `remotestorage`, `storage` and
+  not the feature is on. Other LDP responses carry `nosniff`, and stored active
+  documents (HTML, XHTML, SVG, XML, JavaScript) also carry the sandbox CSP unless
+  `--serve-active-content` is set (see below), but are not forced to download. The names `remotestorage`, `storage` and
   the other paths this server serves cannot be registered as pod or account names.
 - Deleting a document returns its bytes to the quota. Tokens can only be
   revoked all at once, and the `remotestorage` quota bucket is separate from
@@ -312,11 +340,60 @@ authenticated caller returns `403`; a missing credential returns `401`.
 Verification is hardened three ways (closeout 0.5.0-alpha.4):
 
 - **Single-use replay guard** — every accepted NIP-98 token id is recorded in
-  a shared process-local `Nip98ReplayCache`; a re-presented token is treated as
-  unauthenticated (`extract_pubkey` returns `None`) so the WAC gate denies with
-  `401`, closing the ±120s replay window the stateless verifier leaves open.
-  Tunable via `SOLID_POD_NIP98_REPLAY_TTL_SECS` / `SOLID_POD_NIP98_REPLAY_MAX_SIZE`;
-  per-process (multi-replica deployments share no state).
+  one shared process-local `Nip98ReplayGuard` (the pod routes, the forge and
+  the git bridge use the same one) until its event can no longer be admitted;
+  a re-presented token is treated as unauthenticated, so the WAC gate denies
+  with `401`. A live id is never evicted, so no flood makes an admitted
+  request replayable. The accounting is partitioned per signing key (1,024
+  live ids), client address (2,048) and client network (8,192), with 65,536
+  in all: a verified request whose partition is full, or that arrives while
+  the guard holds its global bound, is answered `429` with `Retry-After`
+  (scope `key`, `address`, `network` or `global`). For one minute after start,
+  an event dated more than a second before the start is `429` with scope
+  `restart` (sign a new event; logged at most once a minute with a count), so
+  a restart grants no extra use of a captured one dated before it; one dated
+  after, or within about a second before, the restart can be used once more.
+
+  Who can refuse everyone's logins, against the store this replaced (10,000
+  ids for 122 s: 82 future-dated events a second from one source, everywhere):
+
+  | Deployment | Now, defaults | With the new settings |
+  |---|---|---|
+  | Directly exposed, or behind a proxy with `--trust-proxy` and real `X-Forwarded-For` | 542/s, needing ≥ 32 addresses in ≥ 8 networks; neighbours on one address or /24 lock each other out at 17/s or 68/s | same |
+  | Loopback or private proxy, no `--trust-proxy` | 542/s from one source | `--nip98-proxy-peers` naming it: same; `--nip98-local-clients` alone: 17/s (worse) |
+  | **Proxy on a public or 100.64.0.0/10 address, not trusted or named** | **17/s from one source: worse than before** | `--nip98-proxy-peers`: 542/s; `--trust-proxy`: as directly exposed |
+  | **Trusted proxy writing `unknown` or obfuscated forwarded entries** | **17/s from one source: worse than before** | fix the proxy |
+  | Clients on a private network, no proxy | 542/s from one internal host | `--nip98-local-clients`: as directly exposed |
+
+  Behind a reverse proxy set `--trust-proxy` and have the proxy write
+  `X-Forwarded-For`; if it cannot, name it with `--nip98-proxy-peers`
+  (`JSS_NIP98_PROXY_PEERS`, addresses or prefixes of at least /16 for IPv4
+  and /32 for IPv6; a wider prefix such as `0.0.0.0/0` stops the server at
+  start-up, and the named peers are listed in one start-up warning). Set
+  `--nip98-local-clients` (`JSS_NIP98_LOCAL_CLIENTS`) only when clients reach
+  the pod from private addresses themselves. The server warns at start-up
+  when the configuration suggests a proxy and neither `--trust-proxy` nor
+  `--nip98-proxy-peers` is set. Tunable via
+  `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` (never raised; above 1,048,576 the
+  server refuses to start; the per-network cap is lowered to an eighth of it
+  and the per-address cap to at most the per-network cap),
+  `SOLID_POD_NIP98_REPLAY_MAX_PER_KEY`, `…_MAX_PER_ADDRESS`,
+  `…_MAX_PER_NETWORK`, `…_MAX_UNADDRESSED` (10,000, library callers with no
+  address), `…_SESSION_MAX_USES`, `…_REFUSE_BEFORE_START` (`true`) and the
+  window (`SOLID_POD_NIP98_MAX_AGE_SECS`, `SOLID_POD_NIP98_MAX_FUTURE_SECS`,
+  at most 60 each); `SOLID_POD_NIP98_REPLAY_MAX_SIZE` and `…_TTL_SECS` are
+  retired and ignored with a warning. Memory at the default bound: about 53
+  to 75 MiB under a flood. Per-process: every replica allows one use of a
+  captured event within its window.
+
+  Server clock: if the clock ran ahead by D seconds while NIP-98 requests
+  succeeded and is then corrected, honest NIP-98 requests can be refused
+  (unauthenticated) for up to about 120 seconds, whatever D is, and again,
+  for no longer than the clock ran ahead, when the corrected clock reaches
+  those times; **a restart clears it at once**. The guard logs these
+  refusals at most once a minute with a count (`window_refusals` in its
+  stats). See `solid_pod_rs::auth::replay_guard`
+  and the CHANGELOG upgrade note for the residual risks.
 - **Fail-open compile guard** — the binary references a `const fn` that exists
   only when BIP-340 Schnorr verification is compiled in, so a build that ever
   dropped signature verification fails to compile rather than silently
@@ -376,6 +453,26 @@ OPTIONS preflights for `/_git/{pubkey}/**` are handled automatically
 (feature `git` required, which is on by default in this binary).
 
 ### Deployment
+
+> **Upgrading to 0.5.0-alpha.29: stored active content is sandboxed.** Every
+> stored resource whose type is not exactly one of `text/plain`, `text/turtle`,
+> `application/ld+json`, `application/json`, `application/n-triples`,
+> `application/octet-stream`, `image/png`, `image/jpeg`, `image/gif`,
+> `image/webp`, `audio/*` or `video/*` is now served with
+> `Content-Security-Policy: default-src 'none'; sandbox`. In a browser:
+> `text/html` and `application/xhtml+xml` (pages, a container's `index.html`)
+> render without script, styles, images, fonts or form submission and with an
+> opaque origin, so web apps and static sites hosted from pod storage (including
+> `/public/apps/`) stop working; `text/javascript` and `application/javascript`
+> run as a web or service worker lose `fetch`, `importScripts` and every other
+> network access; SVG and XML opened directly run no script; a PDF opened directly
+> is sandboxed and some browsers will not show it inline. Turtle, JSON-LD and
+> JSON are unchanged, so data clients (Mashlib, SolidOS) loaded from elsewhere
+> work as before. To opt out, use `--serve-active-content` for the whole server
+> or `--active-content-path <prefix>` for chosen paths (see
+> [Stored HTML is sandboxed by default](#stored-html-is-sandboxed-by-default));
+> only where every writer under the path is trusted. `/remotestorage/` is never
+> opted out.
 
 For the full agentbox mesh deployment (solid-pod-rs-server alongside
 `auth-worker`, R2, and the forum client) see:

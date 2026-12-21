@@ -76,6 +76,35 @@ fn network_for_chain(chain: &str) -> &'static str {
     }
 }
 
+/// The chain a pod with no `chains` configured works on: `tbtc4`, the default
+/// `/pay/.address` and `/pay/.withdraw-sats` have always named (JSS
+/// `pay.js:779-790`), whose network is `testnet4`, the network of the default
+/// mempool endpoint.
+const DEFAULT_CHAIN: &str = "tbtc4";
+
+/// The chain ids this pod accepts: the configured ones, or with none
+/// configured, [`DEFAULT_CHAIN`] alone. An empty configuration never lets the
+/// caller choose (SP-MRC20-FOLLOWUPS-PREEXISTING).
+fn enabled_chains(config: &solid_pod_rs::payments::PayConfig) -> Vec<&str> {
+    if config.chains.is_empty() {
+        vec![DEFAULT_CHAIN]
+    } else {
+        config.chains.iter().map(|c| c.id.as_str()).collect()
+    }
+}
+
+/// Whether `chain` is one of [`enabled_chains`].
+fn chain_enabled(config: &solid_pod_rs::payments::PayConfig, chain: &str) -> bool {
+    enabled_chains(config).contains(&chain)
+}
+
+/// Whether a deposit anchored on `network` is on one of [`enabled_chains`].
+fn network_enabled(config: &solid_pod_rs::payments::PayConfig, network: &str) -> bool {
+    enabled_chains(config)
+        .into_iter()
+        .any(|chain| network_for_chain(chain) == network)
+}
+
 // ---------------------------------------------------------------------------
 // Canonical storage paths (JSS parity — PAY.md "Storage layout")
 // ---------------------------------------------------------------------------
@@ -115,6 +144,16 @@ struct PaymentIntent {
 // StoragePaymentStore — the PaymentStore impl over Arc<dyn Storage>
 // ---------------------------------------------------------------------------
 
+/// Why a debit for a WAC payment grant did not happen.
+#[derive(Debug)]
+pub(crate) enum ChargeError {
+    /// The payment-state lock was not obtained (another process held it past
+    /// the wait, or the backend failed): the request may be retried.
+    Lock(crate::LockError),
+    /// The ledger refused the debit or could not be read or written.
+    Ledger(PaymentError),
+}
+
 /// [`PaymentStore`] backed by the server's [`Storage`] trait object.
 ///
 /// This is the sole ledger read/write path for the payment handlers. The
@@ -134,13 +173,30 @@ pub struct StoragePaymentStore<'a> {
 
 impl<'a> StoragePaymentStore<'a> {
     /// Atomically charge the canonical ledger for a WAC payment grant.
-    pub(crate) async fn charge_access(&self, did: &str, cost: u64) -> Result<(), PaymentError> {
-        let _transaction = crate::lock_payment_state(self.storage)
+    pub(crate) async fn charge_access(&self, did: &str, cost: u64) -> Result<(), ChargeError> {
+        self.charge_access_wait(did, cost, crate::CROSS_PROCESS_LOCK_WAIT)
             .await
-            .map_err(|e| PaymentError::Store(e.to_string()))?;
-        let mut state = self.read_state().await?;
-        state.ledger.charge(did, cost)?;
-        self.commit_state(&mut state).await
+    }
+
+    /// [`Self::charge_access`], waiting at most `wait` for another process's
+    /// payment-state lock.
+    pub(crate) async fn charge_access_wait(
+        &self,
+        did: &str,
+        cost: u64,
+        wait: std::time::Duration,
+    ) -> Result<(), ChargeError> {
+        let _transaction = crate::lock_payment_state_wait(self.storage, wait)
+            .await
+            .map_err(ChargeError::Lock)?;
+        let mut state = self.read_state().await.map_err(ChargeError::Ledger)?;
+        state
+            .ledger
+            .charge(did, cost)
+            .map_err(ChargeError::Ledger)?;
+        self.commit_state(&mut state)
+            .await
+            .map_err(ChargeError::Ledger)
     }
 
     pub fn new(storage: &'a dyn Storage) -> Self {
@@ -397,7 +453,9 @@ async fn require_did_with_body(
     req: &HttpRequest,
     body: Option<&[u8]>,
 ) -> Result<String, HttpResponse> {
-    let pubkey = crate::extract_pubkey_with_body(req, body).await;
+    let pubkey = crate::extract_pubkey_with_body(req, body)
+        .await
+        .map_err(|throttled| actix_web::ResponseError::error_response(&throttled))?;
     match agent_uri(pubkey.as_ref()) {
         Some(did) => Ok(did),
         None => Err(HttpResponse::Unauthorized()
@@ -609,13 +667,9 @@ async fn handle_mrc20_deposit(
         .clone()
         .unwrap_or_else(|| "testnet4".to_string());
 
-    if !state.pay_config.chains.is_empty()
-        && !state
-            .pay_config
-            .chains
-            .iter()
-            .any(|c| network_for_chain(&c.id) == network)
-    {
+    // The pod's configured chains decide; with none configured, only the
+    // default chain's network. The caller never chooses.
+    if !network_enabled(&state.pay_config, &network) {
         return Ok(HttpResponse::BadRequest()
             .json(serde_json::json!({"error":"deposit network not configured"})));
     }
@@ -681,6 +735,26 @@ async fn handle_mrc20_deposit(
         Ok(r) => r,
         Err(e) => return Ok(payment_error_response(e)),
     };
+
+    // (5b) Credit only a trail whose every mark is in a block. The anchor
+    // walk accepts a head still in the mempool (an intact trail), but such a
+    // transaction can be replaced (BIP-125 replace-by-fee) by one that spends
+    // the same input and pays elsewhere, and a credit made against it would
+    // outlive the coin. JSS credits on a mempool UTXO (`mrc20.js:315-327`);
+    // this server waits for confirmation, and the same proof credits once it
+    // has one (SP-MRC20-FOLLOWUPS-PREEXISTING).
+    if !result.report.is_verified() {
+        let pending = result
+            .report
+            .marks
+            .iter()
+            .find(|m| m.status.is_pending())
+            .map(|m| format!("{}:{}", m.txid, m.vout));
+        return Ok(HttpResponse::Conflict().json(serde_json::json!({
+            "error": "MRC20 anchor not yet confirmed: repeat the deposit once its transaction is in a block",
+            "pending": pending,
+        })));
+    }
 
     // Verified against the network without the payment lock; now take it, read
     // the ledger as it is, and repeat every replay check before crediting.
@@ -851,25 +925,20 @@ async fn handle_address(
         }
     };
 
-    // Chain: explicit query, else first configured chain, else tbtc4.
+    // Chain: explicit query, else the first enabled chain (the first
+    // configured one, else the default).
     let chain = query
         .chain
         .clone()
-        .or_else(|| state.pay_config.chains.first().map(|c| c.id.clone()))
-        .unwrap_or_else(|| "tbtc4".to_string());
+        .unwrap_or_else(|| enabled_chains(&state.pay_config)[0].to_string());
 
-    // If chains are configured, the requested chain must be among them.
-    if !state.pay_config.chains.is_empty() && !state.pay_config.chains.iter().any(|c| c.id == chain)
-    {
-        let enabled: Vec<&str> = state
-            .pay_config
-            .chains
-            .iter()
-            .map(|c| c.id.as_str())
-            .collect();
+    // The requested chain must be enabled: configured, or with none
+    // configured, the default. An address on any other chain would be one
+    // `/pay/.deposit` refuses to credit.
+    if !chain_enabled(&state.pay_config, &chain) {
         return Ok(HttpResponse::BadRequest().json(serde_json::json!({
             "error": format!("Chain not enabled: {chain}"),
-            "enabledChains": enabled,
+            "enabledChains": enabled_chains(&state.pay_config),
         })));
     }
 
@@ -1782,11 +1851,8 @@ async fn handle_withdraw_sats(
     let chain_id = req_body
         .chain
         .clone()
-        .or_else(|| state.pay_config.chains.first().map(|c| c.id.clone()))
-        .unwrap_or_else(|| "tbtc4".to_string());
-    if !state.pay_config.chains.is_empty()
-        && !state.pay_config.chains.iter().any(|c| c.id == chain_id)
-    {
+        .unwrap_or_else(|| enabled_chains(&state.pay_config)[0].to_string());
+    if !chain_enabled(&state.pay_config, &chain_id) {
         return Ok(HttpResponse::BadRequest().json(serde_json::json!({
             "error": format!("Chain '{chain_id}' not enabled")
         })));

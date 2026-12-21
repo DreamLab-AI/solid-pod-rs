@@ -678,7 +678,7 @@ pub(crate) async fn handle_outbox_post(
     };
     let agent = crate::agent_uri(
         crate::extract_pubkey_with_body(&req, Some(&body))
-            .await
+            .await?
             .as_ref(),
     );
     crate::enforce_write_ctx(

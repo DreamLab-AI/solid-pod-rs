@@ -13,6 +13,13 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use solid_pod_rs::notifications::{ChangeNotification, WebhookChannelManager, WebhookDelivery};
 
+/// The receivers are wiremock servers on loopback, which the default
+/// (strict) SSRF policy refuses; these tests admit loopback explicitly.
+fn loopback_manager() -> WebhookChannelManager {
+    WebhookChannelManager::new()
+        .with_ssrf_policy(solid_pod_rs::security::ssrf::SsrfPolicy::new().with_allow_loopback(true))
+}
+
 fn sample_note(object: &str) -> ChangeNotification {
     ChangeNotification {
         context: "https://www.w3.org/ns/activitystreams".into(),
@@ -43,7 +50,7 @@ async fn webhook_4xx_retains_subscription_except_410() {
 
     // max_attempts(1) means 4xx falls through to TransientRetry
     // immediately without wasting test time on back-off.
-    let mgr = WebhookChannelManager::new()
+    let mgr = loopback_manager()
         .with_max_attempts(1)
         .with_circuit_threshold(100); // don't interfere
 
@@ -110,7 +117,7 @@ async fn webhook_5xx_retry_honours_retry_after_then_succeeds() {
         .mount(&server)
         .await;
 
-    let mgr = WebhookChannelManager::new()
+    let mgr = loopback_manager()
         .with_max_attempts(3)
         .with_max_backoff(Duration::from_secs(10))
         .with_circuit_threshold(100);
@@ -151,7 +158,7 @@ async fn webhook_circuit_breaker_opens_after_threshold() {
         .await;
 
     let threshold = 3_u32;
-    let mgr = WebhookChannelManager::new()
+    let mgr = loopback_manager()
         .with_max_attempts(1) // one attempt per deliver_one → fast test
         .with_max_backoff(Duration::from_millis(10))
         .with_circuit_threshold(threshold);
@@ -188,7 +195,7 @@ async fn webhook_circuit_breaker_opens_after_threshold() {
 /// that cap — i.e. the distribution is not degenerate.
 #[test]
 fn webhook_jitter_within_window() {
-    let mgr = WebhookChannelManager::new().with_max_backoff(Duration::from_secs(10));
+    let mgr = loopback_manager().with_max_backoff(Duration::from_secs(10));
     // Cap at attempt=2 is retry_base * 4 = 2s. We assert all samples
     // lie within [0.8 * cap, cap] (±20% window) and span at least
     // ~10% of that window.

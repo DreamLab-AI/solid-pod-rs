@@ -13,10 +13,13 @@
 //!   used ([`valid_relay_url`]); anything else is reported, never dialled.
 //! * The relay host passes an injected [`SsrfCheck`] before any connection.
 //!   The workspace default ([`solid_pod_rs_nostr::DefaultSsrfCheck`]) refuses
-//!   loopback, private and metadata space. The socket resolves the name
-//!   itself, so the check narrows the target but does not pin the address (a
-//!   residual DNS-rebinding window that the JSS publisher also has; relays
-//!   are operator-configured, not caller-supplied).
+//!   loopback, private and metadata space. When the check returns the address
+//!   it approved, the TCP connection is made to exactly that address and the
+//!   WebSocket (and TLS) handshake runs over it, with the URL's host kept for
+//!   SNI and `Host`, so the name is never resolved a second time between the
+//!   check and the connect (no DNS-rebinding window), as in the mirror's relay
+//!   sessions. A check that returns no address (an operator-listed relay,
+//!   which the operator trusts by name) dials the URL as given.
 //! * Inbound frames are size-bounded and only the matching `OK` is read.
 //!
 //! # Example
@@ -157,27 +160,57 @@ pub async fn publish_to_relay(
         Ok(t) => t,
         Err(e) => return RelayResult::failed(relay, e),
     };
-    if let Err(why) = ssrf.verify_host(&target).await {
-        return RelayResult::failed(relay, format!("relay host refused: {why}"));
-    }
-    match tokio::time::timeout(timeout, exchange(event, relay)).await {
+    let pinned = match ssrf.verify_host(&target).await {
+        Ok(pinned) => pinned,
+        Err(why) => return RelayResult::failed(relay, format!("relay host refused: {why}")),
+    };
+    match tokio::time::timeout(timeout, exchange(event, relay, pinned)).await {
         Ok(result) => result,
         Err(_) => RelayResult::failed(relay, "timeout"),
     }
 }
 
+/// Open the relay socket: to the approved address `pinned` when the SSRF
+/// check returned one (the URL's host is kept for TLS SNI and `Host`, and is
+/// never resolved again), otherwise to the URL as given.
+async fn connect(
+    relay: &str,
+    pinned: Option<std::net::IpAddr>,
+    limits: WebSocketConfig,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    String,
+> {
+    let Some(ip) = pinned else {
+        return tokio_tungstenite::connect_async_with_config(relay, Some(limits), false)
+            .await
+            .map(|(ws, _)| ws)
+            .map_err(|e| e.to_string());
+    };
+    let url = url::Url::parse(relay).map_err(|e| e.to_string())?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "relay URL has no port".to_string())?;
+    let tcp = tokio::net::TcpStream::connect(std::net::SocketAddr::new(ip, port))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio_tungstenite::client_async_tls_with_config(relay, tcp, Some(limits), None)
+        .await
+        .map(|(ws, _)| ws)
+        .map_err(|e| e.to_string())
+}
+
 /// Connect, send the event, read frames until the matching `OK`.
-async fn exchange(event: &Event, relay: &str) -> RelayResult {
+async fn exchange(event: &Event, relay: &str, pinned: Option<std::net::IpAddr>) -> RelayResult {
     let limits = WebSocketConfig {
         max_message_size: Some(MAX_FRAME_BYTES),
         max_frame_size: Some(MAX_FRAME_BYTES),
         ..WebSocketConfig::default()
     };
-    let mut ws =
-        match tokio_tungstenite::connect_async_with_config(relay, Some(limits), false).await {
-            Ok((ws, _)) => ws,
-            Err(e) => return RelayResult::failed(relay, e.to_string()),
-        };
+    let mut ws = match connect(relay, pinned, limits).await {
+        Ok(ws) => ws,
+        Err(e) => return RelayResult::failed(relay, e),
+    };
     let frame = json!(["EVENT", event]).to_string();
     if let Err(e) = ws.send(Message::text(frame)).await {
         return RelayResult::failed(relay, e.to_string());
@@ -472,6 +505,38 @@ mod tests {
                 "{private}: {r:?}"
             );
         }
+    }
+
+    /// Pins every host to one address, as `DefaultSsrfCheck` pins to the
+    /// address it approved.
+    struct PinTo(std::net::IpAddr);
+    #[async_trait::async_trait]
+    impl SsrfCheck for PinTo {
+        async fn verify_host(&self, _host: &str) -> Result<Option<std::net::IpAddr>, String> {
+            Ok(Some(self.0))
+        }
+    }
+
+    /// The socket goes to the address the check approved: the relay's name
+    /// (`relay.invalid`, which never resolves) is not looked up again, so a
+    /// rebinding DNS answer cannot redirect the connection.
+    #[tokio::test]
+    async fn the_connection_is_pinned_to_the_approved_address() {
+        let (url, seen) = stub_relay(Behaviour::Accept).await;
+        let port = url.rsplit(':').next().unwrap();
+        let named = format!("ws://relay.invalid:{port}");
+        let r = publish_to_relay(
+            &event("pin"),
+            &named,
+            RELAY_TIMEOUT,
+            &PinTo(std::net::Ipv4Addr::LOCALHOST.into()),
+        )
+        .await;
+        assert!(r.ok, "{r:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // Without a pinned address the same URL is dialled by name and fails.
+        let r = publish_to_relay(&event("pin"), &named, RELAY_TIMEOUT, &AllowAll).await;
+        assert!(!r.ok);
     }
 
     #[tokio::test]

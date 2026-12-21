@@ -37,7 +37,9 @@ fn nip98_for(url: &str, method: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
-        .saturating_sub(40)
+        // Dated now (plus a distinct offset), never before the server
+        // started: for one window after start the replay guard refuses an
+        // event dated before it (scope `restart`, second independent review, finding 7).
         + SEQ.fetch_add(1, Ordering::Relaxed);
     let token = nip98::mint_with_payload(url, method, None, SK_HEX, now).expect("mint");
     format!("Nostr {token}")

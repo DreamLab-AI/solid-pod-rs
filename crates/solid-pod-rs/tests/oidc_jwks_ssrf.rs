@@ -270,3 +270,85 @@ async fn oidc_jwks_issuer_fixation_check() {
         "expected issuer-fixation error, got: {msg}"
     );
 }
+
+// --- body size cap and discovery reuse ----------------------------------
+
+fn discovery_body(base: &str) -> serde_json::Value {
+    json!({
+        "issuer": base,
+        "jwks_uri": format!("{base}/jwks"),
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token")
+    })
+}
+
+/// A discovery document larger than the cap is refused rather than buffered.
+#[tokio::test]
+async fn oidc_discovery_refuses_oversized_body() {
+    let issuer = MockServer::start().await;
+    let mut doc = discovery_body(&issuer.uri());
+    doc["padding"] = json!("x".repeat(2 * 1024 * 1024));
+    Mock::given(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(doc))
+        .mount(&issuer)
+        .await;
+    let policy = SsrfPolicy::new().with_allowlist(vec!["127.0.0.1".into()]);
+    let err = fetch_oidc_config(&Url::parse(&issuer.uri()).unwrap(), &policy, &Client::new())
+        .await
+        .expect_err("oversized discovery body must be refused");
+    assert!(err.to_string().contains("too large"), "{err}");
+}
+
+/// A JWKS larger than the cap is refused rather than buffered.
+#[tokio::test]
+async fn oidc_jwks_refuses_oversized_body() {
+    let issuer = MockServer::start().await;
+    Mock::given(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(discovery_body(&issuer.uri())))
+        .mount(&issuer)
+        .await;
+    Mock::given(path("/jwks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "keys": [], "padding": "x".repeat(2 * 1024 * 1024)
+        })))
+        .mount(&issuer)
+        .await;
+    let policy = SsrfPolicy::new().with_allowlist(vec!["127.0.0.1".into()]);
+    let err = fetch_jwks(&Url::parse(&issuer.uri()).unwrap(), &policy, &Client::new())
+        .await
+        .expect_err("oversized JWKS body must be refused");
+    assert!(err.to_string().contains("too large"), "{err}");
+}
+
+/// A JWKS cache miss reuses the cached discovery document and populates it.
+#[tokio::test]
+async fn oidc_jwks_miss_uses_cached_discovery() {
+    let issuer = MockServer::start().await;
+    Mock::given(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(discovery_body(&issuer.uri())))
+        .mount(&issuer)
+        .await;
+    Mock::given(path("/jwks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keys": []})))
+        .mount(&issuer)
+        .await;
+    let policy = Arc::new(SsrfPolicy::new().with_allowlist(vec!["127.0.0.1".into()]));
+    let fetcher = CachedFetcher::new(
+        OidcConfigCache::new(Duration::from_secs(60)),
+        // A zero TTL keeps the JWKS cache cold so every call is a JWKS miss.
+        JwksCache::new(Duration::ZERO),
+        policy,
+        Client::new(),
+    );
+    let url = Url::parse(&issuer.uri()).unwrap();
+    fetcher.jwks(&url).await.unwrap();
+    fetcher.jwks(&url).await.unwrap();
+    let reqs = issuer.received_requests().await.unwrap();
+    let discovery = reqs
+        .iter()
+        .filter(|r| r.url.path() == "/.well-known/openid-configuration")
+        .count();
+    let jwks = reqs.iter().filter(|r| r.url.path() == "/jwks").count();
+    assert_eq!(discovery, 1, "discovery must be fetched once and cached");
+    assert_eq!(jwks, 2);
+}

@@ -188,23 +188,32 @@ fn now_secs() -> u64 {
 fn load_or_create_token_key(plugin_dir: &Path) -> Result<[u8; 32], ForgeError> {
     use std::io::Write;
     let path = plugin_dir.join(".forge-token-key");
-    // A concurrent creator may win the race; read what it wrote. A file of the
-    // wrong length (a torn write) is removed and created afresh.
-    for _ in 0..4 {
-        if let Ok(bytes) = std::fs::read(&path) {
-            if bytes.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&bytes);
-                return Ok(key);
+    let read_key = |path: &Path| -> Option<[u8; 32]> {
+        let bytes = std::fs::read(path).ok()?;
+        <[u8; 32]>::try_from(bytes.as_slice()).ok()
+    };
+    // The key is written to a private temp file, fsynced, and only then
+    // published under its final name with a no-clobber `hard_link`, so a
+    // reader sees either no file or the whole key, and two creators cannot
+    // both win: the loser reads the winner's key. A wrong-length file can only
+    // be a legacy torn write; it is removed (after a second look, to narrow
+    // the window against a concurrent repair) and creation is retried.
+    for _ in 0..8 {
+        if let Some(key) = read_key(&path) {
+            return Ok(key);
+        }
+        if path.exists() {
+            if read_key(&path).is_none() {
+                let _ = std::fs::remove_file(&path);
             }
-            let _ = std::fs::remove_file(&path);
+            continue;
         }
         let mut key = [0u8; 32];
         key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        // Create with mode 0600 in the same call that creates the file, so
-        // the key is never on disk with a umask-derived mode, and refuse to
-        // overwrite (`create_new`).
+        let tmp = plugin_dir.join(format!(".forge-token-key.{}.tmp", uuid::Uuid::new_v4()));
+        // Mode 0600 in the call that creates the file, so the key is never on
+        // disk with a umask-derived mode.
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -212,12 +221,15 @@ fn load_or_create_token_key(plugin_dir: &Path) -> Result<[u8; 32], ForgeError> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        match opts.open(&path) {
-            Ok(mut f) => {
-                f.write_all(&key)?;
-                f.sync_all()?;
-                return Ok(key);
-            }
+        let written = opts.open(&tmp).and_then(|mut f| {
+            f.write_all(&key)?;
+            f.sync_all()
+        });
+        let linked = written.and_then(|()| std::fs::hard_link(&tmp, &path));
+        let _ = std::fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => return Ok(key),
+            // Another creator published first: read its key on the next pass.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
@@ -245,8 +257,10 @@ pub struct ForgeService {
     hosted: Arc<HostedStore>,
     /// Forge instance HMAC key for push tokens (persisted `0600`).
     token_key: Arc<[u8; 32]>,
-    /// Per-service single-use guard for NIP-98 event ids.
-    nip98_replay: solid_pod_rs::auth::replay::Nip98ReplayCache,
+    /// Single-use guard for NIP-98 event ids, partitioned per signing key,
+    /// client address and client network. Built from the environment unless
+    /// the embedding server shares its own ([`Self::with_nip98_guard`]).
+    nip98_guard: solid_pod_rs::auth::replay_guard::Nip98ReplayGuard,
     /// NIP-34 identity, opted-in relays and publish policies.
     #[cfg(feature = "announce")]
     announcer: Arc<nip34::Announcer>,
@@ -338,7 +352,7 @@ impl ForgeService {
             loopback: None,
             hosted,
             token_key,
-            nip98_replay: solid_pod_rs::auth::replay::Nip98ReplayCache::from_env(),
+            nip98_guard: solid_pod_rs::auth::replay_guard::Nip98ReplayGuard::from_env(),
             #[cfg(feature = "announce")]
             announcer,
             #[cfg(feature = "anchoring")]
@@ -385,26 +399,84 @@ impl ForgeService {
         &self.token_key
     }
 
+    /// Share the embedding server's NIP-98 replay guard, so a NIP-98 event is
+    /// single-use across the server's routes and the forge and one memory
+    /// bound covers both.
+    #[must_use]
+    pub fn with_nip98_guard(
+        mut self,
+        guard: solid_pod_rs::auth::replay_guard::Nip98ReplayGuard,
+    ) -> Self {
+        self.nip98_guard = guard;
+        self
+    }
+
+    /// The NIP-98 replay guard in use.
+    #[must_use]
+    pub fn nip98_guard(&self) -> &solid_pod_rs::auth::replay_guard::Nip98ReplayGuard {
+        &self.nip98_guard
+    }
+
     /// Resolve the caller identity from `req`'s `Authorization` header
     /// (forge token or NIP-98). The server may instead pass a
     /// [`ForgeAgent::Pod`] directly to [`Self::handle`] when it has a pod
     /// session; this helper is for the token/NIP-98 schemes.
+    ///
+    /// Knows no client address, so the replay guard counts every such caller
+    /// as one shared client, capped at
+    /// [`Nip98GuardConfig::max_unaddressed`](solid_pod_rs::auth::replay_guard::Nip98GuardConfig::max_unaddressed)
+    /// (10,000 live ids by default, the capacity of the store this replaced:
+    /// anyone at about 82 future-dated events a second refuses every such
+    /// caller, never evicting anyone's id), and a full partition resolves to
+    /// [`ForgeAgent::Anonymous`]. Call [`Self::resolve_agent_from`] with the
+    /// client's address instead.
+    #[deprecated(
+        since = "0.5.0-alpha.29",
+        note = "knows no client address: every caller shares one 10,000-id replay partition, so \
+                about 82 future-dated NIP-98 events a second from anyone refuse every caller \
+                (as with the alpha.28 store); use resolve_agent_from with the client's address"
+    )]
     pub async fn resolve_agent(&self, req: &ForgeRequest) -> ForgeAgent {
+        self.resolve_agent_from(req, solid_pod_rs::auth::replay_guard::ClientOrigin::Unknown)
+            .unwrap_or(ForgeAgent::Anonymous)
+    }
+
+    /// [`Self::resolve_agent`] with the client address the embedding server
+    /// trusts for the request (the socket peer, or the last forwarded entry
+    /// behind a configured trusted proxy).
+    ///
+    /// # Errors
+    ///
+    /// [`solid_pod_rs::auth::replay_store::ReplayError::RateLimited`] when a
+    /// NIP-98 event verified but its partition of the replay guard (key,
+    /// address or network) is full: answer `429` with `Retry-After`.
+    pub fn resolve_agent_from(
+        &self,
+        req: &ForgeRequest,
+        client: impl Into<solid_pod_rs::auth::replay_guard::ClientOrigin>,
+    ) -> Result<ForgeAgent, solid_pod_rs::auth::replay_store::ReplayError> {
+        let client = client.into();
         // The URL a NIP-98 event is checked against comes from the configured
         // origin when there is one, never from a forged `host_url`.
         let pinned = self.pinned_host_url(req.host_url.as_deref());
         if pinned.as_deref() != req.host_url.as_deref() {
             let mut r = req.clone();
             r.host_url = pinned;
-            return auth::resolve_agent(
+            return auth::resolve_agent_guarded(
                 &r,
                 self.token_key.as_ref(),
-                &self.nip98_replay,
+                &self.nip98_guard,
+                client,
                 now_secs(),
-            )
-            .await;
+            );
         }
-        auth::resolve_agent(req, self.token_key.as_ref(), &self.nip98_replay, now_secs()).await
+        auth::resolve_agent_guarded(
+            req,
+            self.token_key.as_ref(),
+            &self.nip98_guard,
+            client,
+            now_secs(),
+        )
     }
 
     /// The request origin the forge trusts: the origin of the configured
@@ -1527,6 +1599,42 @@ mod tests {
     use bytes::Bytes;
     use tempfile::TempDir;
 
+    /// Many threads racing to create the key all end up with the same one,
+    /// and the published file is exactly that key (never torn).
+    #[test]
+    fn concurrent_token_key_creation_yields_one_key() {
+        for _ in 0..20 {
+            let td = tempfile::tempdir().unwrap();
+            let dir = td.path().to_path_buf();
+            let barrier = Arc::new(std::sync::Barrier::new(16));
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    let dir = dir.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        load_or_create_token_key(&dir).unwrap()
+                    })
+                })
+                .collect();
+            let keys: Vec<[u8; 32]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(
+                keys.windows(2).all(|w| w[0] == w[1]),
+                "threads saw different keys"
+            );
+            assert_eq!(
+                std::fs::read(dir.join(".forge-token-key")).unwrap(),
+                keys[0]
+            );
+            let stray: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n != ".forge-token-key")
+                .collect();
+            assert!(stray.is_empty(), "temp files left behind: {stray:?}");
+        }
+    }
+
     fn req(method: &str, path: &str) -> ForgeRequest {
         ForgeRequest {
             method: method.into(),
@@ -1573,6 +1681,7 @@ mod tests {
     /// M1: with `base_url` configured, a forged `host_url` cannot make an
     /// event signed for the attacker's host satisfy the NIP-98 URL match.
     #[tokio::test]
+    #[allow(deprecated)] // exercises the no-address entry point
     async fn nip98_url_comes_from_base_url_not_a_forged_host() {
         use solid_pod_rs::auth::nip98;
         const SK: &str = "5555555555555555555555555555555555555555555555555555555555555555";
@@ -2292,6 +2401,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)] // exercises the no-address entry point
     async fn token_mint_then_resolves() {
         let (_td, svc) = service();
         // Mint a token for a NIP-98-authenticated nostr caller.

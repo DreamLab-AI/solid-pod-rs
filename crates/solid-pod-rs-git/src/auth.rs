@@ -8,12 +8,29 @@
 //! `Authorization: Nostr <b64>` scheme so that off-the-shelf
 //! HTTP-Basic Git clients (e.g. the stock `git` CLI with a credential
 //! helper) can still push/pull against a Nostr-authenticated pod.
+//!
+//! # Replay
+//!
+//! Every verified event goes through a partitioned NIP-98 replay guard
+//! (`solid_pod_rs::auth::replay_guard`, SP-NIP98-REPLAY-FILL). A git client
+//! reuses one credential across the requests of a clone, fetch or push, so
+//! an event signed for method `*` may serve up to the guard's
+//! `session_max_uses` requests inside its window, and only from the client
+//! address of its first use; any other event is single-use. Without an
+//! explicit guard ([`BasicNostrExtractor::with_replay_guard`]) every
+//! extractor in the process shares one guard built from the environment.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use solid_pod_rs::auth::replay_guard::{ClientOrigin, Nip98ReplayGuard};
+use solid_pod_rs::auth::replay_store::{ReplayError, ReplayScope};
 use thiserror::Error;
+
+/// The guard every [`BasicNostrExtractor`] without its own shares.
+static PROCESS_GUARD: LazyLock<Nip98ReplayGuard> = LazyLock::new(Nip98ReplayGuard::from_env);
 
 use crate::service::GitRequest;
 
@@ -35,6 +52,27 @@ pub enum AuthError {
     Verification(String),
 }
 
+/// Why [`BasicNostrExtractor::authorise_from`] refused a request.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum GitAuthRefusal {
+    /// The credential is missing, malformed, did not verify, is not on the
+    /// allow-list, or was already used (a replay).
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+
+    /// The credential verified, but its partition of the replay guard (its
+    /// signing key, or the client's address or network) is full. Answer `429`
+    /// with `Retry-After: retry_after`.
+    #[error("NIP-98 {scope} partition full; retry after {retry_after:?}")]
+    RateLimited {
+        /// Which partition was full.
+        scope: ReplayScope,
+        /// When a slot in it frees.
+        retry_after: Duration,
+    },
+}
+
 /// Pluggable authoriser invoked by the service on write operations.
 ///
 /// The default implementation ([`BasicNostrExtractor`]) fits the JSS
@@ -45,6 +83,23 @@ pub trait GitAuth: Send + Sync {
     /// Inspect `req` and either return `Ok(webid_or_pubkey)` — the
     /// identity string the CGI layer will expose in `REMOTE_USER` —
     /// or `Err(AuthError)`.
+    ///
+    /// Knows no client address. For [`BasicNostrExtractor`] every caller of
+    /// this method shares one replay partition of 10,000 live ids (the
+    /// guard's `max_unaddressed`): about 82 future-dated NIP-98 events a
+    /// second from anyone refuse every such caller, and a git session token
+    /// first used here can be reused by any other caller without an address.
+    /// Call [`BasicNostrExtractor::authorise_from`] with the client's address
+    /// instead. ([`crate::GitHttpService::handle`] calls this method, so an
+    /// embedder that wants per-address accounting authorises with
+    /// `authorise_from` before handing the request to the service.)
+    #[deprecated(
+        since = "0.5.0-alpha.29",
+        note = "knows no client address: with BasicNostrExtractor every caller shares one \
+                10,000-id replay partition, so about 82 future-dated NIP-98 events a second \
+                from anyone refuse every caller; use BasicNostrExtractor::authorise_from with \
+                the client's address"
+    )]
     async fn authorise(&self, req: &GitRequest) -> Result<String, AuthError>;
 }
 
@@ -62,6 +117,8 @@ pub struct BasicNostrExtractor {
     /// Allow-list of pubkeys. Empty means accept any valid NIP-98
     /// signature (the JSS default).
     allowed_pubkeys: Option<Arc<Vec<String>>>,
+    /// Replay guard; `None` is the process-wide one.
+    replay: Option<Nip98ReplayGuard>,
 }
 
 impl BasicNostrExtractor {
@@ -78,6 +135,118 @@ impl BasicNostrExtractor {
             pubkeys.into_iter().map(|p| p.to_lowercase()).collect(),
         ));
         self
+    }
+
+    /// Use `guard` for replay checks (an embedding server passes the guard
+    /// its other NIP-98 routes use, so an event is single-use across all of
+    /// them).
+    #[must_use]
+    pub fn with_replay_guard(mut self, guard: Nip98ReplayGuard) -> Self {
+        self.replay = Some(guard);
+        self
+    }
+
+    /// The replay guard in use.
+    #[must_use]
+    pub fn replay_guard(&self) -> &Nip98ReplayGuard {
+        self.replay.as_ref().unwrap_or(&PROCESS_GUARD)
+    }
+
+    /// Authorise `req` (as [`GitAuth::authorise`]) with the client address
+    /// the embedding server trusts for it (the socket peer, or the last
+    /// forwarded entry behind a configured trusted proxy), so the replay
+    /// guard can partition by address and bind a git session token to it.
+    /// `client` is an `Option<IpAddr>` (`None`: one shared, capped
+    /// unaddressed client) or a [`ClientOrigin`].
+    ///
+    /// # Errors
+    ///
+    /// [`GitAuthRefusal::RateLimited`] when the credential verified but its
+    /// partition of the guard is full; [`GitAuthRefusal::Auth`] otherwise.
+    pub fn authorise_from(
+        &self,
+        req: &GitRequest,
+        client: impl Into<ClientOrigin>,
+    ) -> Result<String, GitAuthRefusal> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.authorise_at(req, client, now)
+    }
+
+    /// [`Self::authorise_from`] at an explicit Unix time (for tests).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::authorise_from`].
+    pub fn authorise_at(
+        &self,
+        req: &GitRequest,
+        client: impl Into<ClientOrigin>,
+        now: u64,
+    ) -> Result<String, GitAuthRefusal> {
+        let client = client.into();
+        // Pull the Authorization header (case-insensitive match).
+        let auth_header = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str())
+            .ok_or(AuthError::Missing)?;
+
+        let token = if let Some(stripped) = auth_header.strip_prefix("Basic ") {
+            // Re-use the Basic-scheme extractor.
+            Self::extract_nostr_token(&format!("Basic {stripped}"))?
+        } else if let Some(stripped) = auth_header.strip_prefix("Nostr ") {
+            // Also accept a raw Nostr scheme — JSS git.js hands the
+            // request through to the normal NIP-98 middleware which
+            // handles this.
+            stripped.trim().to_string()
+        } else {
+            return Err(AuthError::Malformed("unknown Authorization scheme".into()).into());
+        };
+
+        // Wrap the raw token back into the `Nostr ` header shape that
+        // the core verifier expects.
+        let nostr_header = format!("Nostr {token}");
+        let guard = self.replay_guard();
+
+        let verified = solid_pod_rs::auth::nip98::verify_at_with_window(
+            &nostr_header,
+            &req.auth_url(),
+            &req.method,
+            // body hashing: git push bodies are large & binary; the
+            // JSS bridge verifies structure + URL + method only for
+            // compatibility with stock git clients that cannot sign
+            // the body (they have no Nostr keypair during push).
+            None,
+            now,
+            // Git push signs method `*` + repo base URL across the
+            // multi-request smart protocol; accept that leniency here
+            // (JSS git.js parity). Schnorr is still fully verified.
+            solid_pod_rs::auth::nip98::MatchPolicy::GitLenient,
+            guard.window(),
+        )
+        .map_err(|e| AuthError::Verification(format!("{e:?}")))?;
+
+        if let Some(allowed) = &self.allowed_pubkeys {
+            let pk = verified.pubkey.to_lowercase();
+            if !allowed.contains(&pk) {
+                return Err(
+                    AuthError::Verification(format!("pubkey not in allow-list: {pk}")).into(),
+                );
+            }
+        }
+
+        // Only now, with the whole event verified, is its id recorded.
+        match guard.admit_session_origin(&verified, client, now) {
+            Ok(()) => Ok(verified.pubkey),
+            Err(ReplayError::RateLimited { scope, retry_after }) => {
+                Err(GitAuthRefusal::RateLimited { scope, retry_after })
+            }
+            Err(e) => Err(AuthError::Verification(format!("replay guard: {e}")).into()),
+        }
     }
 
     /// Strip the `Basic ` prefix, base64-decode, split on the first
@@ -112,62 +281,15 @@ impl BasicNostrExtractor {
 
 #[async_trait]
 impl GitAuth for BasicNostrExtractor {
+    /// [`BasicNostrExtractor::authorise_from`] with no client address: the
+    /// replay guard partitions by key only, and a full partition is reported
+    /// as [`AuthError::Verification`].
     async fn authorise(&self, req: &GitRequest) -> Result<String, AuthError> {
-        // Pull the Authorization header (case-insensitive match).
-        let auth_header = req
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-            .map(|(_, v)| v.as_str())
-            .ok_or(AuthError::Missing)?;
-
-        let token = if let Some(stripped) = auth_header.strip_prefix("Basic ") {
-            // Re-use the Basic-scheme extractor.
-            Self::extract_nostr_token(&format!("Basic {stripped}"))?
-        } else if let Some(stripped) = auth_header.strip_prefix("Nostr ") {
-            // Also accept a raw Nostr scheme — JSS git.js hands the
-            // request through to the normal NIP-98 middleware which
-            // handles this.
-            stripped.trim().to_string()
-        } else {
-            return Err(AuthError::Malformed("unknown Authorization scheme".into()));
-        };
-
-        // Wrap the raw token back into the `Nostr ` header shape that
-        // the core verifier expects.
-        let nostr_header = format!("Nostr {token}");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        let verified = solid_pod_rs::auth::nip98::verify_at_with_policy(
-            &nostr_header,
-            &req.auth_url(),
-            &req.method,
-            // body hashing: git push bodies are large & binary; the
-            // JSS bridge verifies structure + URL + method only for
-            // compatibility with stock git clients that cannot sign
-            // the body (they have no Nostr keypair during push).
-            None,
-            now,
-            // Git push signs method `*` + repo base URL across the
-            // multi-request smart protocol; accept that leniency here
-            // (JSS git.js parity). Schnorr is still fully verified.
-            solid_pod_rs::auth::nip98::MatchPolicy::GitLenient,
-        )
-        .map_err(|e| AuthError::Verification(format!("{e:?}")))?;
-
-        if let Some(allowed) = &self.allowed_pubkeys {
-            let pk = verified.pubkey.to_lowercase();
-            if !allowed.contains(&pk) {
-                return Err(AuthError::Verification(format!(
-                    "pubkey not in allow-list: {pk}"
-                )));
-            }
-        }
-
-        Ok(verified.pubkey)
+        self.authorise_from(req, ClientOrigin::Unknown)
+            .map_err(|e| match e {
+                GitAuthRefusal::Auth(a) => a,
+                other => AuthError::Verification(other.to_string()),
+            })
     }
 }
 

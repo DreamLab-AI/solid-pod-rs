@@ -32,7 +32,9 @@ fn token(method: &str, url: &str, body: Option<&[u8]>) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
-        .saturating_sub(30)
+        // Dated now (plus a distinct offset), never before the server
+        // started: for one window after start the replay guard refuses an
+        // event dated before it (scope `restart`, second independent review, finding 7).
         + SEQ.fetch_add(1, Ordering::Relaxed);
     format!(
         "Nostr {}",

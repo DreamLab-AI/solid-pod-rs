@@ -624,7 +624,7 @@ fn assert_inert(h: &actix_web::http::header::HeaderMap, what: &str) {
 async fn stored_active_content_is_served_inert_on_every_method_and_status() {
     // Property: whatever a token holder stores, the pod origin never executes
     // it: every storage response (GET, HEAD, 304, PUT, DELETE, OPTIONS, and
-    // 401/403/404/412 bodies) is nosniff and sandboxed, and script-capable
+    // 401/403/404/412 bodies) is nosniff and sandboxed, and non-passive
     // types are additionally forced to download.
     let p = pod(true).await;
     let app = test::init_service(build_app(p.state)).await;
@@ -727,11 +727,53 @@ async fn stored_active_content_is_served_inert_on_every_method_and_status() {
 }
 
 #[actix_web::test]
+async fn multi_valued_and_unlisted_stored_types_are_downloads_even_with_the_opt_out() {
+    // Property: remoteStorage forces a download for every stored type that is
+    // not exactly one passive MIME type (a deny-list would miss
+    // `text/plain, text/html`, which browsers read as HTML), and the LDP
+    // opt-out `serve_active_content` never relaxes that.
+    for serve in [false, true] {
+        let mut p = pod(true).await;
+        p.state.serve_active_content = serve;
+        let app = test::init_service(build_app(p.state)).await;
+        let rw = mint(&app, "m:rw", None).await;
+        for (name, ct, download) in [
+            ("a.txt", "text/plain, text/html", true),
+            ("b.png", "image/png,text/html", true),
+            ("c.bin", "multipart/x-mixed-replace; boundary=x", true),
+            ("d.pdf", "application/pdf", true),
+            ("e.txt", "text/plain", false),
+            ("f.json", "Application/JSON; charset=utf-8", false),
+        ] {
+            let uri = format!("/storage/me/public/m/{name}");
+            let (s, _, _) = call(
+                &app,
+                with("PUT", &uri, Some(&rw))
+                    .insert_header(("content-type", ct))
+                    .set_payload("x"),
+            )
+            .await;
+            assert_eq!(s, StatusCode::CREATED, "{uri}");
+            for method in ["GET", "HEAD"] {
+                let (s, h, _) = call(&app, with(method, &uri, None)).await;
+                assert_eq!(s, StatusCode::OK, "{method} {uri} serve={serve}");
+                assert_inert(&h, &format!("{method} {name} serve={serve}"));
+                assert_eq!(
+                    header(&h, "content-disposition"),
+                    download.then_some("attachment"),
+                    "{method} {name} ({ct}) serve={serve}"
+                );
+            }
+        }
+    }
+}
+
+#[actix_web::test]
 async fn ldp_responses_carry_nosniff() {
     // Property: a stored document served over LDP is never content-sniffed
-    // into something else (the writer chose its type). The LDP side is NOT
-    // sandboxed: the pod serves `index.html` pages and live-reload HTML from
-    // storage by design (owner decision recorded in the CHANGELOG).
+    // into something else (the writer chose its type). Sandboxing is not
+    // asserted here: see `tests/ldp_active_content.rs` for the
+    // default sandboxing of active documents and its opt-out.
     let p = pod(true).await;
     p.storage
         .put(
@@ -1058,10 +1100,13 @@ async fn ldp_serves_remotestorage_documents_inert_even_under_a_permissive_acl() 
     // owner's own container ACL is public-read, an LDP GET of a stored HTML
     // document succeeds (the policy is theirs) but is sandboxed, nosniff and a
     // download, exactly as on `/storage/`; this holds whether or not the
-    // feature flag is on (the data may predate it) and only under the
-    // container: other LDP paths are untouched.
-    for mounted in [true, false] {
-        let p = pod(mounted).await;
+    // feature flag is on (the data may predate it) and whether or not the
+    // operator opted out of default sandboxing with `serve_active_content`
+    // (the opt-out never reaches this container). Other LDP paths are
+    // sandboxed by default and follow the opt-out.
+    for (mounted, serve) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut p = pod(mounted).await;
+        p.state.serve_active_content = serve;
         public_read_root(&p).await;
         let permissive = format!(
             "@prefix acl: <{ACL}> .\n<#p> a acl:Authorization ; \
@@ -1116,10 +1161,15 @@ async fn ldp_serves_remotestorage_documents_inert_even_under_a_permissive_acl() 
                 assert_inert(&h, &format!("{mounted} {method} {uri}"));
             }
         }
-        // Other LDP paths keep their existing headers.
+        // Other LDP paths: sandboxed by default (no forced download), and
+        // exactly as before under the opt-out.
         let (s, h, _) = call(&app, with("GET", "/site/page.html", None)).await;
         assert_eq!(s, StatusCode::OK);
-        assert!(header(&h, "content-security-policy").is_none());
+        assert_eq!(
+            header(&h, "content-security-policy").is_some(),
+            !serve,
+            "{mounted} {serve}"
+        );
         assert!(header(&h, "content-disposition").is_none());
         // A sibling that merely starts with the same letters is not the container.
         let (_, h, _) = call(&app, with("GET", "/remotestorage-x/a.html", None)).await;

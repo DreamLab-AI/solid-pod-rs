@@ -6,6 +6,496 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Summary: a security release for outbound requests. Every fetch the server makes for a caller goes through one SSRF
+check that judges every resolved address, knows NAT64, Teredo and the other special-purpose IPv6 blocks, and pins the
+connection to the addresses it judged. Webhook delivery, which had no check at all, now uses it. Also: `account
+delete` finds pods made by admin provisioning, and an MRC20 deposit is credited only once its trail is confirmed and
+only on a chain the pod configured.
+
+> **Upgrade note: stored active content is sandboxed by default (SP-LDP-HTML-SANDBOX).** Every `GET`/`HEAD` of a
+> stored resource whose type is not exactly one of `text/plain`, `text/turtle`, `application/ld+json`,
+> `application/json`, `application/n-triples`, `application/octet-stream`, `image/png`, `image/jpeg`, `image/gif`,
+> `image/webp`, `audio/*` or `video/*` now carries `Content-Security-Policy: default-src 'none'; sandbox`. What
+> changes in a browser:
+>
+> - `text/html`, `application/xhtml+xml` (a page, or a container's `index.html`): renders, but runs no script, loads
+>   no stylesheet, image, font or other sub-resource, submits no form, and has an opaque origin (no cookies, no
+>   storage). Web apps and static sites hosted from pod storage, including apps pushed to `/public/apps/`, stop
+>   working; `--live-reload` stops reloading.
+> - `text/javascript`, `application/javascript`: run as a web worker or service worker, the worker inherits
+>   `default-src 'none'` and loses `fetch`, `importScripts`, WebSocket and every other network access; a service
+>   worker also cannot be registered from a sandboxed page. A script loaded by a page that is *not* served from pod
+>   storage is not affected (a sub-resource's own policy does not govern it).
+> - `image/svg+xml`, `application/xml` and other XML opened directly: render without script or sub-resources.
+> - `application/pdf` opened directly: sandboxed; browsers that show PDFs through a plugin-style viewer may refuse to
+>   display it inline (not tested here).
+> - `text/css`, fonts, `text/markdown`, `text/csv` and any other unlisted, missing, multi-valued or `multipart/*` type
+>   carry the policy too; it matters only when one is opened as a document.
+>
+> Data reads are unchanged: Turtle, JSON-LD and JSON keep their headers, so clients such as Mashlib or SolidOS loaded
+> from elsewhere work as before. To opt out, the operator sets `--serve-active-content`
+> (`JSS_SERVE_ACTIVE_CONTENT=true`) for the whole process, or, new, `--active-content-path <prefix>` (repeatable;
+> `JSS_ACTIVE_CONTENT_PATHS` takes a comma-separated list) for named pod path prefixes only, for example
+> `--active-content-path /alice/public/apps/`. Anyone who can write under an opted-out path can run script as the pod
+> origin, so opt out only where every writer is trusted. Neither applies under `/remotestorage/`, and neither can be
+> set by a pod's content or ACL.
+
+> **Upgrade note: NIP-98 replay accounting is partitioned, and a refused credential is `429` (SP-NIP98-REPLAY-FILL).**
+> The server, the forge and the git bridge now share one `Nip98ReplayGuard` instead of one `Nip98ReplayCache`. Each
+> accepted event id is counted against its signing key (default 1,024 live ids), its client address (an IPv4 address
+> or IPv6 /64, default 2,048) and its client network (an IPv4 /24 or IPv6 /48, default 8,192), and kept only until
+> the event stops verifying (`created_at` + 60 s: about 60 s for a client with a correct clock, instead of a fixed
+> 122 s). The guard holds at most 65,536 live ids in all; at that bound it **refuses** new ids and never evicts a
+> live one, as the store it replaces did (ADR-2006), so no flood can make an admitted request replayable. Callers
+> with no address (the library entry points given none) share one partition of 10,000, the old store's size. The
+> design is the coordinating agent's, under the owner's general instruction of 2026-12-21; the owner did not choose
+> it in their own words and may reverse it. What a client sees:
+>
+> - A verified NIP-98 request whose key, address or network already holds its share, or that arrives while the guard
+>   holds its global bound, is answered `429 Too Many Requests` with `Retry-After: <seconds>` and a JSON body
+>   `{"error":"too many NIP-98 requests","reason":"nip98_rate_limited","scope":"key|address|network|global",…}`,
+>   instead of being treated as unauthenticated. A replayed event is still unauthenticated (`401` where the resource
+>   needs authentication).
+> - For one window (60 s) after the server starts, an event dated more than a second before the start is answered
+>   `429` with `Retry-After` and `{"error":"NIP-98 event dated before this server started; sign a new event and
+>   retry","reason":"nip98_event_predates_start","scope":"restart",…}`, so a restart does not grant one more use of
+>   an event captured before it. A client that signs a new event is admitted at once (one whose clock lags by L
+>   seconds waits up to L). Turn it off with `SOLID_POD_NIP98_REPLAY_REFUSE_BEFORE_START=false`.
+> - Server clock steps. The guard records the window end of every id it forgets and refuses an event whose window
+>   ends on one of those seconds (unauthenticated), so a forgotten id can never be used again whatever the clock
+>   does. After a server clock that ran ahead by D is corrected, honest events are refused for at most about 120 s
+>   (at most the client's clock lag when every event before the step was on time) for any step shorter than a day,
+>   and requests sent while the clock is ahead cannot lengthen that; and, when the
+>   corrected clock reaches the times of the forward period D seconds later, at most once more for no longer than
+>   that period lasted. Ids admitted while the clock was ahead are held until the corrected clock passes their window
+>   (up to D + 120 s). A restart clears it at once (the start rule is then harmless because the start is the
+>   corrected clock). These refusals are counted (`Nip98ReplayGuard::stats().window_refusals`) and logged at most
+>   once a minute with a running count.
+> - Nothing else changes for a client below those rates: the window is still ±60 s, every vector of the estate's
+>   NIP-98 conformance corpus passes, and a client that signs one event per request is far from its key's share.
+> - Git: an event signed for method `*` (the stock-client `Basic nostr:` credential) is accepted for up to 32
+>   requests of one clone or fetch, inside its window, from the origin of its first use (the same IPv4 address or
+>   IPv6 /64; for an unforwarded proxy or private peer, the exact same peer address); before, it was not checked for
+>   replay at all.
+>
+> **Who can lock whom out, against the store this replaces.** Lockout cost is the rate of valid signed events
+> (fresh keys, dated 60 s ahead, so each id lives 121 s) at which honest NIP-98 requests start being refused; an
+> attacker who sends its quota at the start of each second refuses about all of them at that rate. The original
+> store held 10,000 ids for 122 s: 82 a second from one source, in every deployment. Figures from the independent
+> reviews of 21 December 2026 and this release's tests.
+>
+> | Deployment shape | Original store | Now, defaults | Now, with the new settings | Who can cause it now |
+> |---|---|---|---|---|
+> | Directly exposed | 82/s | 542/s, needing ≥ 32 addresses in ≥ 8 networks (IPv4 /24s or IPv6 /48s); 17/s locks out one address, 68/s one network | same | everyone: a multi-network attacker (cheap where IPv6 /48s are free); an address or network: anyone sharing it |
+> | Behind a proxy, `--trust-proxy` on and the proxy writing real addresses | 82/s | as directly exposed | same | as directly exposed |
+> | **Behind a trusted proxy that writes `unknown` or obfuscated `for=` nodes** | 82/s | **17/s: every client is the proxy's one address partition. WORSE than the original** | same until the proxy writes real addresses | any one client |
+> | Behind a loopback or private proxy, no `--trust-proxy` | 82/s | 542/s from one source (honest capacity about 1,074 on-time requests a second) | `--nip98-proxy-peers` naming it: same. `--nip98-local-clients` without naming it: **17/s, worse** | any one client, unauthenticated |
+> | **Behind a proxy on a public or 100.64.0.0/10 address (cloud load balancer, Kubernetes, Tailscale), no `--trust-proxy`** | 82/s | **17/s: one shared address partition. WORSE than the original** | `--nip98-proxy-peers` naming it: 542/s from one source; `--trust-proxy`: as directly exposed | any one client |
+> | Clients on a private network (LAN, VPC, campus), no proxy | 82/s | 542/s from one internal host; no per-address isolation | `--nip98-local-clients`: as directly exposed (17/s one address, 68/s one /24) | any internal host (defaults); neighbours (setting on) |
+> | Library embedder with no client address (`ForgeService::resolve_agent`, `GitAuth::authorise`, both deprecated) | 82/s (forge); git had no replay check and no lockout | 82/s (10,000-id partition); for git that is a new lockout where there was none | the `*_from` forms with the address: as directly exposed | any caller of that entry point |
+>
+> So the sentence "one party can no longer lock every user out" is true only directly exposed or behind a correctly
+> trusted proxy. Behind an unconfigured local proxy, a named proxy, or on a private network at the defaults, one
+> unauthenticated source still can, at about 542 events a second instead of 82; in the two shapes marked WORSE it
+> takes 17 a second until the operator acts.
+>
+> **Residual risks an operator accepts.**
+> - Behind an unconfigured local proxy, a named proxy, or on a private network at the defaults: one unauthenticated
+>   source can refuse every NIP-98 request at about 542 events a second for as long as it keeps sending; there is no
+>   per-address isolation there.
+> - Behind a proxy on a public or 100.64.0.0/10 address without `--trust-proxy` or `--nip98-proxy-peers`, or a
+>   trusted proxy writing unusable forwarded entries: one source does it at 17 a second.
+> - Elsewhere: 32 addresses in 8 networks (cheap with IPv6 where /48s are handed out freely) do it at about 542 a
+>   second. Neighbours on one address, /24 or /48 lock each other out at 17 or 68 a second; anyone sharing a
+>   client's exact address (or /64) can replay that client's git session tokens up to 31 times inside their window.
+>   `Retry-After` reaches about 121 s while a partition is held full.
+> - A restart refuses events dated more than a second before it for one window (each refusal counted in
+>   `restart_refusals` and logged at most once a minute with a count), but an event captured before a restart and
+>   dated after, or within about a second before, the restart instant (a client clock running ahead, or an on-time
+>   event used in the last second before the restart) can still be used once more; every replica allows one use of
+>   a captured event within its remaining window (at most 120 s), because replicas share no state.
+> - Replay protection relies on the server's clock: after it steps back, honest events are refused until it catches
+>   up (never the reverse).
+> - Everything depends on the proxy honestly writing the last `X-Forwarded-For` entry when `--trust-proxy` is on.
+> - Memory: at the default bound of 65,536 live ids, about 53 MiB for a fresh-key flood from one source (about 850
+>   bytes per id) and up to about 75 MiB in the worst case (a distinct IPv6 /64 per id, about 1.2 KiB per id), as
+>   the review measured, against about 1.4 MiB for the old store at 10,000. Hash-map capacity is released after a
+>   purge that leaves a map under a quarter full. At the ceiling (1,048,576) the worst case is about 1.2 GiB.
+>
+> What an operator must do behind a reverse proxy: enable `--trust-proxy` (`JSS_TRUST_PROXY`) and have the proxy
+> write `X-Forwarded-For` with real addresses (as for the WebRTC and notification limits); or, if the proxy cannot,
+> name it with `--nip98-proxy-peers` (`JSS_NIP98_PROXY_PEERS`, comma-separated addresses or prefixes; default empty),
+> which exempts it from the per-address limits explicitly instead of by the private-range rule. A named prefix must be a
+> host or a small subnet: one shorter than /16 (IPv4) or /32 (IPv6), or an IPv4-mapped prefix mapping to such an
+> IPv4 one (`0.0.0.0/0`, `::/0`, `::ffff:0:0/96`) stops the server at start-up with exit status 2 and a message
+> naming the entry, and the named peers are listed in one start-up warning, so an operator sees what is exempt. Without either,
+> every client arrives from the proxy's address. The server warns at start-up when the configuration suggests a
+> proxy (the public base URL is https on a plain-HTTP listener, or the listener is bound to a loopback, private or
+> 100.64.0.0/10 address) and neither is set, and logs once at runtime when an address partition of a loopback,
+> private or 100.64.0.0/10 address fills. A deployment whose clients connect from a private network themselves sets
+> `--nip98-local-clients` (`JSS_NIP98_LOCAL_CLIENTS`, default off) to give them the normal per-address limits; with
+> it on, a proxy on a private address that is not named is one shared partition again (17 a second). Settings
+> (environment): `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` (the global bound, default 65,536; never raised; above
+> 1,048,576 the server refuses to start), `SOLID_POD_NIP98_REPLAY_MAX_PER_KEY` (1,024),
+> `SOLID_POD_NIP98_REPLAY_MAX_PER_ADDRESS` (2,048; lowered with a warning to at most the per-network cap),
+> `SOLID_POD_NIP98_REPLAY_MAX_PER_NETWORK` (8,192; lowered with a warning to `MAX_ENTRIES / 8`, so raising the caps
+> for a CGNAT pool needs `MAX_ENTRIES` raised too), `SOLID_POD_NIP98_REPLAY_MAX_UNADDRESSED` (10,000; at most
+> `MAX_ENTRIES`), `SOLID_POD_NIP98_REPLAY_SESSION_MAX_USES` (32), `SOLID_POD_NIP98_REPLAY_REFUSE_BEFORE_START`
+> (`true`), and the window, `SOLID_POD_NIP98_MAX_AGE_SECS` and `SOLID_POD_NIP98_MAX_FUTURE_SECS` (each 60 by default
+> and at most 60; the corpus needs the age side at 60). **Retired, ignored with a warning (once per process):**
+> `SOLID_POD_NIP98_REPLAY_TTL_SECS` and `SOLID_POD_NIP98_REPLAY_MAX_SIZE` (it sized a store that refused when full;
+> reading it as the new bound would have changed its meaning, so set `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` instead: a
+> deployment that set `MAX_SIZE=1000` to limit memory now uses up to the default bound's 53 to 75 MiB under attack
+> unless it sets `MAX_ENTRIES=1000`, which also lowers the per-network and per-address caps to 125). Logged at
+> `warn`, at most once a minute per kind, with keys cut to 8 hex digits and addresses to their /24 or /48:
+> "partition full" (with the scope and `Retry-After`) and "window has passed" (after a clock step); counters in
+> `Nip98ReplayGuard::stats` (`global_refusals`, `restart_refusals`, `window_refusals`; `evictions` is always 0). The network prefix lengths (/24, /48) are fixed in this release.
+
+Release preparation (not released): every crate of the workspace moves together, so this is `0.5.0-alpha.29` for all
+eight (`solid-pod-rs`, `-git`, `-nostr`, `-idp`, `-didkey`, `-activitypub`, `-forge`, `-server`). It carries breaking
+API changes, which the pre-release line permits but which a caret requirement such as `"0.5.0-alpha.28"` picks up on
+`cargo update`:
+
+- `solid-pod-rs`: `WebhookChannelManager::with_client` is removed; `SsrfError` gains `UnsupportedScheme` and
+  `WebhookDelivery` gains `Refused`, and neither enum is `#[non_exhaustive]`, so an exhaustive `match` stops compiling.
+  `SsrfPolicy::approve`, `approve_url`, `check_resolved`, `ApprovedTarget` and the `ssrf-client` feature
+  (`pinned_client_builder`) are additions, as is `security::contained::check_within`; no existing signature
+  changed.
+- `solid-pod-rs-server` (library): `cli::run_account_delete` returns `AccountDeleteOutcome`; `AppState` gains the
+  public fields `serve_active_content` and `active_content_paths` (a struct literal must name them), and
+  `parse_active_content_paths` is an addition.
+- `solid-pod-rs`: additions `oidc::check_webid_profile_declares_issuer`, `webid::extract_oidc_issuers_for_webid`;
+  `oidc::check_profile_declares_issuer` is deprecated.
+- `solid-pod-rs`: additions `auth::replay::Nip98ReplayCache::capacity_refusals` and
+  `auth::replay::FULL_WARNING_INTERVAL`.
+- NIP-98 replay guard (SP-NIP98-REPLAY-FILL). `solid-pod-rs`: new module `auth::replay_guard` (feature
+  `nip98-replay`) with `Nip98ReplayGuard` (`new`, `with_start`, `from_env`, `admit`, `admit_origin`,
+  `admit_session`, `admit_session_origin`, `purge_expired`, `stats`), `Nip98GuardConfig` (`from_env`,
+  `try_from_env`; fields include `max_unaddressed` and `refuse_before_start`), `GuardConfigError`
+  (`AboveCeiling`), `Nip98GuardStats` (`global_refusals`, `restart_refusals`, `window_refusals`), the `DEFAULT_*` (including
+  `DEFAULT_MAX_UNADDRESSED`), `ENV_*` (including `ENV_MAX_UNADDRESSED`, `ENV_REFUSE_BEFORE_START`),
+  `MAX_ENTRIES_CEILING`, `MIN_NETWORKS_AT_BOUND` and `GUARD_WARNING_INTERVAL` constants, `ClientOrigin` (how the
+  client address is known), `PeerPolicy` (named proxy peers, `proxies()`, and the local-peer switch) with `InvalidProxyPeer` (`NotAnAddress`, `TooBroad`) and `MIN_PROXY_PREFIX_V4` / `MIN_PROXY_PREFIX_V6`,
+  `is_local_peer` and `is_shared_address`; the config, stats and `ClientOrigin` are `#[non_exhaustive]`.
+  `auth::nip98` gains `Nip98Window`, `MAX_WINDOW_SECS`, `ENV_MAX_AGE_SECS`, `ENV_MAX_FUTURE_SECS` and
+  `verify_at_with_window`; `auth::replay_store::ReplayError` gains `RateLimited { scope, retry_after }` and
+  `WindowPassed { behind }` (the enum is `#[non_exhaustive]`, so no `match` breaks), with a new `ReplayScope`
+  (`Key`, `Address`, `Network`, `Global`, `Restart`; `#[non_exhaustive]`; also re-exported from `auth::replay`).
+  `Nip98ReplayCache` and the `ReplayStore` seam are unchanged and still exported.
+  `solid-pod-rs-forge`: additions `auth::resolve_agent_guarded`, `ForgeService::with_nip98_guard`,
+  `ForgeService::nip98_guard` and `ForgeService::resolve_agent_from` (both take `impl Into<ClientOrigin>`; an
+  `Option<IpAddr>` still works); `auth::resolve_agent` (store-based) is deprecated; `ForgeService::resolve_agent`
+  keeps its signature but is **deprecated**: it knows no address, so every caller shares one 10,000-id partition
+  (82 future-dated events a second from anyone refuse every such caller, as with the alpha.28 store), and a full
+  partition resolves to anonymous. `solid-pod-rs-git`: depends on `solid-pod-rs` with `nip98-replay`, which also
+  pulls in `lru` and the `tokio-runtime` feature; additions `GitAuthRefusal`, `BasicNostrExtractor::with_replay_guard`,
+  `replay_guard`, `authorise_from` and `authorise_at` (both take `impl Into<ClientOrigin>`); the trait method
+  `GitAuth::authorise` keeps its signature but is **deprecated** (calling it warns; implementing it does not): for
+  `BasicNostrExtractor` it records each event in a process-wide guard as the one shared unaddressed client (10,000
+  ids: a new lockout at 82 a second where alpha.28 had no replay check), a full partition is
+  `AuthError::Verification`, and an embedder that calls it twice for one request is refused the second time.
+  `GitHttpService::handle` still calls it. `solid-pod-rs-server` (library): additions `Nip98Throttled`
+  (`ResponseError`, `429`), `scheme::client_ip`, `scheme::nip98_origin`, `scheme::nip98_origin_with`,
+  `scheme::nip98_origin_for` and `scheme::proxy_suspected`; `AppState` gains the public field `nip98_peers` (a
+  struct literal must name it); binary flags `--nip98-proxy-peers` (`JSS_NIP98_PROXY_PEERS`) and
+  `--nip98-local-clients` (`JSS_NIP98_LOCAL_CLIENTS`).
+- `solid-pod-rs-idp`: additions `MAX_REGISTERED_CLIENTS`, `UNUSED_REGISTRATION_TTL`, `REGISTRATION_IDLE_TTL` and
+  `ClientStore::registered_len`; a dynamically registered client now lapses (a behaviour change for an embedder that
+  registers a client and completes no login with it within an hour, or none for 30 days: only redeeming a code
+  issued to it counts as use).
+- `solid-pod-rs-nostr`: `Relay::store()` is no longer public. `solid-pod-rs-idp`: `DiscoveryDocument` loses
+  `introspection_endpoint`, `revocation_endpoint` and `end_session_endpoint`; additions `ClientStore::with_ssrf_policy`,
+  `CLIENT_FAILURE_CACHE_TTL`, `MAX_CLIENT_DOCUMENT_BYTES` and `MAX_CLIENT_CACHE_ENTRIES`, and `RegError` derives
+  `Clone`. `solid-pod-rs-git`: `GitError` gains `public_message`; additions `hardened_git_transport`,
+  `hardened_git_transport_async`, `hardened::NETWORK_CONFIG`, `NETWORK_ENV` and `NETWORK_ENV_REMOVED`, and
+  `hardened_git()` now allows no transport (a behaviour change for a library caller that cloned or fetched with it).
+  `solid-pod-rs-activitypub`: `store::registrable_domain` and `Store::follower_count_for_domain` are additions.
+- Wire: stored documents over LDP are sandboxed by default (`--serve-active-content`, or `--active-content-path` per
+  prefix, opts out); git error bodies are generic; IdP discovery lists fewer endpoints and grants; a lock timeout on a
+  paid resource is 503; `/.well-known/solid` no longer carries `solid_oidc_issuer`; `/_admin/provision` answers 409
+  for a deleted key; `/pay/.deposit` answers 409 for an unconfirmed trail and 400 for an unconfigured chain; an IdP
+  Client Identifier Document over 256 KiB is refused and a failed one is not fetched again for 30 s; an
+  operator-configured mirror clone URL that redirects no longer works.
+- Operators: `account delete` refuses (deleting nothing) when `pods/` or `.server/` under `--root` is a symbolic link.
+- Wire, NIP-98: a verified credential over its key's, address's or network's share, or arriving while the guard
+  holds its global bound, or dated before the server started within its first minute (scope `restart`), is `429`
+  with `Retry-After` (see the upgrade note); after a backward clock step an event whose window ends where the
+  guard has forgotten ids is unauthenticated (at most about 120 s after a correction); git `*` credentials are now replay-checked. Operators: the server refuses to
+  start (exit 2) when `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` is above 1,048,576 or `--nip98-proxy-peers` has an entry
+  that is not an address or prefix, or is a prefix shorter than /16 (IPv4) or /32 (IPv6). Forge: an announcement to a relay that the SSRF
+  check approved by address is sent over a connection pinned to that address.
+
+### Fixed
+
+- **NIP-98: the replay store is partitioned, and refusing every user's login now costs far more than one source at
+  82 events a second, except in two deployment shapes (SP-NIP98-REPLAY-FILL).** The replay store was one bounded
+  store shared by everyone and refused every new credential when full; about 82 valid signed events a second from
+  fresh keys (unauthenticated, from any address) kept the default store full. On the server, the forge and the git
+  bridge it is replaced by `Nip98ReplayGuard`: one implementation and one shared instance, called at three sites
+  (`nip98_verify_and_record` in the server, `auth::resolve_agent_guarded` in the forge, and
+  `BasicNostrExtractor::authorise_from` in the git bridge, which had no replay check). It is partitioned per signing
+  key, client address and client network, keeps ids only while their event can still be admitted, answers a full
+  partition with `429` + `Retry-After`, and at its global bound refuses new ids and never evicts a live one, so
+  replay protection is never worse than the old store's for anyone not sharing the victim's exact address. What is
+  true of availability depends on the deployment (the table in the upgrade note): directly exposed or behind a
+  correctly trusted proxy, one address or network refuses only itself and refusing everyone takes at least 32
+  addresses in at least 8 networks at about 542 events a second; behind an unconfigured local proxy, a named proxy
+  or on a private network at the defaults, one unauthenticated source can still refuse everyone, at about 542 a
+  second instead of 82; behind a proxy on a public or 100.64.0.0/10 address that is neither trusted nor named, or a
+  trusted proxy writing `unknown`/obfuscated forwarded entries, one source does it at 17 a second, **worse than the
+  old store** until the operator sets `--nip98-proxy-peers` or `--trust-proxy` (or fixes the proxy). An intermediate
+  revision of this branch evicted a live id at the global bound; the first independent review showed that let a party
+  outside the victim's address make the victim's request replayable (37 addresses when 5 are in the victim's /24;
+  132 IPv6 /48s against a victim behind a large NAT; one host on the entry points with no address), so it was
+  withdrawn before release. The second independent review then found: the global bound could be raised without limit by raising a cap
+  (now never raised; caps are lowered to fit it, with a 1,048,576 ceiling); an unusable trusted forwarded entry
+  dodged the per-address limit (now the peer); internal hosts could reuse each other's git tokens (now bound to the
+  exact peer); proxies on 100.64.0.0/10 or public addresses had no remedy (now `--nip98-proxy-peers`) and private
+  networks no opt-out (now `--nip98-local-clients`); a clock step forward and back, or a step back after expiry,
+  reopened a live id (now every forgotten window end is recorded and refused); a restart granted one more use (now refused for one
+  window); and the no-address entry points had a 2,048-id partition (now 10,000, deprecated). The design is the
+  coordinating agent's recommendation under the owner's general instruction of 2026-12-21 ("follow your own
+  recommendations and re-engineer around the design toward best utility"); the owner did not choose it in their own
+  words and may reverse it; ADR-2002 and ADR-2006 carry notes. Tests: `crates/solid-pod-rs/tests/nip98_replay_partitions.rs`
+  (replacing the pinned `nip98_replay_owner_decision_pinned.rs`), `nip98_replay_eviction_attacks.rs`,
+  `nip98_replay_proxy_capacity.rs`, `nip98_replay_{memory_bound,ceiling,session_binding,proxy_peers,proxy_prefix_bound,
+  clock,clock_correction,restart,refusal_logging,unaddressed,legacy_warning_once}.rs`, the server's
+  `nip98_proxy_warning.rs`, `nip98_forwarded_fallback.rs` and `nip98_proxy_peers_startup.rs`, `nip98_conformance_corpus.rs` (the forum's 17-vector corpus, vendored), and unit
+  tests in each crate.
+- **IdP: dynamic client registration is bounded.** `register_client` held every registration for ever; a store now
+  holds at most 4,096, drops a registration that has completed no login after an hour and one idle for 30 days, and,
+  when full, drops lapsed ones, then the oldest never-used one, then the least recently used. A registration counts
+  as used only when an authorization code issued to it is redeemed at the token endpoint (an intermediate revision
+  counted any lookup, and `Provider::authorize` looks the client up before any login check, so 4,096 pairs of
+  register plus one unauthenticated authorize displaced every idle legitimate client; both independent
+  reviews). A flood now displaces only its own entries and registrations that have not completed a login yet; a
+  displaced client gets `invalid_client` ("unknown: <id>") at authorize and must register again. Boot-time clients
+  (`ClientStore::insert`) are never dropped. The server binary does not mount the IdP, so this reaches library
+  embedders only. Test: `provider::tests::registration_flood_does_not_displace_a_client_that_logged_in`.
+- **Forge: relay publish is pinned to the approved address.** `publish_to_relay` checked the relay host with the SSRF
+  policy and then let the socket resolve the name again (a DNS-rebinding window). It now connects to the address the
+  check approved, keeping the host for TLS and `Host`, as the mirror's relay sessions do.
+
+- **Behaviour change: `account delete` finds every pod an account owns, however it was created
+  (SP-ACCOUNT-DELETE-MISSES-ADMIN-PODS).** Before, it found only pods `POST /.pods` made (`<root>/<name>/`), so a pod
+  `/_admin/provision/<pk>` made (`<root>/pods/<pk>/`) could not be deleted, and the deleted-name tombstone did not
+  stop the admin route re-creating it. Both creation routes now record ownership the same way, before anything else of
+  the pod, under `<root>/.server/pod-owners/<account>/` (`named` or `admin`), and `account delete` reads that one
+  record. Pods made before this release are recognised as before (a card or layout record for a named pod) or by the
+  owner ACL `/_admin/provision` wrote for `did:nostr:<pk>`. `account delete <pk>` (64 lower-case hex) removes both the
+  named pod `<pk>` and the admin pod `pods/<pk>`, each with the sidecars beside it (`.acl`, `.meta` and their
+  `.meta.json`); nothing else is destroyed (not `pods/` itself, not the IdP account store, not invites).
+  `/_admin/provision/<pk>` now answers 409 for a tombstoned key. A recorded pod whose directory is missing, and a
+  delete that stopped part-way (tombstone written), are finished by running the command again instead of failing with
+  "no such pod". A damaged record, or a symlink at a recorded pod's place, deletes nothing.
+- **Behaviour change: nothing is deleted through a symbolic link below the storage root
+  (SP-ACCOUNT-DELETE-SYMLINK-PARENT).** `account delete` checked only the last component of a pod's path, so with
+  `<root>/pods` a link to another directory it removed `<that directory>/<pk>` and its sidecars, and with
+  `<root>/.server` a link it read the owner record and wrote the tombstone through it. It now walks every component
+  from `--root` down to each pod, sidecar, record and tombstone, and fails, deleting nothing, if one is a symbolic
+  link, is not a directory where one is needed, or leaves the root (`--root` itself may be a link). A deployment that
+  links `pods/` or `.server/` elsewhere must point `--root` at the real tree or use a bind mount. The same check now
+  guards every other directory-tree removal of the server and forge: the mirror's candidate, staging and stale
+  quarantine stores, the migration's staging and candidate stores, the fork's temporary clone, and the git push
+  quarantine. New: `security::contained::check_within` in `solid-pod-rs`.
+- **NIP-98 replay store: a full store is counted and logged (SP-NIP98-REPLAY-FILL, part).** When
+  `Nip98ReplayCache` refuses a new credential because it is full of unexpired ids, it now counts the refusal
+  (`Nip98ReplayCache::capacity_refusals`, new) and logs one `warn` ("NIP-98 replay store full …", with the capacity,
+  TTL and running count) at most every 60 s (`FULL_WARNING_INTERVAL`, new). The server no longer logs each such
+  refusal as "replay rejected". Re-verified, unchanged: the server and the forge record an event id only after the
+  whole event verified (signature, kind, URL, method, window, bound body). How insertions are limited remains an
+  owner decision (ADR-2002, note of 2026-12-21).
+- **Behaviour change: an MRC20 deposit is credited only once its trail is confirmed (SP-MRC20-FOLLOWUPS-PREEXISTING).**
+  `POST /pay/.deposit` credited a trail whose head mark was still in the mempool. Such a transaction can be replaced
+  by fee (BIP-125) with one that spends the same input and pays elsewhere, and the credit outlived the coin. A deposit
+  whose trail is not wholly in blocks now answers 409 (`pending` names the unconfirmed outpoint) and credits nothing;
+  the same proof credits once it confirms. This diverges from JSS, which credits on a mempool UTXO. Clients that
+  deposit the proof `.buy` or `.withdraw` returned must wait for a block. `verify_mrc20_anchor` itself is unchanged
+  (it still reports a pending head as intact); the credit decision is the server's.
+- **Behaviour change: with no `PayConfig::chains` configured, the caller no longer chooses the chain.** The deposit
+  route accepted any `anchor.network`, and `/pay/.address?chain=` and `/pay/.withdraw-sats` any chain id, when no
+  chains were configured. They now accept only the documented default chain, `tbtc4` (network `testnet4`, that of the
+  default mempool endpoint), and answer 400 otherwise (`deposit network not configured`, `Chain not enabled`). A
+  deployment that wants another chain configures it. The stock `solid-pod-rs-server` binary configures no token, so
+  its MRC20 deposit route was not reachable; embedders that set `PayConfig` are affected.
+- **Behaviour change: a payment-ledger lock timeout on a paid resource is `503`, not `403`
+  (SP-LEDGER-LOCK-TIMEOUT-403).** When WAC grants a request whose rule carries an `acl:PaymentCondition`, a debit that
+  could not take the payment-state lock (another process held it past the 30 s wait) now answers `503` with
+  `Retry-After: 1`, and a ledger that cannot be read or written answers `500`; only a debit the ledger refuses is still
+  the caller's `403`. Before, all three were `403`, so a client did not retry. Minting a name for `POST` now waits at
+  most one 30 s deadline in total, not up to 30 s for each of its 64 attempts.
+- **Breaking (server library API):** `solid_pod_rs_server::cli::run_account_delete` returns `AccountDeleteOutcome`
+  (`removed`, `already_gone`) instead of the one removed `PathBuf`. New: `cli::PodKind`, `cli::record_pod_owner`,
+  `cli::recorded_pods`.
+
+### Security
+
+- **Behaviour change: NAT64, Teredo and other special-purpose IPv6 addresses are refused as outbound targets
+  (SP-SSRF-NAT64-TEREDO).** `64:ff9b::/96` and the IPv4-translated `::ffff:0:0:0/96` are judged by the IPv4 address
+  they embed (so `64:ff9b::a00:1` is private 10.0.0.1); the local-use NAT64 prefix `64:ff9b:1::/48` is never public;
+  Teredo (`2001::/32`), benchmarking, ORCHID, documentation (including `3fff::/20`) and SRv6 SID space are reserved.
+  Before, all of these passed as public. This applies to every caller of `SsrfPolicy::classify`: the proxy route, MCP
+  federation, WebID and `did:nostr` resolution, OIDC discovery and JWKS fetches, client-identifier documents,
+  ActivityPub delivery and key fetches, and forge relay and clone checks.
+- **Behaviour change: `SsrfPolicy::resolve_and_check` refuses a host if any resolved address is blocked, not only the
+  first, and refuses schemes other than `http` and `https`** (new `SsrfError::UnsupportedScheme`). New
+  `SsrfPolicy::approve` / `approve_url` return an `ApprovedTarget` with every judged address; `check_resolved` is the
+  I/O-free decision; the new `ssrf-client` feature (enabled by every feature that makes HTTP requests) adds
+  `pinned_client_builder`, a `reqwest` builder that reaches only the approved addresses, uses no environment proxy and
+  never follows a redirect.
+- **Behaviour change for embedders: webhook delivery is SSRF-checked (SP-WEBHOOK-NO-SSRF-GUARD).**
+  `WebhookChannelManager` re-runs the check on every attempt, connects only to the approved addresses and no longer
+  follows redirects. The default policy is strict, so a webhook on loopback, a private network, link-local, CGNAT or
+  metadata space is refused: the new `WebhookDelivery::Refused` outcome, and the subscription is dropped (as for a
+  `410`) without tripping the circuit breaker. Pass an explicit policy with `with_ssrf_policy` (for example
+  `SsrfPolicy::from_env()` with the receiver's host on `SSRF_ALLOWLIST`) to reach an internal receiver.
+  `with_client` is removed (an injected client could not be pinned); `with_timeout` sets the per-attempt timeout.
+- **Behaviour change: the forge's pod-body fetch is SSRF-checked, pinned and redirect-free.** Its URL is on the request
+  origin, which is the `Host` header when no public base URL is configured, so a forge caller could aim it at any host.
+  A URL on the configured public origin (`--public-base-url` / `JSS_PUBLIC_BASE_URL`) may still reach loopback or
+  private space; any other is judged by the `SSRF_*` environment policy. Operators who run the forge without a public
+  base URL on a private address must set one, or verification of pod-hosted issue bodies is refused.
+- The proxy route and the MCP `call_remote_pod` tool use the shared check (each redirect hop of the proxy is approved
+  again, as before). A public IPv6 literal target, previously refused by a lookup quirk, is now accepted.
+- **Per-path opt-out of the stored-content sandbox (SP-LDP-HTML-SANDBOX follow-up).** `--active-content-path
+  <prefix>` (repeatable) and `JSS_ACTIVE_CONTENT_PATHS` (comma-separated) serve stored active documents without the
+  sandbox under the listed pod path prefixes only, where before the only way back was the process-wide
+  `--serve-active-content`. Off (empty) by default and set only by the operator. Prefixes are validated at start-up
+  (`parse_active_content_paths`, new: absolute, no `.`/`..`/backslash/NUL segment, not under `/remotestorage/`, made
+  canonical with a trailing `/`, so `/app/` never matches `/apple/`); a request matches only when the path it read is
+  already canonical and starts with a prefix. **Breaking (server library API):** `AppState` gains the public field
+  `active_content_paths`.
+- **Behaviour change: stored documents are sandboxed over LDP by default (SP-LDP-HTML-SANDBOX, owner decision of
+  2026-11-21).** A `GET` or `HEAD` of a stored resource now carries `Content-Security-Policy: default-src 'none';
+  sandbox` unless its stored `Content-Type` parses as exactly one type on a passive allowlist (`text/plain`,
+  `text/turtle`, `application/ld+json`, `application/json`, `application/n-triples`, `application/octet-stream`,
+  `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `audio/*`, `video/*`; parameters and case ignored). HTML,
+  XHTML, SVG, XML, JavaScript, PDF, `multipart/*`, a comma-valued type (browsers take the last entry), and a missing,
+  empty or unlisted type are sandboxed: the document still renders but runs no script, loads no sub-resource and has
+  an opaque origin. Covers a plain resource, a container's `index.html` and a negotiated representation. Effect on
+  the documented feature: a pod serving a static site shows its markup without script, styles or images, a web app
+  hosted from pod storage (including apps a git push deploys to `/public/apps/`) stops working, and `--live-reload`
+  no longer reloads. `--serve-active-content` (`JSS_SERVE_ACTIVE_CONTENT=true`, off by default) restores the earlier
+  LDP headers. It never applies under `/remotestorage/`, which stays sandboxed, `nosniff` and a download; there the
+  same allowlist now decides `Content-Disposition: attachment`. Mashlib and forge pages keep their own headers.
+  Brought in from `2865c54`, `9e42a12`, `29b78a7` and `55328d2` (branch `parity3/2026-11-21`). **Breaking (server
+  library API):** `AppState` gains the public field `serve_active_content`, so a struct literal must name it.
+
+- **Behaviour change: behind `--trust-proxy`, the per-client address is the last `X-Forwarded-For` entry
+  (SP-WEBRTC-FORWARDED-TRUST).** `scheme::client_ip_with` read the first entry (actix-web's `realip_remote_addr`,
+  which also prefers `Forwarded`), so behind a proxy that appends to `X-Forwarded-For` a client chose the address its
+  WebRTC socket budget was counted under. It now takes the entry the proxy itself wrote: the last `X-Forwarded-For`
+  entry over every line of the header, or with no `X-Forwarded-For` the last `for=` of `Forwarded`; an unusable value
+  is the socket peer. Proxies that append (nginx `$proxy_add_x_forwarded_for`) and that overwrite both work; one that
+  sets only `Forwarded` must drop a client-sent `X-Forwarded-For`.
+
+- **Behaviour change: notification sockets are counted per client behind `--trust-proxy` (SP-NOTIFY-SOCKET-COST,
+  part).** `/.notifications` admitted sockets by the TCP peer, so behind a reverse proxy the per-peer cap of 16 was 16
+  sockets for every client together. With `--trust-proxy` the cap now counts the address the proxy recorded, as the
+  WebRTC relay does; without it, nothing changes. The per-delivery WAC re-check is unchanged (still one resolver walk
+  per matching socket per event, bounded by the socket and subscription caps).
+
+- **Behaviour change: glob `GET <folder>/*` and MCP skill discovery apply the listing filter
+  (SP-WELLKNOWN-LISTING-DENYLIST, part).** The glob merged every WAC-readable Turtle child, including a dotfile the
+  request guard refuses to serve and a listing hides; it now merges only the children a container listing names.
+  Skill discovery no longer offers a dot-named container under `/public/apps/` or `/private/bots/` as a skill. The
+  `/.well-known` listing rule itself (a named list of server-state paths) is unchanged.
+
+- **Behaviour change: a pod may not be named after a custom `--nostr-path` or `--webrtc-path`
+  (SP-REMOTESTORAGE-RESIDUALS, part).** The reserved pod names covered only the default mount paths (`relay`,
+  `webrtc`); the first segment of a configured mount path is now refused too (case-insensitively) while that service
+  is mounted.
+
+- The 5xx logger (`ErrorLoggingMiddleware`) is now the outermost middleware, as its comment always said (AW1-07). It
+  had been wrapped first, which in actix makes it the innermost; no response changes.
+
+- **Behaviour change: a JSON-LD ACL that names the relative-reference placeholder in any spelling is refused
+  (SP-JSONLD-ACL-PLACEHOLDER-BYTEMATCH).** The refusal of `acl-base.invalid` was a raw byte match, so a JSON escape
+  (`acl-base\u002einvalid`) or upper case got past it, and the escaped form was then read as a relative reference: a
+  rule on `https://acl-base\u002einvalid/private/` governed this pod's `/private/`. Relative references now resolve
+  against an authority drawn afresh for each parse, and any expanded IRI that still contains the placeholder host is
+  refused, as the literal spelling already was. Only the document's own author could write such a rule.
+
+- **OIDC library hardening (SP-OIDC-PRE-EXPENSIVE-API-ABUSE, SP-OIDC-PRE-OTHER-CACHE-EXHAUSTION,
+  SP-OIDC-PRE-OTHER-LOGIC-BUG).** `oidc::jwks::fetch_oidc_config` and `fetch_jwks` refuse a response body over
+  256 KiB (a declared `Content-Length` before reading, the chunked read otherwise). `OidcConfigCache` and `JwksCache`
+  hold at most 1,024 issuers each and drop expired entries on insert (then the oldest). `CachedFetcher::jwks` reuses
+  the cached discovery document on a JWKS miss instead of fetching discovery again. No server route uses these
+  fetchers today; they are library API.
+- **Behaviour change (library): `oidc::verify_webid_issuer_binding` reads the profile as RDF (SP-OIDC-05).** The issuer
+  must be the object of a triple whose subject is exactly the WebID and whose predicate expands to
+  `http://www.w3.org/ns/solid/terms#oidcIssuer`; a compact `solid:oidcIssuer` key under another subject, with no
+  context, or with `solid` bound elsewhere no longer counts. The cards this crate generates still bind. New:
+  `oidc::check_webid_profile_declares_issuer`, `webid::extract_oidc_issuers_for_webid`. Deprecated:
+  `oidc::check_profile_declares_issuer` (it does not bind the subject). The helper still has no caller in the server.
+- **Behaviour change (library): `oidc::extract_webid` requires the WebID to parse as an absolute `http(s)` URL with a
+  host (SP-WEBID-SCHEME-ONLY).** A value that only started with `https://` (`https://`, `http://#me`, one with a space)
+  was accepted. The documented fallback from an absent `webid` claim to a URL-shaped `sub` is unchanged, and held to
+  the same test.
+
+- **Behaviour change: git errors no longer show the backend's stderr or server paths (SP-GIT-03, SP-GIT-04,
+  SP-GIT-05).** The smart-HTTP git route and the owner's control-panel routes (`/pods/<pk>/_git/*`) answered
+  `{"error": <the error's text>}`, which carried `git-http-backend` stderr and absolute data-root paths; they now
+  answer a fixed message per error class (`GitError::public_message`, new) with the same status, and log the detail.
+  Their JSON is built by `serde_json` (`GitResponse::error` and the control-panel helper interpolated the message
+  unescaped, so a quote, backslash or newline made it invalid). `GitRequest::is_write` and `is_read` classify by the
+  trailing path segments and the decoded `service` value instead of substrings, so a repository named like a service
+  (`git-receive-pack-notes`) is no longer a push, and only the receive-pack advertisement and push may create a
+  missing repository: a read never does. New dependency of `solid-pod-rs-git`: `form_urlencoded`.
+- The forge token key (`.forge-token-key`) is written to a private temporary file and published with a no-clobber
+  hard link, so concurrent starts agree on one key and no reader sees a partly written one
+  (SP-FORGE-TOKEN-KEY-RACE). It now needs a filesystem with hard links.
+
+- **Behaviour change (ActivityPub): per-origin bounds count the registrable domain (SP-AP-PER-ORIGIN-BOUNDS, part).**
+  The per-host follower cap (50) and the inbox trim's sender weight counted exact hostnames and single actors, so
+  wildcard subdomains got round the cap and many minted actors out-weighed a busy sender. Both now count the
+  registrable domain (`store::registrable_domain`, new: the last two DNS labels, or three under a two-letter country
+  code with a common second level such as `co.uk`; no public-suffix list, so hosts under a shared suffix such as
+  `github.io` count as one domain). Owner fan-out (`handle_outbox`, `enqueue_to_inboxes`) stops at the delivery-queue
+  cap instead of queuing every inbox; `OutboundDelivery::queued_inboxes` counts what was queued. New:
+  `Store::follower_count_for_domain`. Unchanged: inbox bodies are read before the concurrency slot.
+- **Breaking (nostr): `Relay::store()` is crate-private (AW1-04).** It handed out the `EventStore`, whose `put` stores
+  an event unverified; events now enter only through `Relay::ingest` or the typestate `ingest_verified`.
+- **Behaviour change (IdP): discovery advertises only what the IdP implements (AW1-06).** `introspection_endpoint`,
+  `revocation_endpoint` and `end_session_endpoint` are gone (breaking: the three `DiscoveryDocument` fields are
+  removed), as are the `refresh_token` and `client_credentials` grants and the `offline_access` scope.
+  `Provider::token` serves `authorization_code` only. Client registration metadata still lists `refresh_token`.
+- IdP documentation corrected: `Nip07SchnorrSso` verifies BIP-340 with `k256` directly, not through the core crate's
+  verifier; the DPoP and SSRF function names are current (SP-ID-04).
+- **Behaviour change (IdP): Client Identifier Document fetches are bounded and use the shared SSRF policy
+  (SP-IDP-CID-FETCH-BOUNDS).** `ClientStore` cached every fetched document URL for ever (the five-minute TTL was
+  checked on read but nothing was evicted), read a body of any size, and fetched a failing URL again on every lookup.
+  A body over 256 KiB is now refused (`MAX_CLIENT_DOCUMENT_BYTES`); the cache holds at most 1,024 URLs
+  (`MAX_CLIENT_CACHE_ENTRIES`), dropping expired entries and then the oldest on insert; a failed fetch (refused by
+  the SSRF policy, a non-2xx status, a body over the cap, a document that does not validate) is remembered and
+  answered for 30 s (`CLIENT_FAILURE_CACHE_TTL`) without fetching again. The fetch is approved by
+  `SsrfPolicy::approve` (strict by default; `ClientStore::with_ssrf_policy`, new, takes the deployment's policy, so
+  its allowlist, denylist and toggles apply) and pinned to every address it approved, where before it used the
+  strict host-only `resolve_and_check` and pinned the first address. `RegError` is now `Clone`.
+- **Behaviour change (git, forge, server): every `git` subprocess runs under one network policy
+  (SP-FORGE-GIT-LAUNCHER).** A mirror fetch from an operator-configured clone URL (`[[mirror]]` `clone`) skipped the
+  settings remote fetches had, so it followed HTTP redirects (git's default, `initial`) and used `http_proxy`,
+  `https_proxy` or `all_proxy` from the server's environment. The launcher in `solid-pod-rs-git`
+  (`hardened_git`, `hardened_git_async`), which every forge, git-crate and pod `git init` spawn goes through, now
+  sets `http.followRedirects=false`, an empty `http.proxy` (no proxy from the environment) and an empty
+  `credential.helper`, removes the proxy, askpass, ssh-program and `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT`
+  variables, and allows **no transport** (`GIT_ALLOW_PROTOCOL` empty); the new `hardened_git_transport(protocols)`
+  and `hardened_git_transport_async` name the ones a command needs. The forge allows `http:https` for remote mirror
+  fetches, `http:https:file` for operator ones, and `file` only for the publication and migration pushes, the fork
+  `clone --local` and the compare fetch of a head path. The `git-http-backend` CGI environment also gets
+  `GIT_ALLOW_PROTOCOL` empty. An operator clone URL that redirects (for example `http://` to `https://`) now fails:
+  configure the final URL. Library callers of `hardened_git()` that clone, fetch or push must switch to
+  `hardened_git_transport`. The `install` CLI keeps its own constructor (it must use ssh, and is run by the operator
+  in their own shell, so environment proxies stay honoured) but now refuses redirects (its push carries an
+  `Authorization` header), clears credential helpers and allows only `http:https:ssh:file`.
+
+### Changed
+
+- **Behaviour change: `/.well-known/solid` from the server names no `solid_oidc_issuer` (SP-WELLKNOWN-OIDC-ISSUER).**
+  Resource routes accept NIP-98 only and the server serves no OpenID discovery, so the advertised issuer could never
+  yield a usable token. The library's `interop::well_known_solid` still emits the field for embedders that run an
+  issuer.
+
 ## [0.5.0-alpha.28] — 2026-12-10
 
 Summary: a security release. The NIP-98 verifier and the relay's event verifier refuse a `pubkey`, `id` or `sig` that is

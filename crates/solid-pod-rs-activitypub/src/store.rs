@@ -163,6 +163,41 @@ pub fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Second-level labels that, under a two-letter country code, make the
+/// registrable domain three labels long (`shop.co.uk`, not `co.uk`).
+const SECOND_LEVEL_LABELS: &[&str] = &["co", "com", "org", "net", "gov", "edu", "ac", "ne", "or"];
+
+/// The registrable domain of `host` (a lower-cased host name without port):
+/// the unit that one party can mint any number of subdomains under, so
+/// per-sender limits count it as one.
+///
+/// There is no public-suffix crate in this workspace, so this is an
+/// approximation: the last two DNS labels, or the last three when the host
+/// ends in a two-letter country code preceded by a common second-level label
+/// (`co.uk`, `com.au`, `ac.jp` and the like). A suffix outside that short list
+/// (for example `github.io`) is folded as if it were one domain, which errs
+/// towards bounding too much, never too little. IP literals, single-label
+/// hosts and the empty string are returned unchanged.
+#[must_use]
+pub fn registrable_domain(host: &str) -> String {
+    let host = host.trim_end_matches('.');
+    if host.is_empty() || host.contains(':') || host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return host.to_string();
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let n = labels.len();
+    if n <= 2 {
+        return host.to_string();
+    }
+    let keep = if n >= 3 && labels[n - 1].len() == 2 && SECOND_LEVEL_LABELS.contains(&labels[n - 2])
+    {
+        3
+    } else {
+        2
+    };
+    labels[n - keep..].join(".")
+}
+
 /// Add the `host` column to `followers` and `delivery_queue` tables written
 /// before it existed, and fill it from the stored URLs. A no-op once present.
 async fn add_host_columns(pool: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -316,6 +351,25 @@ impl Store {
                 .bind(host)
                 .fetch_one(&self.pool)
                 .await?;
+        Ok(n)
+    }
+
+    /// Followers of `actor_id` whose actor host is `domain` or any subdomain of
+    /// it (see [`registrable_domain`]). This is what the per-host follower cap
+    /// counts, so wildcard subdomains share one allowance.
+    pub async fn follower_count_for_domain(
+        &self,
+        actor_id: &str,
+        domain: &str,
+    ) -> Result<i64, sqlx::Error> {
+        let (n,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM followers WHERE actor_id = ?1 AND \
+             (host = ?2 OR substr(host, -(length(?2) + 1)) = '.' || ?2)",
+        )
+        .bind(actor_id)
+        .bind(domain)
+        .fetch_one(&self.pool)
+        .await?;
         Ok(n)
     }
 
@@ -758,12 +812,15 @@ impl Store {
     /// sending validly signed activities cannot grow the table without bound.
     /// Returns the rows removed.
     ///
-    /// Rows are taken from the sender that holds the most (the oldest of its
-    /// rows first), never simply the oldest overall: a hostile server can mint
-    /// any number of actors, and evicting the oldest rows would let it push
-    /// every other sender's rows out. A sender with few rows is evicted only
-    /// when everyone holds as few.
+    /// Rows are taken from the registrable domain that holds the most (see
+    /// [`registrable_domain`]; ties go to the one that wrote most recently),
+    /// oldest of its rows first, never simply the oldest overall: a hostile
+    /// server can mint any number of actors, and counting each actor alone
+    /// would let it out-weigh a busy legitimate sender, while evicting the
+    /// oldest rows would let it push every other sender's rows out. A domain
+    /// with few rows is evicted only when everyone holds as few.
     pub async fn trim_inbox(&self, keep: i64) -> Result<u64, sqlx::Error> {
+        use std::collections::HashMap;
         let keep = keep.max(0);
         let mut removed = 0;
         loop {
@@ -771,20 +828,48 @@ impl Store {
             if excess <= 0 {
                 return Ok(removed);
             }
-            let res = sqlx::query(
-                "DELETE FROM inbox WHERE rowid IN ( \
-                   SELECT rowid FROM inbox WHERE sender = ( \
-                     SELECT sender FROM inbox GROUP BY sender \
-                     ORDER BY COUNT(*) DESC, MAX(received_at) DESC LIMIT 1) \
-                   ORDER BY received_at ASC, rowid ASC LIMIT ?1)",
+            let senders: Vec<(String, i64, DateTime<Utc>)> = sqlx::query_as(
+                "SELECT sender, COUNT(*), MAX(received_at) FROM inbox GROUP BY sender",
             )
-            .bind(excess)
-            .execute(&self.pool)
+            .fetch_all(&self.pool)
             .await?;
-            if res.rows_affected() == 0 {
+            let mut weight: HashMap<String, (i64, DateTime<Utc>)> = HashMap::new();
+            for (sender, n, last) in &senders {
+                let e = weight
+                    .entry(registrable_domain(&host_of(sender)))
+                    .or_insert((0, *last));
+                e.0 += n;
+                e.1 = e.1.max(*last);
+            }
+            let Some((heaviest, _)) = weight
+                .into_iter()
+                .max_by(|a, b| (a.1 .0, a.1 .1).cmp(&(b.1 .0, b.1 .1)))
+            else {
+                return Ok(removed);
+            };
+            let rows: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT rowid, sender FROM inbox ORDER BY received_at ASC, rowid ASC",
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            let victims: Vec<i64> = rows
+                .into_iter()
+                .filter(|(_, sender)| registrable_domain(&host_of(sender)) == heaviest)
+                .map(|(id, _)| id)
+                .take(usize::try_from(excess).unwrap_or(usize::MAX))
+                .collect();
+            if victims.is_empty() {
                 return Ok(removed);
             }
-            removed += res.rows_affected();
+            for chunk in victims.chunks(500) {
+                let marks = vec!["?"; chunk.len()].join(",");
+                let sql = format!("DELETE FROM inbox WHERE rowid IN ({marks})");
+                let mut q = sqlx::query(&sql);
+                for id in chunk {
+                    q = q.bind(*id);
+                }
+                removed += q.execute(&self.pool).await?.rows_affected();
+            }
         }
     }
 

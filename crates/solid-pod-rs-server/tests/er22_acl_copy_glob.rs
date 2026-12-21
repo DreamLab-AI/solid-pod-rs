@@ -418,6 +418,9 @@ async fn seed_glob(s: &dyn Storage) {
         "text/turtle",
     )
     .await;
+    // A dotfile the request guard refuses to serve and a listing hides
+    // (SP-WELLKNOWN-LISTING-DENYLIST): the glob must not merge it either.
+    put(s, "/g/.hidden.ttl", "<#a> <#p> \"HIDDEN\" .", "text/turtle").await;
 }
 
 async fn glob_check(storage: Arc<dyn Storage>) {
@@ -447,6 +450,7 @@ async fn glob_check(storage: Arc<dyn Storage>) {
         "ACL sidecar merged: {body}"
     );
     assert!(!body.contains("PROV"), "provenance sidecar merged: {body}");
+    assert!(!body.contains("HIDDEN"), "dotfile merged: {body}");
     assert!(cc.contains("no-store"), "audience not applied: {cc:?}");
     assert!(
         vary.to_ascii_lowercase().contains("authorization"),

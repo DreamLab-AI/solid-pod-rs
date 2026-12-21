@@ -360,6 +360,28 @@ async fn behind_a_trusted_proxy_each_forwarded_client_has_its_own_budget() {
 }
 
 #[actix_web::test]
+async fn behind_an_appending_proxy_a_client_cannot_choose_its_budget() {
+    // Property (SP-WEBRTC-FORWARDED-TRUST): a proxy that appends to
+    // `X-Forwarded-For` puts the address it saw last; whatever the client
+    // wrote before it, the client is counted under that last address.
+    let s = serve_with(
+        Limits {
+            max_per_ip: 1,
+            ..Limits::default()
+        },
+        true,
+    )
+    .await;
+    let _a = connect_via(&s, Some(0x11), Some("192.0.2.1, 198.51.100.7"))
+        .await
+        .unwrap();
+    let err = connect_via(&s, Some(0x22), Some("192.0.2.2, 198.51.100.7"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("503"), "{err}");
+}
+
+#[actix_web::test]
 async fn without_trust_proxy_the_forwarded_address_is_ignored() {
     // Property: a client cannot mint itself a fresh budget with a header the
     // operator did not vouch for.

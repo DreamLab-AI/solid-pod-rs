@@ -301,7 +301,12 @@ impl Repo<'_> {
     }
 }
 
-struct Quarantine(PathBuf);
+/// A private object directory inside the repository, removed on drop (never
+/// through a symbolic link between the repository and it).
+struct Quarantine {
+    git_dir: PathBuf,
+    dir: PathBuf,
+}
 
 impl Quarantine {
     fn create(git_dir: &Path) -> std::io::Result<Self> {
@@ -312,13 +317,18 @@ impl Quarantine {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(dir.join("objects").join("pack"))?;
-        Ok(Self(dir))
+        Ok(Self {
+            git_dir: git_dir.to_path_buf(),
+            dir,
+        })
     }
 }
 
 impl Drop for Quarantine {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if solid_pod_rs::security::contained::check_within(&self.git_dir, &self.dir).is_ok() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -356,7 +366,7 @@ async fn check_push_inner(
         Quarantine::create(git_dir).map_err(|_| PushRefusal::new("push inspection failed"))?;
     let repo = Repo {
         git_dir,
-        quarantine: &quarantine.0,
+        quarantine: &quarantine.dir,
     };
 
     let pack = &body[parsed.pack_start..];

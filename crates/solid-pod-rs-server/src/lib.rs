@@ -78,21 +78,29 @@
 //!
 //! ## Middleware stack (applied in order)
 //!
-//! 1. `NormalizePath` -- collapse `//` and decode %-encoded segments.
-//! 2. `PathTraversalGuard` -- defence-in-depth `..` re-check.
-//! 3. `DotfileGuard` -- rejects `.env` etc unless on the allowlist.
-//! 4. `PayloadConfig` -- enforces `JSS_MAX_REQUEST_BODY` body cap.
-//! 5. `ErrorLoggingMiddleware` -- structured 5xx logging.
-//! 6. WAC-on-write -- PUT/POST/PATCH/DELETE require a write/append grant.
+//! Outermost first, as a request meets them:
+//!
+//! 1. `ErrorLoggingMiddleware` -- structured 5xx logging of every response.
+//! 2. `DotfileGuard` -- rejects `.env` etc unless on the allowlist, and
+//!    refuses a `Host` outside `allowed_hosts`.
+//! 3. `PathTraversalGuard` -- defence-in-depth `..` re-check.
+//! 4. `NormalizePath` -- collapse `//` (trailing slash kept).
+//! 5. `CorsHeaders` -- the JSS CORS envelope.
+//! 6. `PayloadConfig` -- enforces `JSS_MAX_REQUEST_BODY` body cap.
+//! 7. WAC -- every handler checks the grant its method needs.
 //!
 //! ## Security posture (closeout, 0.5.0-alpha.4)
 //!
-//! - **NIP-98 single-use replay guard** — every request runs through a
-//!   shared process-local `Nip98ReplayCache`, so a captured token cannot be
-//!   replayed within the ±120s NIP-98 tolerance window (`extract_pubkey`
-//!   returns `None` on a replayed id → the WAC gate denies with 401). TTL /
-//!   size via `SOLID_POD_NIP98_REPLAY_TTL_SECS` / `SOLID_POD_NIP98_REPLAY_MAX_SIZE`.
-//!   The cache is per-process; multi-replica deployments share no state.
+//! - **NIP-98 single-use replay guard** — every request runs through one
+//!   shared process-local `Nip98ReplayGuard` (also given to the forge and the
+//!   git bridge), so a captured token cannot be replayed while it verifies
+//!   (a replay is unauthenticated, so the WAC gate answers 401). Its
+//!   accounting is partitioned per signing key, client address and client
+//!   network: a full partition answers `429` with `Retry-After` to that
+//!   partition, and at the guard's global bound every new credential is
+//!   `429` (scope `global`) from everyone (SP-NIP98-REPLAY-FILL). Sizes and window via the
+//!   `SOLID_POD_NIP98_*` variables (`solid_pod_rs::auth::replay_guard`). The
+//!   guard is per-process; multi-replica deployments share no state.
 //! - **Fail-open compile guard** — this binary references
 //!   `solid_pod_rs::auth::nip98::assert_schnorr_verification_enabled` in const
 //!   context, so a build that ever dropped BIP-340 signature verification from
@@ -166,7 +174,7 @@ use solid_pod_rs::{
     // `ReplayStore` is the seam the process-local replay cache implements
     // (ADR-060 Decision 2); it must be in scope to call `check_and_record`
     // through the trait rather than an inherent method.
-    auth::{nip98, replay::ReplayStore},
+    auth::{nip98, replay_guard::Nip98ReplayGuard},
     config::sources::parse_size,
     interop,
     ldp::{self, cache_control_for_response, PatchCreateOutcome, ResponseAudience},
@@ -194,14 +202,66 @@ use solid_pod_rs::{
 // pubkey after structural checks alone.
 const _: () = solid_pod_rs::auth::nip98::assert_schnorr_verification_enabled();
 
-/// Process-local NIP-98 single-use replay guard (F3). Shared across every
-/// request in this server process; a captured token cannot be replayed
-/// within the ~120s NIP-98 tolerance window. TTL/size are overridable via
-/// `SOLID_POD_NIP98_REPLAY_TTL_SECS` / `SOLID_POD_NIP98_REPLAY_MAX_SIZE`.
-/// See `solid_pod_rs::auth::replay` for the tier persistence limit
-/// (process-local; multi-replica deployments share no state).
-static NIP98_REPLAY: std::sync::LazyLock<solid_pod_rs::auth::replay::Nip98ReplayCache> =
-    std::sync::LazyLock::new(solid_pod_rs::auth::replay::Nip98ReplayCache::from_env);
+/// Process-local NIP-98 replay guard (F3, SP-NIP98-REPLAY-FILL). One guard
+/// serves every NIP-98 route of this process: the pod routes, the forge
+/// ([`forge_service`]) and the git bridge ([`handle_git`]), so a token is
+/// single-use across all three and memory has one bound. Configured from the
+/// `SOLID_POD_NIP98_*` environment variables
+/// (`solid_pod_rs::auth::replay_guard`). Process-local: multi-replica
+/// deployments share no state.
+pub(crate) static NIP98_GUARD: std::sync::LazyLock<Nip98ReplayGuard> =
+    std::sync::LazyLock::new(Nip98ReplayGuard::from_env);
+
+/// A NIP-98 credential that verified but was not admitted because its
+/// partition of the replay guard (its signing key, or the client's address or
+/// network) is full, or the guard holds its global bound (scope `global`;
+/// nothing is evicted), or the event is dated before the guard started,
+/// inside its first window (scope `restart`: sign a new event). Answered
+/// `429 Too Many Requests` with `Retry-After` (SP-NIP98-REPLAY-FILL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nip98Throttled {
+    /// Which partition was full.
+    pub scope: solid_pod_rs::auth::replay_store::ReplayScope,
+    /// Seconds until the partition's oldest id expires (for `restart`: how
+    /// far the event is dated before the start).
+    pub retry_after_secs: u64,
+}
+
+impl std::fmt::Display for Nip98Throttled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "too many NIP-98 requests from this {}; retry after {} s",
+            self.scope, self.retry_after_secs
+        )
+    }
+}
+
+impl actix_web::ResponseError for Nip98Throttled {
+    fn status_code(&self) -> StatusCode {
+        StatusCode::TOO_MANY_REQUESTS
+    }
+
+    fn error_response(&self) -> HttpResponse {
+        let (error, reason) =
+            if self.scope == solid_pod_rs::auth::replay_store::ReplayScope::Restart {
+                (
+                    "NIP-98 event dated before this server started; sign a new event and retry",
+                    "nip98_event_predates_start",
+                )
+            } else {
+                ("too many NIP-98 requests", "nip98_rate_limited")
+            };
+        HttpResponse::TooManyRequests()
+            .insert_header((header::RETRY_AFTER, self.retry_after_secs.to_string()))
+            .json(serde_json::json!({
+                "error": error,
+                "reason": reason,
+                "scope": self.scope.as_str(),
+                "retry_after": self.retry_after_secs,
+            }))
+    }
+}
 
 /// Serialises every local payment-state transition in this process (the
 /// cross-process half is [`lock_payment_state`]). The
@@ -223,13 +283,15 @@ const PAYMENT_STATE_LOCK_KEY: &str = "state:payments";
 /// so two server processes on one data root cannot overwrite each other's
 /// balance with a stale copy. Busy past the wait is `503`.
 pub(crate) async fn lock_payment_state(storage: &dyn Storage) -> Result<ResourceGuard, LockError> {
-    lock_pair(
-        &PAYMENT_STATE_LOCK,
-        storage,
-        PAYMENT_STATE_LOCK_KEY,
-        CROSS_PROCESS_LOCK_WAIT,
-    )
-    .await
+    lock_payment_state_wait(storage, CROSS_PROCESS_LOCK_WAIT).await
+}
+
+/// [`lock_payment_state`], waiting at most `wait` for another process.
+pub(crate) async fn lock_payment_state_wait(
+    storage: &dyn Storage,
+    wait: std::time::Duration,
+) -> Result<ResourceGuard, LockError> {
+    lock_pair(&PAYMENT_STATE_LOCK, storage, PAYMENT_STATE_LOCK_KEY, wait).await
 }
 
 /// Number of stripes in [`RESOURCE_WRITE_LOCKS`].
@@ -336,7 +398,7 @@ async fn lock_pair(
 
 /// How long a write waits for another process's lock on the same resource
 /// before answering `503` with `Retry-After`.
-const CROSS_PROCESS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const CROSS_PROCESS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Both halves of a resource write lock; released together on drop (the
 /// cross-process lock first, then the in-process mutex).
@@ -406,7 +468,8 @@ const MINT_LOCK_ATTEMPTS: usize = 64;
 /// it first, the lock is released and a fresh name minted. Only one stripe
 /// is held at any moment. Running out of names is `409` (a
 /// [`PodError::Conflict`]); a lock another process holds past the wait is
-/// [`LockError::Busy`], `503`, as on every other write path.
+/// [`LockError::Busy`], `503`, as on every other write path. The wait is one
+/// deadline for the whole mint, however many names are tried.
 pub(crate) async fn mint_and_lock_target(
     storage: &dyn Storage,
     target: &str,
@@ -419,6 +482,10 @@ async fn mint_and_lock_target_wait(
     target: &str,
     wait: std::time::Duration,
 ) -> Result<(String, ResourceGuard), LockError> {
+    // One deadline for the whole mint, not one wait per attempt: otherwise a
+    // name taken under each lock in turn could hold the request for up to
+    // MINT_LOCK_ATTEMPTS times the wait (SP-LEDGER-LOCK-TIMEOUT-403).
+    let deadline = std::time::Instant::now() + wait;
     let mut previous: Option<String> = None;
     for _ in 0..MINT_LOCK_ATTEMPTS {
         let candidate = mint_unique_target(storage, target).await;
@@ -427,7 +494,8 @@ async fn mint_and_lock_target_wait(
         if previous.as_deref() == Some(candidate.as_str()) {
             break;
         }
-        let guard = lock_resource_pod_wait(storage, &candidate, wait).await?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let guard = lock_resource_pod_wait(storage, &candidate, remaining).await?;
         // A failed probe is not evidence the name is free: refuse rather
         // than risk overwriting.
         if !storage.exists(&candidate).await? {
@@ -488,6 +556,23 @@ pub struct AppState {
     pub mashlib_cdn: Option<String>,
     /// Inject a development-only WebSocket reload client into HTML responses.
     pub live_reload: bool,
+    /// Opt-out of the default sandboxing of active stored documents over LDP
+    /// (`--serve-active-content` / `JSS_SERVE_ACTIVE_CONTENT`). Off by
+    /// default: a stored HTML, XHTML, SVG, XML or JavaScript document is
+    /// served with `Content-Security-Policy: default-src 'none'; sandbox`.
+    /// On, the pod serves them as it did before (web apps hosted from pod
+    /// storage). Never applies under the remoteStorage container, whose
+    /// responses are always hardened.
+    pub serve_active_content: bool,
+    /// Path prefixes under which stored active documents are served without
+    /// the sandbox, as if `serve_active_content` were on for those paths only
+    /// (`--active-content-path` / `JSS_ACTIVE_CONTENT_PATHS`). Empty by
+    /// default. Each entry is a canonical pod path ending in `/` (build the
+    /// list with [`parse_active_content_paths`]); a request path matches when
+    /// it is already canonical and starts with an entry. Set only by the
+    /// operator: nothing a pod stores, and no ACL, can add to it. Never
+    /// applies under the remoteStorage container.
+    pub active_content_paths: Vec<String>,
     /// Payment configuration — drives `/pay/.info` and the `X-Balance` /
     /// `X-Cost` / `X-Pay-Currency` response headers on paid resources.
     pub pay_config: solid_pod_rs::payments::PayConfig,
@@ -535,6 +620,12 @@ pub struct AppState {
     /// `X-Forwarded-Host` / `Forwarded` for the host.
     /// Off by default: only enable behind a proxy that overwrites them.
     pub trust_proxy: bool,
+    /// How the NIP-98 replay guard classifies a socket peer that brings no
+    /// usable forwarded address: the operator's named reverse proxies
+    /// (`--nip98-proxy-peers`) and whether loopback and private peers get the
+    /// normal per-address partitions (`--nip98-local-clients`). Default: no
+    /// named proxies; loopback and private peers exempt.
+    pub nip98_peers: solid_pod_rs::auth::replay_guard::PeerPolicy,
     /// Public base URL of this server (`JSS_PUBLIC_BASE_URL`). When set it
     /// is the origin used for NIP-98 URL matching and every generated
     /// absolute URL, whatever `Host` or forwarding headers say.
@@ -606,14 +697,193 @@ mod nip98_request_binding_tests {
             .uri("/private?include=true")
             .insert_header((header::AUTHORIZATION, format!("Nostr {token}")))
             .to_http_request();
-        assert!(extract_pubkey(&request).await.is_some());
+        assert!(extract_pubkey(&request).await.unwrap().is_some());
 
         let path_only = nip98::mint("http://localhost:8080/private", "GET", SECRET, now()).unwrap();
         let request = TestRequest::get()
             .uri("/private?include=true")
             .insert_header((header::AUTHORIZATION, format!("Nostr {path_only}")))
             .to_http_request();
-        assert!(extract_pubkey(&request).await.is_none());
+        assert!(extract_pubkey(&request).await.unwrap().is_none());
+    }
+
+    /// Re-sign `token` (base64 NIP-98 event) after `edit`, with `SECRET`:
+    /// a validly signed event that differs only where `edit` changed it.
+    fn resigned(token: &str, edit: impl FnOnce(&mut nip98::Nip98Event)) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut ev: nip98::Nip98Event =
+            serde_json::from_slice(&b64.decode(token).unwrap()).unwrap();
+        edit(&mut ev);
+        ev.id = nip98::compute_event_id(&ev);
+        let sk = k256::schnorr::SigningKey::from_slice(&hex::decode(SECRET).unwrap()).unwrap();
+        let id: [u8; 32] = hex::decode(&ev.id).unwrap().try_into().unwrap();
+        ev.sig = hex::encode(sk.sign_raw(&id, &[0u8; 32]).unwrap().to_bytes());
+        format!("Nostr {}", b64.encode(serde_json::to_vec(&ev).unwrap()))
+    }
+
+    /// Property (SP-NIP98-REPLAY-FILL): nothing enters the replay store unless
+    /// the event's signature, kind, URL, method, time window and bound body
+    /// all verified. Each refused event below leaves a fresh store empty; the
+    /// valid control fills one slot.
+    #[actix_web::test]
+    async fn nothing_enters_the_replay_store_before_the_event_fully_verifies() {
+        let url = "http://localhost:8080/resource";
+        let body: &[u8] = b"payload";
+        let t = now();
+        let good = nip98::mint_with_payload(url, "PUT", Some(body), SECRET, t).unwrap();
+        let header = format!("Nostr {good}");
+        let unsigned = {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let mut ev: nip98::Nip98Event =
+                serde_json::from_slice(&b64.decode(&good).unwrap()).unwrap();
+            ev.sig = "0".repeat(128);
+            format!("Nostr {}", b64.encode(serde_json::to_vec(&ev).unwrap()))
+        };
+        let cases: Vec<(&str, String, &str, &str, &[u8])> = vec![
+            ("garbage", "Nostr not-base64!".into(), url, "PUT", body),
+            ("unsigned", unsigned, url, "PUT", body),
+            (
+                "wrong kind",
+                resigned(&good, |e| e.kind = 1),
+                url,
+                "PUT",
+                body,
+            ),
+            (
+                "other server",
+                resigned(&good, |e| {
+                    for tag in &mut e.tags {
+                        if tag[0] == "u" {
+                            tag[1] = "http://elsewhere.example/resource".into();
+                        }
+                    }
+                }),
+                url,
+                "PUT",
+                body,
+            ),
+            ("wrong method", header.clone(), url, "DELETE", body),
+            (
+                "other URL here",
+                header.clone(),
+                "http://localhost:8080/other",
+                "PUT",
+                body,
+            ),
+            (
+                "outside the window",
+                resigned(&good, |e| e.created_at = t - 10 * 60),
+                url,
+                "PUT",
+                body,
+            ),
+            ("other body", header.clone(), url, "PUT", b"tampered"),
+        ];
+        let client = Some(std::net::IpAddr::from([192, 0, 2, 1]));
+        for (what, h, u, m, b) in cases {
+            let guard = Nip98ReplayGuard::default();
+            assert_eq!(
+                nip98_verify_and_record(&guard, &h, u, m, Some(b), client, t),
+                Ok(None),
+                "{what} was accepted"
+            );
+            assert!(guard.is_empty(), "{what} entered the replay guard");
+        }
+        let guard = Nip98ReplayGuard::default();
+        assert!(
+            nip98_verify_and_record(&guard, &header, url, "PUT", Some(body), client, t)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(guard.len(), 1);
+    }
+
+    /// SP-NIP98-REPLAY-FILL: a verified credential whose partition is full is
+    /// answered 429 with `Retry-After`, a replay is unauthenticated, and
+    /// another key from another address still authenticates.
+    #[actix_web::test]
+    async fn a_full_partition_is_429_with_retry_after_for_that_partition_only() {
+        use actix_web::ResponseError as _;
+        use solid_pod_rs::auth::replay_guard::Nip98GuardConfig;
+        let url = "http://localhost:8080/resource";
+        let t = now();
+        let mut cfg = Nip98GuardConfig::default();
+        cfg.max_per_address = 2;
+        let guard = Nip98ReplayGuard::new(cfg);
+        let flooder = Some(std::net::IpAddr::from([192, 0, 2, 1]));
+        let key = |i: u8| hex::encode([i; 32]);
+        let auth = |i: u8| format!("Nostr {}", nip98::mint(url, "GET", &key(i), t).unwrap());
+        for i in 1..=2 {
+            assert!(
+                nip98_verify_and_record(&guard, &auth(i), url, "GET", None, flooder, t)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let throttled = nip98_verify_and_record(&guard, &auth(3), url, "GET", None, flooder, t)
+            .expect_err("the flooding address is full");
+        let response = throttled.error_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .expect("Retry-After in whole seconds");
+        assert!((1..=61).contains(&retry_after), "{retry_after}");
+        // A replay of an admitted token is unauthenticated (401 path), not 429.
+        assert_eq!(
+            nip98_verify_and_record(&guard, &auth(1), url, "GET", None, flooder, t),
+            Ok(None)
+        );
+        let honest = Some(std::net::IpAddr::from([198, 51, 100, 7]));
+        assert!(
+            nip98_verify_and_record(&guard, &auth(9), url, "GET", None, honest, t)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// SP-NIP98-REPLAY-FILL, the many-address case under the trusted-proxy
+    /// rule: a flooder cannot mint new address partitions by writing
+    /// `X-Forwarded-For`. Without `--trust-proxy` the header is ignored (the
+    /// socket peer counts); behind a trusted proxy only the entry the proxy
+    /// appended counts. Only real distinct addresses get distinct partitions.
+    #[actix_web::test]
+    async fn a_forged_forwarded_address_does_not_open_a_new_partition() {
+        use solid_pod_rs::auth::replay_guard::Nip98GuardConfig;
+        let url = "http://localhost:8080/resource";
+        let t = now();
+        let mut cfg = Nip98GuardConfig::default();
+        cfg.max_per_address = 3;
+        let guard = Nip98ReplayGuard::new(cfg);
+        let auth = |i: u8| {
+            format!(
+                "Nostr {}",
+                nip98::mint(url, "GET", &hex::encode([i; 32]), t).unwrap()
+            )
+        };
+        let request = |i: u8, trust: bool| {
+            let req = TestRequest::get()
+                .peer_addr("203.0.113.66:4000".parse().unwrap())
+                .insert_header(("x-forwarded-for", format!("198.18.0.{i}, 203.0.113.66")))
+                .to_http_request();
+            scheme::client_ip_with(&req, trust)
+        };
+        for trust in [false, true] {
+            let mut refused = 0;
+            for i in 1..=6u8 {
+                let k = if trust { i + 100 } else { i };
+                if nip98_verify_and_record(&guard, &auth(k), url, "GET", None, request(i, trust), t)
+                    .is_err()
+                {
+                    refused += 1;
+                }
+            }
+            assert_eq!(refused, if trust { 6 } else { 3 }, "trust_proxy={trust}");
+        }
     }
 
     #[actix_web::test]
@@ -635,11 +905,49 @@ mod nip98_request_binding_tests {
         assert!(
             extract_pubkey_with_body(&request, Some(br#"{"value":"tampered"}"#))
                 .await
+                .unwrap()
                 .is_none()
         );
         assert!(extract_pubkey_with_body(&request, Some(expected))
             .await
+            .unwrap()
             .is_some());
+    }
+
+    /// Gate review of 21 December 2026, finding 1: every request refused
+    /// because its window had passed was logged here at `warn`, once per
+    /// request. The guard now logs those refusals itself, at most once a
+    /// minute with a count, so the server adds no line of its own.
+    #[test]
+    fn window_refusals_are_not_logged_once_per_request() {
+        use solid_pod_rs::auth::replay_store::ReplayError;
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..50 {
+                let refused = nip98_admission(Err(ReplayError::WindowPassed {
+                    behind: std::time::Duration::from_secs(3_530),
+                }));
+                assert_eq!(refused, Ok(false));
+            }
+        });
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.is_empty(), "the server logged per request:\n{log}");
     }
 }
 
@@ -715,6 +1023,8 @@ impl AppState {
             mashlib: MashlibConfig::default(),
             mashlib_cdn: None,
             live_reload: false,
+            serve_active_content: false,
+            active_content_paths: Vec::new(),
             pay_config: solid_pod_rs::payments::PayConfig::default(),
             data_root: None,
             quota: None,
@@ -726,6 +1036,7 @@ impl AppState {
             mempool_url: None,
             conneg_enabled: false,
             trust_proxy: false,
+            nip98_peers: solid_pod_rs::auth::replay_guard::PeerPolicy::default(),
             public_base_url: None,
             allowed_hosts: Vec::new(),
             cross_identity: None,
@@ -904,12 +1215,13 @@ pub(crate) fn to_actix(e: PodError) -> ActixError {
 
 /// Attempt NIP-98 bearer verification; returns the pubkey on success.
 ///
-/// Runs the full structural + BIP-340 signature check and then a
+/// Runs the full structural + BIP-340 signature check and then the
 /// **single-use replay check** on the canonical event id: a token whose id
-/// was already seen within the replay window is rejected (returns `None`,
-/// i.e. treated as unauthenticated → the WAC gate denies with 401). This
-/// closes the ~120s replay window the stateless verifier leaves open.
-pub(crate) async fn extract_pubkey(req: &HttpRequest) -> Option<String> {
+/// was already seen while it still verifies is rejected (`Ok(None)`, i.e.
+/// unauthenticated, so the WAC gate denies with 401). A verified token whose
+/// partition of the guard is full is `Err(Nip98Throttled)`, which a handler
+/// returns with `?` as `429` + `Retry-After`.
+pub(crate) async fn extract_pubkey(req: &HttpRequest) -> Result<Option<String>, Nip98Throttled> {
     extract_pubkey_with_body(req, None).await
 }
 
@@ -919,18 +1231,21 @@ pub(crate) async fn extract_pubkey(req: &HttpRequest) -> Option<String> {
 pub(crate) async fn extract_pubkey_with_body(
     req: &HttpRequest,
     body: Option<&[u8]>,
-) -> Option<String> {
-    let header_val = req
+) -> Result<Option<String>, Nip98Throttled> {
+    let Some(header_val) = req
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())?;
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Ok(None);
+    };
     if let Some(_token) = header_val.strip_prefix("Bearer ") {
         // The home-made HMAC bearer exists only in `dev-bearer` builds.
         // Production builds treat every `Bearer` header as unauthenticated.
         #[cfg(feature = "dev-bearer")]
-        return verify_dev_bearer(_token);
+        return Ok(verify_dev_bearer(_token));
         #[cfg(not(feature = "dev-bearer"))]
-        return None;
+        return Ok(None);
     }
     // Reconstruct the request URL the NIP-98 event was signed over. The
     // scheme must reflect the externally-visible scheme (honouring
@@ -949,25 +1264,86 @@ pub(crate) async fn extract_pubkey_with_body(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let verified = nip98::verify_at(header_val, &url, req.method().as_str(), body, now).ok()?;
+    nip98_verify_and_record(
+        &NIP98_GUARD,
+        header_val,
+        &url,
+        req.method().as_str(),
+        body,
+        scheme::nip98_origin(req),
+        now,
+    )
+}
 
-    // F3 replay guard: reject a re-presented token. The event id is the
-    // signature-bound single-use nonce; a hit means the same signed request
-    // was already accepted within the replay window. Fail closed.
-    if NIP98_REPLAY
-        .check_and_record(&verified.event_id)
-        .await
-        .is_err()
-    {
-        tracing::warn!(
-            pubkey = %verified.pubkey,
-            method = %req.method(),
-            "NIP-98 replay rejected: token id already used within window"
-        );
-        return None;
+/// Verify a NIP-98 `Authorization` header and, only once it has verified,
+/// record its event id as used; returns the pubkey.
+///
+/// Property: nothing is recorded in `store` unless `nip98::verify_at` accepted
+/// the event: kind 27235, well-formed fields, `created_at` within the window,
+/// the `u` tag equal to this server's URL for the request, the method, the
+/// payload hash when a body is bound, and the BIP-340 signature. So filling
+/// the store takes events signed for this server's URL inside the window
+/// (from any key; see ADR-2002, SP-NIP98-REPLAY-FILL).
+///
+/// F3 replay guard: a re-presented token (same signature-bound event id while
+/// it still verifies) is refused (`Ok(None)`), as is an event whose window
+/// ends where the guard has already forgotten ids (after a clock step). A token whose signing
+/// key, client address or client network already holds its share of the
+/// guard is `Err(Nip98Throttled)` for that partition; while the guard holds
+/// its global bound every new token is `Err(Nip98Throttled)` with scope
+/// `global`, from every caller; an event dated before the guard started,
+/// inside its first window, is scope `restart` (SP-NIP98-REPLAY-FILL). The
+/// guard never evicts a live id; it logs refusals itself, rate-limited and
+/// without full keys or addresses.
+pub(crate) fn nip98_verify_and_record(
+    guard: &Nip98ReplayGuard,
+    header: &str,
+    url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    client: impl Into<solid_pod_rs::auth::replay_guard::ClientOrigin>,
+    now: u64,
+) -> Result<Option<String>, Nip98Throttled> {
+    let client = client.into();
+    let Ok(verified) = nip98::verify_at_with_window(
+        header,
+        url,
+        method,
+        body,
+        now,
+        nip98::MatchPolicy::Strict,
+        guard.window(),
+    ) else {
+        return Ok(None);
+    };
+    nip98_admission(guard.admit_origin(&verified, client, now))
+        .map(|ok| ok.then_some(verified.pubkey))
+}
+
+/// Map a guard's answer: admitted is `Ok(true)`, a replay (or any refusal that
+/// is not a full partition) `Ok(false)`, a full partition `Err`.
+pub(crate) fn nip98_admission(
+    result: Result<(), solid_pod_rs::auth::replay_store::ReplayError>,
+) -> Result<bool, Nip98Throttled> {
+    use solid_pod_rs::auth::replay_store::ReplayError;
+    match result {
+        Ok(()) => Ok(true),
+        Err(ReplayError::RateLimited { scope, retry_after }) => Err(Nip98Throttled {
+            scope,
+            retry_after_secs: retry_after.as_secs().max(1),
+        }),
+        Err(ReplayError::Replayed { .. }) => {
+            tracing::warn!("NIP-98 replay rejected: token id already used while it verifies");
+            Ok(false)
+        }
+        // After a clock step every request can land here; the guard logs it
+        // itself, at most once a minute with a count.
+        Err(ReplayError::WindowPassed { .. }) => Ok(false),
+        Err(e) => {
+            tracing::warn!(error = %e, "NIP-98 replay guard refused the credential");
+            Ok(false)
+        }
     }
-
-    Some(verified.pubkey)
 }
 
 pub(crate) fn agent_uri(pubkey: Option<&String>) -> Option<String> {
@@ -1486,9 +1862,11 @@ async fn enforce_write_inner(
 /// [`wac::granted_payment_cost`] and, when that cost is non-zero and the
 /// caller is an authenticated principal, debits their Web Ledger exactly
 /// once. A zero cost (no PaymentCondition on the granting rule) is a
-/// no-op. A debit failure (insufficient balance after a concurrent
-/// spend, or ledger I/O error) is surfaced as the same WAC denial the
-/// caller would have received, so the request is never served unpaid.
+/// no-op. A debit the ledger refuses (insufficient balance after a
+/// concurrent spend) is the WAC denial the caller would have received; a
+/// payment-state lock held elsewhere past the wait is `503` and a ledger I/O
+/// failure `500` (SP-LEDGER-LOCK-TIMEOUT-403). The request is never served
+/// unpaid.
 #[allow(clippy::too_many_arguments)]
 async fn charge_granted_payment(
     state: &AppState,
@@ -1507,11 +1885,38 @@ async fn charge_granted_payment(
     // The ledger is keyed by the authenticated principal (`payer`), which is
     // the `did:nostr` agent even when a linked WebID is what the ACL granted.
     if let Some(did) = payer {
-        if debit_ledger(&*state.storage, did, cost).await.is_err() {
-            return Err(acl_denial(acl_doc, payer, path));
+        if let Err(e) = debit_ledger(&*state.storage, did, cost).await {
+            return Err(charge_failure(e, acl_doc, payer, path));
         }
     }
     Ok(())
+}
+
+/// The answer to a payment debit that failed for a request WAC granted.
+///
+/// Only a ledger refusal (the balance no longer covers the cost, after a
+/// concurrent spend) is the caller's WAC denial. A payment-state lock another
+/// process held past the wait is `503` with `Retry-After`, so a client knows
+/// to retry rather than treat its grant as gone; a ledger that cannot be read
+/// or written is `500`. Neither serves the resource unpaid.
+fn charge_failure(
+    err: handlers::pay::ChargeError,
+    acl_doc: Option<&wac::AclDocument>,
+    payer: Option<&str>,
+    path: &str,
+) -> ActixError {
+    use solid_pod_rs::payments::PaymentError;
+    match err {
+        handlers::pay::ChargeError::Lock(e) => {
+            tracing::warn!(path, error = %e, "payment-state lock not obtained for a paid request");
+            e.into()
+        }
+        handlers::pay::ChargeError::Ledger(PaymentError::Store(detail)) => {
+            tracing::error!(path, error = %detail, "payment ledger unavailable for a paid request");
+            actix_web::error::ErrorInternalServerError("payment ledger unavailable")
+        }
+        handlers::pay::ChargeError::Ledger(_) => acl_denial(acl_doc, payer, path),
+    }
 }
 
 /// Evaluate WAC for the principal and each identity linked to it (row 60),
@@ -1746,12 +2151,12 @@ async fn enforce_read_inner(
 /// payment-gated request.
 ///
 /// Uses the same canonical store and transaction lock as `/pay/*`.
-/// A read, debit, or write failure denies the request.
+/// Any failure refuses the request (see [`charge_failure`] for the status).
 async fn debit_ledger(
     storage: &dyn Storage,
     did: &str,
     cost: u64,
-) -> Result<(), solid_pod_rs::payments::PaymentError> {
+) -> Result<(), handlers::pay::ChargeError> {
     handlers::pay::StoragePaymentStore::new(storage)
         .charge_access(did, cost)
         .await
@@ -1880,6 +2285,97 @@ fn append_vary(rsp: &mut HttpResponse, field: &str) {
     }
 }
 
+/// Validate operator-supplied path prefixes for
+/// [`AppState::active_content_paths`].
+///
+/// Each prefix is made canonical (`canonical_pod_path`: percent-decoded once,
+/// empty segments collapsed, leading `/`) and given a trailing `/`, so it
+/// matches whole segments only (`/app/` never matches `/apple/`). A prefix
+/// that is empty, relative, has a `.` or `..` segment, a backslash or NUL, or
+/// lies under the remoteStorage container is refused, so a typo cannot
+/// silently widen or miss.
+///
+/// # Errors
+///
+/// The first prefix refused, with the reason.
+///
+/// # Example
+///
+/// ```
+/// let p = solid_pod_rs_server::parse_active_content_paths(&["/alice/apps".into()]).unwrap();
+/// assert_eq!(p, ["/alice/apps/"]);
+/// assert!(solid_pod_rs_server::parse_active_content_paths(&["apps/".into()]).is_err());
+/// ```
+pub fn parse_active_content_paths(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for p in raw {
+        let p = p.trim();
+        if !p.starts_with('/') {
+            return Err(format!(
+                "active content path {p:?} must be an absolute pod path starting with '/'"
+            ));
+        }
+        let mut canon = canonical_pod_path(p).ok_or_else(|| {
+            format!("active content path {p:?} is not a plain pod path (no '.', '..', '\\' or NUL)")
+        })?;
+        if !canon.ends_with('/') {
+            canon.push('/');
+        }
+        if remotestorage::under_container(&canon) {
+            return Err(format!(
+                "active content path {p:?} is under the remoteStorage container, which is always sandboxed"
+            ));
+        }
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `path`, the exact path a stored document was read at, is under an
+/// operator-listed active-content prefix. Only a path that is already in its
+/// canonical spelling can match, so the check and the read can never see
+/// different resources; any other spelling stays sandboxed.
+fn active_content_opted_in(state: &AppState, path: &str) -> bool {
+    !state.active_content_paths.is_empty()
+        && !remotestorage::under_container(path)
+        && canonical_pod_path(path).as_deref() == Some(path)
+        && state
+            .active_content_paths
+            .iter()
+            .any(|prefix| path.starts_with(prefix.as_str()))
+}
+
+/// Sandbox a response that carries bytes read from pod storage.
+///
+/// Property: unless the operator opted out (`serve_active_content`), a stored
+/// document is sandboxed unless its `Content-Type` is exactly one MIME type on
+/// the passive allowlist (see [`remotestorage::is_passive_type`]; missing,
+/// multi-valued, unparseable and unlisted types are sandboxed), so it is never rendered with the pod origin's
+/// authority: the response carries `Content-Security-Policy: default-src
+/// 'none'; sandbox`, which makes the page an opaque-origin, script-less
+/// document that still renders. Called only where stored bytes are sent, so
+/// pages the server generates itself (Mashlib wrapper, forge, IdP) keep their
+/// own headers. The remoteStorage container is hardened separately and
+/// unconditionally by [`remotestorage::harden_ldp`].
+fn sandbox_stored(rsp: &mut HttpResponse, state: &AppState, path: &str) {
+    if state.serve_active_content || active_content_opted_in(state, path) {
+        return;
+    }
+    let passive = rsp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(remotestorage::is_passive_type);
+    if !passive {
+        rsp.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static(remotestorage::STORAGE_CSP),
+        );
+    }
+}
+
 /// `GET`/`HEAD` over LDP. Anything under the remoteStorage container gets the
 /// storage route's protective headers (sandboxing CSP, `nosniff`, download for
 /// active types) whatever the ACL says and whether or not the feature is on:
@@ -1932,7 +2428,7 @@ async fn handle_get_inner(
         return handle_glob_get(req, state).await;
     }
 
-    let auth_pk = extract_pubkey(&req).await;
+    let auth_pk = extract_pubkey(&req).await?;
     let agent = agent_uri(auth_pk.as_ref());
 
     // P0-1: enforce WAC `acl:Read` before serving any bytes. This guards
@@ -1969,6 +2465,7 @@ async fn handle_get_inner(
                 let mut rsp = HttpResponse::Ok()
                     .content_type("text/html; charset=utf-8")
                     .body(inject_live_reload(&body, state.live_reload));
+                sandbox_stored(&mut rsp, &state, &index_path);
                 set_cache_policy(&mut rsp, "text/html", index_audience);
                 set_wac_allow(&mut rsp, &wac_allow);
                 set_updates_via(&mut rsp, &state);
@@ -2079,6 +2576,7 @@ async fn handle_get_inner(
                 if let Ok(etag) = header::HeaderValue::from_str(&format!("\"{}\"", meta.etag)) {
                     rsp.headers_mut().insert(header::ETAG, etag);
                 }
+                sandbox_stored(&mut rsp, &state, &path);
                 set_cache_policy(&mut rsp, negotiated_ct, audience);
                 set_wac_allow(&mut rsp, &wac_allow);
                 set_updates_via(&mut rsp, &state);
@@ -2101,6 +2599,7 @@ async fn handle_get_inner(
             if let Ok(etag) = header::HeaderValue::from_str(&format!("\"{}\"", meta.etag)) {
                 rsp.headers_mut().insert(header::ETAG, etag);
             }
+            sandbox_stored(&mut rsp, &state, &path);
             set_cache_policy(&mut rsp, &meta.content_type, audience);
             set_wac_allow(&mut rsp, &wac_allow);
             set_updates_via(&mut rsp, &state);
@@ -2164,7 +2663,7 @@ async fn handle_put(
 
     if ldp::is_container(&path) {
         if has_basic_container_link(&req) {
-            let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await;
+            let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await?;
             let agent = agent_uri(auth_pk.as_ref());
             enforce_write_ctx(
                 &state,
@@ -2190,7 +2689,7 @@ async fn handle_put(
         return Ok(HttpResponse::MethodNotAllowed().body("cannot PUT to a container"));
     }
 
-    let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await;
+    let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await?;
     let agent = agent_uri(auth_pk.as_ref());
     enforce_write_ctx(
         &state,
@@ -2285,7 +2784,7 @@ async fn handle_post(
     let path = req.uri().path().to_string();
     // POST route only matches container paths (trailing slash) via the
     // `POST /{tail:.*}/` registration.
-    let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await;
+    let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await?;
     let agent = agent_uri(auth_pk.as_ref());
     enforce_write_ctx(
         &state,
@@ -2409,7 +2908,7 @@ async fn handle_patch(
     if ldp::is_container(&path) {
         return Ok(HttpResponse::MethodNotAllowed().body("cannot PATCH a container"));
     }
-    let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await;
+    let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await?;
     let agent = agent_uri(auth_pk.as_ref());
     // Parse before authorising, without answering yet: whether the patch
     // inspects the resource decides whether it also needs Read, and that
@@ -3167,7 +3666,7 @@ async fn handle_delete(
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ActixError> {
     let path = req.uri().path().to_string();
-    let auth_pk = extract_pubkey(&req).await;
+    let auth_pk = extract_pubkey(&req).await?;
     let agent = agent_uri(auth_pk.as_ref());
     enforce_write_ctx(
         &state,
@@ -3236,6 +3735,14 @@ async fn handle_well_known_solid(state: web::Data<AppState>) -> HttpResponse {
             o.remove("notificationGateway");
             o.remove("notification_gateway");
         }
+    }
+    // Name no OIDC issuer (SP-WELLKNOWN-OIDC-ISSUER): resource admission
+    // verifies NIP-98 only (`extract_pubkey`) and this server serves no
+    // OpenID discovery, so a DPoP-bound access token from any issuer would
+    // be refused. Advertising one sends clients down a path that cannot
+    // succeed.
+    if let Some(o) = doc.as_object_mut() {
+        o.remove("solid_oidc_issuer");
     }
     HttpResponse::Ok()
         .content_type("application/ld+json")
@@ -3506,7 +4013,7 @@ async fn handle_export_all(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ActixError> {
-    let auth_pk = extract_pubkey(&req).await;
+    let auth_pk = extract_pubkey(&req).await?;
     let agent = agent_uri(auth_pk.as_ref());
 
     // Owner gate: require `acl:Control` on the pod root. `enforce_write_ctx`
@@ -3590,8 +4097,9 @@ async fn handle_pod_check(state: web::Data<AppState>, path: web::Path<String>) -
 /// character set. Names with no route today (`idp`, `ap`, `nostr`,
 /// `notifications`) are held back for the surfaces that use them.
 ///
-/// A custom `--nostr-path` or `--webrtc-path` is not in this list; the
-/// defaults (`relay`, `webrtc`) are.
+/// The defaults of `--nostr-path` and `--webrtc-path` (`relay`, `webrtc`) are
+/// in this list; a custom one is reserved by [`pod_name_allowed`] while it is
+/// mounted.
 const RESERVED_POD_NAMES: &[&str] = &[
     "_admin",
     "_git",
@@ -3625,6 +4133,24 @@ pub(crate) fn valid_pod_name(name: &str) -> bool {
         && !RESERVED_POD_NAMES
             .iter()
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// [`valid_pod_name`], and not the first segment of a route this server has
+/// mounted at a configurable path (`--nostr-path`, `--webrtc-path`), so a pod
+/// cannot take a name a mounted service answers on
+/// (SP-REMOTESTORAGE-RESIDUALS).
+pub(crate) fn pod_name_allowed(state: &AppState, name: &str) -> bool {
+    let mounted = [
+        state.nostr.as_ref().map(|m| m.path()),
+        state.webrtc.as_ref().map(|m| m.path()),
+    ];
+    valid_pod_name(name)
+        && !mounted.into_iter().flatten().any(|path| {
+            path.trim_start_matches('/')
+                .split('/')
+                .next()
+                .is_some_and(|first| first.eq_ignore_ascii_case(name))
+        })
 }
 
 fn request_ip(req: &HttpRequest) -> IpAddr {
@@ -3760,11 +4286,14 @@ async fn creation_request<T: serde::de::DeserializeOwned>(
         return Ok((parsed, None));
     }
     match extract_pubkey_with_body(req, Some(raw)).await {
-        Some(pk) => Ok((
+        Err(throttled) => Err(Box::new(actix_web::ResponseError::error_response(
+            &throttled,
+        ))),
+        Ok(Some(pk)) => Ok((
             parsed,
             Some(pk).filter(|pk| is_hex64(pk)).map(|pk| pk.to_ascii_lowercase()),
         )),
-        None => Err(Box::new(
+        Ok(None) => Err(Box::new(
             HttpResponse::Unauthorized()
                 .insert_header((header::WWW_AUTHENTICATE, "Nostr"))
                 .json(serde_json::json!({
@@ -3835,7 +4364,7 @@ async fn provisioning_gate(
     name: &str,
     proved_key: Option<&str>,
 ) -> Option<HttpResponse> {
-    if !valid_pod_name(name) {
+    if !pod_name_allowed(state, name) {
         return Some(HttpResponse::BadRequest().json(serde_json::json!({
             "error": "Invalid pod name. Use alphanumeric, dash, or underscore only; names the server uses itself are reserved."
         })));
@@ -4024,9 +4553,18 @@ async fn provision_named_pod(
     let webid = format!("{pod_uri}profile/card.jsonld#me");
     let prefix = format!("/{name}");
 
-    // The record comes first, in its interrupted state: any crash after this
-    // leaves a pod a repeat of the request completes, and `account delete`
-    // recognises. It is marked complete as the very last step.
+    // Ownership is recorded before any part of the pod exists, the same way
+    // `/_admin/provision` records its pods, so `account delete` finds every
+    // pod an account owns with one lookup.
+    if let Some(root) = &state.data_root {
+        cli::record_pod_owner(root, name, cli::PodKind::Named)
+            .await
+            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    }
+
+    // The layout record comes next, in its interrupted state: any crash after
+    // this leaves a pod a repeat of the request completes, and `account
+    // delete` recognises. It is marked complete as the very last step.
     solid_pod_rs::webid::begin_layout_record(&*state.storage, &prefix, proved_key)
         .await
         .map_err(to_actix)?;
@@ -4169,7 +4707,7 @@ async fn handle_copy(
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ActixError> {
     let dest = req.uri().path().to_string();
-    let auth_pk = extract_pubkey(&req).await;
+    let auth_pk = extract_pubkey(&req).await?;
     let agent = agent_uri(auth_pk.as_ref());
     enforce_write_ctx(
         &state,
@@ -4310,12 +4848,14 @@ async fn handle_glob_get(
     // P0-1: the glob handler merges every RDF child in `folder` — gate it
     // on `acl:Read` of the folder so `GET /private/*` cannot bypass the
     // read-authz check applied to plain container GETs.
-    let auth_pk = extract_pubkey(&req).await;
+    let auth_pk = extract_pubkey(&req).await?;
     let agent = agent_uri(auth_pk.as_ref());
     let origin = req_origin(&req);
     let audience = enforce_read_ctx(&state, &folder, agent.as_deref(), origin).await?;
 
-    let children = state.storage.list(&folder).await.map_err(to_actix)?;
+    // The same filter as a container listing (SP-WELLKNOWN-LISTING-DENYLIST):
+    // a dotfile or server-state name the listing hides is not merged either.
+    let children = list_visible(&state, &folder).await.map_err(to_actix)?;
     let mut merged = String::new();
     let mut audience = audience;
 
@@ -4456,94 +4996,51 @@ const STRIPPED_RESPONSE_HEADERS: &[&str] = &[
 ];
 
 /// Validate that a URL target is safe for proxying (SSRF protection) and
-/// return the URL together with the **resolved** IP the connection must be
-/// pinned to.
+/// return the approved target: the URL and every address its host resolved
+/// to, all of them judged.
 ///
-/// Layered defence, in order:
-///   1. scheme allowlist (`http`/`https` only);
-///   2. literal-host fast reject (IP literals + known cloud-metadata names) —
-///      [`solid_pod_rs::security::is_safe_url`];
-///   3. textual `localhost` / unspecified-address variants;
-///   4. **DNS resolution** via [`solid_pod_rs::security::resolve_and_check`],
-///      which rejects any hostname resolving to private/loopback/link-local/
-///      reserved space. The returned `IpAddr` MUST be pinned on the outbound
-///      client (`ClientBuilder::resolve`) so the socket connects to exactly
-///      the address that was vetted — closing the DNS-rebinding window between
-///      this check and the connect, and re-checked on every redirect hop.
+/// This is the shared outbound check,
+/// [`solid_pod_rs::security::ssrf::approve_url`] (strict policy): `http` and
+/// `https` only; IP-literal hosts judged as parsed (decimal, octal, hex and
+/// IPv4-embedding IPv6 spellings included); known metadata names refused
+/// without a lookup; and a refusal if **any** resolved address is loopback,
+/// private, link-local, CGNAT, multicast, reserved or metadata space. The
+/// caller connects only to the approved addresses
+/// ([`build_pinned_proxy_client`]) and re-runs this check on every redirect
+/// hop.
 // Returns the ready-to-send error response, the usual actix early-return
 // shape; actix-web 4.18 grew `HttpResponse` past clippy's 128-byte threshold,
 // and boxing it would only add a deref at every call site.
 #[allow(clippy::result_large_err)]
-async fn validate_proxy_target(target: &str) -> Result<(url::Url, IpAddr), HttpResponse> {
-    let parsed = match url::Url::parse(target) {
-        Ok(u) => u,
-        Err(_) => {
-            return Err(
-                HttpResponse::BadRequest().json(serde_json::json!({"error": "invalid target URL"}))
-            );
-        }
-    };
-
-    // Only HTTP(S) schemes are allowed.
-    match parsed.scheme() {
-        "http" | "https" => {}
-        scheme => {
-            return Err(HttpResponse::BadRequest()
-                .json(serde_json::json!({"error": format!("unsupported scheme: {scheme}")})));
-        }
+async fn validate_proxy_target(
+    target: &str,
+) -> Result<solid_pod_rs::security::ApprovedTarget, HttpResponse> {
+    use solid_pod_rs::security::SsrfError;
+    if url::Url::parse(target).is_err() {
+        return Err(
+            HttpResponse::BadRequest().json(serde_json::json!({"error": "invalid target URL"}))
+        );
     }
-
-    // SSRF guard: reject URLs with private/loopback/link-local IP hosts
-    // (literal-host + metadata-hostname fast path, no DNS).
-    if solid_pod_rs::security::is_safe_url(target).is_err() {
-        return Err(HttpResponse::Forbidden()
-            .json(serde_json::json!({"error": "target URL blocked by SSRF policy"})));
-    }
-
-    // Additional hostname-based checks for common SSRF bypass patterns.
-    let host = match parsed.host_str() {
-        Some(h) => h.to_string(),
-        None => {
-            return Err(HttpResponse::BadRequest()
+    match solid_pod_rs::security::approve_url(target).await {
+        Ok(approved) => Ok(approved),
+        Err(SsrfError::UnsupportedScheme(scheme)) => Err(HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": format!("unsupported scheme: {scheme}")}))),
+        Err(SsrfError::MissingHost(_)) => {
+            Err(HttpResponse::BadRequest()
                 .json(serde_json::json!({"error": "target URL has no host"})))
         }
-    };
-    let host_lower = host.to_ascii_lowercase();
-    if host_lower == "localhost"
-        || host_lower.ends_with(".localhost")
-        || host_lower == "0.0.0.0"
-        || host_lower == "[::1]"
-        || host_lower == "[::0]"
-    {
-        return Err(HttpResponse::Forbidden()
-            .json(serde_json::json!({"error": "target URL blocked by SSRF policy"})));
-    }
-
-    // DNS-resolving check (rebinding guard): resolve the host and reject if
-    // ANY resolved address is in blocked space. Returns the pinned IP.
-    match solid_pod_rs::security::resolve_and_check(&host).await {
-        Ok(ip) => Ok((parsed, ip)),
         Err(_) => Err(HttpResponse::Forbidden()
             .json(serde_json::json!({"error": "target URL blocked by SSRF policy"}))),
     }
 }
 
-/// Build an outbound proxy client with redirects disabled and DNS pinned to
-/// `ip` for `url`'s host — the connection targets exactly the vetted address.
-fn build_pinned_proxy_client(url: &url::Url, ip: IpAddr) -> Result<reqwest::Client, ActixError> {
-    let mut builder = reqwest::Client::builder()
-        // Never via an environment proxy: it would connect for us and bypass
-        // the pinned address.
-        .no_proxy()
-        // Never follow redirects automatically — each hop is re-validated and
-        // re-pinned by the caller.
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some(host) = url.host_str() {
-        // Port 0 ⇒ reqwest uses the URL's port (per its `resolve` docs).
-        let port = url.port_or_known_default().unwrap_or(0);
-        builder = builder.resolve(host, std::net::SocketAddr::new(ip, port));
-    }
-    builder
+/// Build an outbound proxy client that can reach only `target`'s approved
+/// addresses: DNS pinned, no environment proxy, redirects never followed
+/// (each hop is re-validated and re-pinned by the caller).
+fn build_pinned_proxy_client(
+    target: &solid_pod_rs::security::ApprovedTarget,
+) -> Result<reqwest::Client, ActixError> {
+    solid_pod_rs::security::pinned_client_builder(target)
         .build()
         .map_err(|e| actix_web::error::ErrorInternalServerError(format!("proxy client: {e}")))
 }
@@ -4567,7 +5064,7 @@ async fn handle_proxy(
     query: web::Query<ProxyQuery>,
 ) -> Result<HttpResponse, ActixError> {
     // 1. WAC authentication — require an authenticated agent.
-    let auth_pk = extract_pubkey(&req).await;
+    let auth_pk = extract_pubkey(&req).await?;
     let agent = agent_uri(auth_pk.as_ref());
     if agent.is_none() {
         return Ok(HttpResponse::Unauthorized()
@@ -4598,13 +5095,13 @@ async fn handle_proxy(
         // Validate + DNS-resolve EVERY hop (initial request and each redirect
         // target), then pin the outbound client to the resolved IP so the
         // socket connects to exactly the vetted address (DNS-rebinding guard).
-        let (target_url, pinned_ip) = match validate_proxy_target(&current_url).await {
-            Ok(pair) => pair,
+        let approved = match validate_proxy_target(&current_url).await {
+            Ok(approved) => approved,
             Err(rsp) => return Ok(rsp),
         };
-        let client = build_pinned_proxy_client(&target_url, pinned_ip)?;
+        let client = build_pinned_proxy_client(&approved)?;
 
-        let mut upstream_req = client.get(&current_url).timeout(remaining);
+        let mut upstream_req = client.get(approved.url().as_str()).timeout(remaining);
 
         // Forward X-Upstream-Authorization if present, but only while the hop
         // still targets the original origin (scheme, host and port): a
@@ -5471,29 +5968,49 @@ async fn git_mark_write(
     ProvenanceReceipt::skipped(resource_path, ProvenanceSkip::NotConfigured)
 }
 
+/// The pod owner's pubkey when the request's NIP-98 credential names it;
+/// otherwise the answer to send: `401` ("Authentication required"), or `429`
+/// when the credential's replay-guard partition is full.
 #[cfg(feature = "git")]
-pub(crate) async fn require_pod_owner(req: &HttpRequest, pod_pubkey: &str) -> Option<String> {
+// Returns the ready-to-send refusal, the usual actix early-return shape (as
+// `handlers::pay::require_did`); boxing it would only add a deref per caller.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn require_pod_owner(
+    req: &HttpRequest,
+    pod_pubkey: &str,
+) -> Result<String, HttpResponse> {
     require_pod_owner_with_body(req, pod_pubkey, None).await
 }
 
 #[cfg(feature = "git")]
+// Returns the ready-to-send refusal, the usual actix early-return shape (as
+// `handlers::pay::require_did`); boxing it would only add a deref per caller.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn require_pod_owner_with_body(
     req: &HttpRequest,
     pod_pubkey: &str,
     body: Option<&[u8]>,
-) -> Option<String> {
-    let caller = extract_pubkey_with_body(req, body).await?;
-    if caller != pod_pubkey {
-        return None;
+) -> Result<String, HttpResponse> {
+    match extract_pubkey_with_body(req, body).await {
+        Err(throttled) => Err(actix_web::ResponseError::error_response(&throttled)),
+        Ok(Some(caller)) if caller == pod_pubkey => Ok(caller),
+        Ok(_) => Err(git_json_err("Authentication required", 401)),
     }
-    Some(caller)
 }
 
 #[cfg(feature = "git")]
 fn git_json_err(msg: &str, status: u16) -> HttpResponse {
     HttpResponse::build(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
-        .content_type("application/json")
-        .body(format!(r#"{{"error":"{}"}}"#, msg.replace('"', "\\\"")))
+        .json(serde_json::json!({ "error": msg }))
+}
+
+/// The answer to a failed git control-panel operation: the error class's
+/// fixed message and status, with the detail (backend stderr, absolute
+/// repository paths) in the log only (SP-GIT-03).
+#[cfg(feature = "git")]
+fn git_op_err(e: &solid_pod_rs_git::GitError) -> HttpResponse {
+    tracing::warn!(error = %e, "git control-panel operation failed");
+    git_json_err(e.public_message(), e.status_code())
 }
 
 // Request body types for git control panel endpoints.
@@ -5527,8 +6044,8 @@ async fn handle_git_status(
     state: web::Data<AppState>,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5537,7 +6054,7 @@ async fn handle_git_status(
         Ok(s) => HttpResponse::Ok()
             .content_type("application/json")
             .body(serde_json::to_string(&s).unwrap_or_default()),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5549,8 +6066,8 @@ async fn handle_git_log(
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5563,7 +6080,7 @@ async fn handle_git_log(
         Ok(entries) => HttpResponse::Ok()
             .content_type("application/json")
             .body(serde_json::to_string(&entries).unwrap_or_default()),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5575,8 +6092,8 @@ async fn handle_git_diff(
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5588,7 +6105,7 @@ async fn handle_git_diff(
         .unwrap_or(false);
     match solid_pod_rs_git::api::git_diff(&repo, file_path, staged).await {
         Ok(diff) => HttpResponse::Ok().content_type("text/plain").body(diff),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5600,8 +6117,8 @@ async fn handle_git_stage(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5616,7 +6133,7 @@ async fn handle_git_stage(
         Ok(()) => HttpResponse::Ok()
             .content_type("application/json")
             .body(r#"{"ok":true}"#),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5628,8 +6145,8 @@ async fn handle_git_unstage(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5644,7 +6161,7 @@ async fn handle_git_unstage(
         Ok(()) => HttpResponse::Ok()
             .content_type("application/json")
             .body(r#"{"ok":true}"#),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5656,8 +6173,8 @@ async fn handle_git_commit(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5676,7 +6193,7 @@ async fn handle_git_commit(
         Ok(result) => HttpResponse::Ok()
             .content_type("application/json")
             .body(serde_json::to_string(&result).unwrap_or_default()),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5687,8 +6204,8 @@ async fn handle_git_branches(
     state: web::Data<AppState>,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5697,7 +6214,7 @@ async fn handle_git_branches(
         Ok(info) => HttpResponse::Ok()
             .content_type("application/json")
             .body(serde_json::to_string(&info).unwrap_or_default()),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5709,8 +6226,8 @@ async fn handle_git_create_branch(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5723,7 +6240,7 @@ async fn handle_git_create_branch(
         Ok(()) => HttpResponse::Ok()
             .content_type("application/json")
             .body(r#"{"ok":true}"#),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5735,8 +6252,8 @@ async fn handle_git_discard(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5750,7 +6267,7 @@ async fn handle_git_discard(
         Ok(()) => HttpResponse::Ok()
             .content_type("application/json")
             .body(r#"{"ok":true}"#),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5786,6 +6303,11 @@ async fn handle_git_panel_options(req: HttpRequest, state: web::Data<AppState>) 
 /// * pod container: `data_root/pods/{pk}/`
 /// * owner WAC ACL (sibling, the location the resolver reads):
 ///   `data_root/pods/{pk}.acl` (plus a courtesy inner `pods/{pk}/.acl`)
+/// * ownership: `data_root/.server/pod-owners/{pk}/admin`, the record
+///   `POST /.pods` also writes, written first; `account delete {pk}` reads it
+///
+/// A key whose account was deleted (a tombstone under
+/// `data_root/.server/deleted-pods/`) is refused with 409.
 ///
 /// Protection: `X-Pod-Admin-Key` header must match `state.admin_key`.
 /// When `state.admin_key` is `None` the endpoint always returns 403.
@@ -5853,6 +6375,27 @@ async fn handle_admin_provision(
     // the response returns. `create_dir_all` creates the `pods/` parent too.
     let pods_root = data_root.join("pods");
     let pod_dir = pods_root.join(&pubkey);
+
+    // --- Deleted-name tombstone ------------------------------------------
+    // `account delete <pk>` removes this pod and reserves the key, as it does
+    // a named pod; the admin route honours that like registration does, so a
+    // deleted account is not silently re-created. Unreadable tombstone state
+    // counts as reserved.
+    if cli::pod_name_is_tombstoned(&data_root, &pubkey) {
+        return HttpResponse::Conflict().json(serde_json::json!({
+            "error": "This pod name belonged to a deleted pod and is reserved"
+        }));
+    }
+
+    // --- Record ownership (idempotent) -----------------------------------
+    // Before anything of the pod exists, and in the same record `POST /.pods`
+    // writes, so `account delete` finds this pod by the key.
+    if let Err(e) = cli::record_pod_owner(&data_root, &pubkey, cli::PodKind::AdminProvisioned).await
+    {
+        tracing::error!(pubkey = %pubkey, error = %e, "/_admin/provision: recording the pod owner failed");
+        return HttpResponse::InternalServerError()
+            .json(serde_json::json!({"error": "failed to record the pod owner"}));
+    }
 
     // --- Create directory (idempotent) -----------------------------------
     if let Err(e) = tokio::fs::create_dir_all(&pod_dir).await {
@@ -6087,7 +6630,7 @@ async fn handle_git(
     body: web::Bytes,
     state: web::Data<AppState>,
 ) -> HttpResponse {
-    use solid_pod_rs_git::auth::{BasicNostrExtractor, GitAuth};
+    use solid_pod_rs_git::auth::{BasicNostrExtractor, GitAuthRefusal};
     use solid_pod_rs_git::service::GitRequest;
 
     let path = req.uri().path().to_string();
@@ -6154,8 +6697,30 @@ async fn handle_git(
     // against the pod-root container ACL; push was refused above.
     // `enforce_read` grants public pods to anonymous callers and replies 401
     // on a private pod so the git client knows to retry with credentials.
-    let agent = match BasicNostrExtractor::new().authorise(&git_req).await {
+    // The replay guard is the one the pod routes and the forge use; a git `*`
+    // token serves the requests of one git operation from one address, and a
+    // full replay-guard partition is 429 (SP-NIP98-REPLAY-FILL).
+    let agent = match BasicNostrExtractor::new()
+        .with_replay_guard(NIP98_GUARD.clone())
+        .authorise_from(&git_req, scheme::nip98_origin(&req))
+    {
         Ok(pk) => Some(format!("did:nostr:{pk}")),
+        Err(GitAuthRefusal::RateLimited { scope, retry_after }) => {
+            let throttled = Nip98Throttled {
+                scope,
+                retry_after_secs: retry_after.as_secs().max(1),
+            };
+            let mut resp = actix_web::ResponseError::error_response(&throttled);
+            for (k, v) in solid_pod_rs_git::service::GIT_CORS_HEADERS {
+                if let (Ok(name), Ok(value)) = (
+                    actix_web::http::header::HeaderName::from_bytes(k.as_bytes()),
+                    actix_web::http::header::HeaderValue::from_str(v),
+                ) {
+                    resp.headers_mut().insert(name, value);
+                }
+            }
+            return resp;
+        }
         Err(_) => None,
     };
     let wac_path = format!("/{pod_name}/");
@@ -6218,7 +6783,10 @@ async fn handle_git(
             for (k, v) in solid_pod_rs_git::service::GIT_CORS_HEADERS {
                 builder.insert_header((k, v));
             }
-            builder.json(serde_json::json!({"error": e.to_string()}))
+            // The detail (backend stderr, absolute paths) goes to the log
+            // only; the client gets a fixed message per error class.
+            tracing::warn!(status, error = %e, "git request failed");
+            builder.json(serde_json::json!({"error": e.public_message()}))
         }
     }
 }
@@ -6237,13 +6805,20 @@ fn forge_plugin_dir(state: &AppState) -> Option<PathBuf> {
 }
 
 /// Reqwest-backed [`LoopbackFetch`](solid_pod_rs_forge::LoopbackFetch) for
-/// verifying/re-fetching pod-hosted forge bodies. The forge's own-area URL
-/// guard pins every fetch to the request's own origin, so this only ever
-/// performs a same-origin loopback GET — the SSRF surface is closed at the
-/// guard, not here.
+/// verifying/re-fetching pod-hosted forge bodies.
+///
+/// The forge's own-area guard keeps every URL on the request origin, but
+/// without a configured public base URL that origin is the request's `Host`
+/// header, which the caller chooses. So the fetch goes through the shared
+/// SSRF check like any other outbound request: a URL on `own_origin` (the
+/// operator's configured public origin) may reach loopback or private
+/// space, where the server itself may live; any other URL is judged by
+/// [`SsrfPolicy::from_env`](solid_pod_rs::security::ssrf::SsrfPolicy::from_env).
+/// The connection is pinned to the approved addresses and redirects are
+/// never followed.
 #[cfg(feature = "forge")]
 struct ServerLoopback {
-    client: reqwest::Client,
+    own_origin: Option<String>,
 }
 
 #[cfg(feature = "forge")]
@@ -6255,14 +6830,37 @@ impl solid_pod_rs_forge::LoopbackFetch for ServerLoopback {
         max_bytes: usize,
         timeout_secs: u64,
     ) -> solid_pod_rs_forge::bodies::FetchResult {
+        use solid_pod_rs::security::ssrf::{pinned_client_builder, SsrfPolicy};
         use solid_pod_rs_forge::bodies::FetchResult;
-        let resp = match self
-            .client
-            .get(url)
+        let target = match url::Url::parse(url) {
+            Ok(u) => u,
+            Err(e) => return FetchResult::Error(format!("invalid URL: {e}")),
+        };
+        let on_own_origin = self.own_origin.as_deref().is_some_and(|own| {
+            scheme::normalise_origin(&target.origin().ascii_serialization()).as_deref()
+                == scheme::normalise_origin(own).as_deref()
+        });
+        let policy = if on_own_origin {
+            // The operator named this origin: the server's own address may be
+            // loopback or private. Metadata and reserved space stay refused.
+            SsrfPolicy::new()
+                .with_allow_loopback(true)
+                .with_allow_private(true)
+        } else {
+            SsrfPolicy::from_env()
+        };
+        let approved = match policy.approve(&target).await {
+            Ok(t) => t,
+            Err(e) => return FetchResult::Error(format!("refused by SSRF policy: {e}")),
+        };
+        let client = match pinned_client_builder(&approved)
             .timeout(Duration::from_secs(timeout_secs.max(1)))
-            .send()
-            .await
+            .build()
         {
+            Ok(c) => c,
+            Err(e) => return FetchResult::Error(e.to_string()),
+        };
+        let resp = match client.get(approved.url().as_str()).send().await {
             Ok(r) => r,
             Err(e) => return FetchResult::Error(e.to_string()),
         };
@@ -6419,9 +7017,13 @@ fn spawn_mirror(
 /// One long-lived forge service per forge data directory. It owns state that
 /// must outlive a request (the per-repository locks, the mirror's relay
 /// sessions and its inbox), so it is built once and shared.
+///
+/// `own_origin` is the operator's configured public origin, if any; the
+/// forge's pod-body fetches may reach it even on a private address.
 #[cfg(feature = "forge")]
 fn forge_service(
     plugin_dir: PathBuf,
+    own_origin: Option<String>,
 ) -> Result<Arc<solid_pod_rs_forge::ForgeService>, solid_pod_rs_forge::ForgeError> {
     let mut reg = forge_registry()
         .lock()
@@ -6434,11 +7036,12 @@ fn forge_service(
     let relay_policy: Arc<dyn solid_pod_rs_forge::publish::SsrfCheck> = Arc::new(
         solid_pod_rs_forge::publish::OperatorRelays::new(&cfg.announce_relays),
     );
-    let loopback: Arc<dyn solid_pod_rs_forge::LoopbackFetch> = Arc::new(ServerLoopback {
-        client: reqwest::Client::new(),
-    });
-    let svc =
-        solid_pod_rs_forge::ForgeService::new(cfg, plugin_dir.clone())?.with_loopback(loopback);
+    let loopback: Arc<dyn solid_pod_rs_forge::LoopbackFetch> =
+        Arc::new(ServerLoopback { own_origin });
+    // One NIP-98 replay guard for the pod routes, the forge and git.
+    let svc = solid_pod_rs_forge::ForgeService::new(cfg, plugin_dir.clone())?
+        .with_loopback(loopback)
+        .with_nip98_guard(NIP98_GUARD.clone());
     #[cfg(feature = "forge-announce")]
     let svc = svc.with_announce_ssrf(relay_policy);
     let service = Arc::new(svc);
@@ -6468,7 +7071,7 @@ fn forge_service(
 #[cfg(feature = "forge")]
 pub fn start_forge(state: &AppState) -> Result<(), solid_pod_rs_forge::ForgeError> {
     if let Some(dir) = forge_plugin_dir(state) {
-        forge_service(dir)?;
+        forge_service(dir, state.public_origin())?;
         tracing::info!("forge: started");
     }
     Ok(())
@@ -6532,7 +7135,8 @@ async fn handle_forge(
     // Building the service migrates legacy mirror stores, which blocks; it
     // normally happened at boot (`start_forge`), and this path reaches it
     // only if that failed. Run it on the blocking pool, never on a worker.
-    let service = match web::block(move || forge_service(plugin_dir)).await {
+    let own_origin = state.public_origin();
+    let service = match web::block(move || forge_service(plugin_dir, own_origin)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             return HttpResponse::InternalServerError()
@@ -6566,7 +7170,18 @@ async fn handle_forge(
     // token (`Bearer f1.…`) and NIP-98 (`Nostr …`). An unresolved caller
     // is Anonymous and the service's guards decide, fail-closed. (A pod
     // session, when present, would be injected as a `Pod` agent instead.)
-    let agent = service.resolve_agent(&forge_req).await;
+    // A verified NIP-98 event whose replay-guard partition is full is 429.
+    let agent = match service.resolve_agent_from(&forge_req, scheme::nip98_origin(&req)) {
+        Ok(agent) => agent,
+        Err(e) => {
+            return match nip98_admission(Err(e)) {
+                Err(throttled) => actix_web::ResponseError::error_response(&throttled),
+                Ok(_) => HttpResponse::Unauthorized()
+                    .insert_header((header::WWW_AUTHENTICATE, "Nostr"))
+                    .finish(),
+            }
+        }
+    };
 
     // Kept for the optional Jev rerank (SP-08-S1-01); unused otherwise.
     #[cfg(feature = "jev")]
@@ -6642,6 +7257,10 @@ pub fn build_app(
         InitError = (),
     >,
 > {
+    // Start the NIP-98 replay guard now, so its start (before which events
+    // are refused for one window, so a restart grants no extra use of a
+    // captured event) is when the server was built, not its first request.
+    std::sync::LazyLock::force(&NIP98_GUARD);
     let body_cap = state.body_cap;
     let dotfiles = state.dotfiles.clone();
     let allowed_origins = Arc::new(state.allowed_origins.clone());
@@ -6650,11 +7269,6 @@ pub fn build_app(
     let mut app = App::new()
         .app_data(web::Data::new(state.clone()))
         .app_data(web::PayloadConfig::new(body_cap))
-        // Sprint 11 (row 158): outermost layer so it observes every
-        // response — including those that short-circuited in inner
-        // guards. Wrapping first means `wrap()` applies it last in
-        // actix's stack order.
-        .wrap(ErrorLoggingMiddleware)
         .wrap(CorsHeaders { allowed_origins })
         // `MergeOnly` collapses duplicate slashes (//a → /a) without
         // stripping the trailing slash, which is the container/resource
@@ -6668,7 +7282,13 @@ pub fn build_app(
                     trust_proxy: state.trust_proxy,
                 })
                 .with_notifications_route(state.notifications.is_some()),
-        );
+        )
+        // Sprint 11 (row 158): the outermost layer, so it observes every
+        // response, including one a guard above short-circuited and an error
+        // an inner layer returned. In actix the LAST `wrap()` is the
+        // outermost (AW1-07: it was wrapped first, which made it the
+        // innermost, next to the routes).
+        .wrap(ErrorLoggingMiddleware);
 
     // CORS / rate-limit: middleware is driven by the library types from
     // S7-A. We register pass-through headers when the env-driven policy
@@ -6995,6 +7615,29 @@ pub fn build_app(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod pod_name_tests {
+    use super::*;
+
+    /// SP-REMOTESTORAGE-RESIDUALS: a custom `--nostr-path` or `--webrtc-path`
+    /// is reserved while mounted, as the defaults are always.
+    #[test]
+    fn a_custom_mount_path_is_a_reserved_pod_name() {
+        let storage: Arc<dyn Storage> =
+            Arc::new(solid_pod_rs::storage::memory::MemoryBackend::new());
+        let mut st = AppState::new(storage);
+        assert!(pod_name_allowed(&st, "myrelay"));
+        assert!(pod_name_allowed(&st, "signal"));
+        st.nostr = Some(nostr_mount::NostrMount::new("/myrelay", 10).unwrap());
+        st.webrtc = Some(webrtc_mount::WebRtcMount::new("/Signal/ws").unwrap());
+        assert!(!pod_name_allowed(&st, "myrelay"));
+        assert!(!pod_name_allowed(&st, "MyRelay"));
+        assert!(!pod_name_allowed(&st, "signal"));
+        assert!(pod_name_allowed(&st, "alice"));
+        assert!(!pod_name_allowed(&st, "relay"), "a default stays reserved");
+    }
+}
+
+#[cfg(test)]
 mod payment_gating_tests {
     use super::*;
 
@@ -7004,7 +7647,10 @@ mod payment_gating_tests {
     #[test]
     fn the_pinned_proxy_client_uses_no_proxy() {
         let url = url::Url::parse("https://example.org/").unwrap();
-        let client = build_pinned_proxy_client(&url, "203.0.113.5".parse().unwrap()).unwrap();
+        let target = solid_pod_rs::security::SsrfPolicy::new()
+            .check_resolved(&url, &["8.8.8.8".parse().unwrap()])
+            .unwrap();
+        let client = build_pinned_proxy_client(&target).unwrap();
         assert!(!format!("{client:?}").contains("proxies"), "{client:?}");
     }
     use solid_pod_rs::payments::WebLedger;
@@ -7669,7 +8315,7 @@ mod forge_env_tests {
     async fn stop_forge_closes_the_mirror_sessions() {
         let td = tempfile::tempdir().unwrap();
         let dir = td.path().join(".forge");
-        forge_service(dir.clone()).unwrap();
+        forge_service(dir.clone(), None).unwrap();
         let pk = "ab".repeat(32);
         let mcfg = solid_pod_rs_forge::mirror::parse_mirror_config(&serde_json::json!({
             "relays": ["ws://127.0.0.1:9"],
@@ -7701,12 +8347,119 @@ mod forge_env_tests {
     #[test]
     fn the_forge_service_is_built_once_per_data_directory() {
         let td = tempfile::tempdir().unwrap();
-        let a = forge_service(td.path().join(".forge")).unwrap();
-        let b = forge_service(td.path().join(".forge")).unwrap();
+        let a = forge_service(td.path().join(".forge"), None).unwrap();
+        let b = forge_service(td.path().join(".forge"), None).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         let other = tempfile::tempdir().unwrap();
-        let c = forge_service(other.path().join(".forge")).unwrap();
+        let c = forge_service(other.path().join(".forge"), None).unwrap();
         assert!(!Arc::ptr_eq(&a, &c));
+    }
+}
+
+#[cfg(all(test, feature = "forge"))]
+mod forge_loopback_tests {
+    use super::*;
+
+    /// The forge's pod-body fetch derives its URL from the request origin,
+    /// which is the `Host` header unless a public base URL is configured. It
+    /// must not reach an address the SSRF policy refuses unless the URL is
+    /// on the operator's configured origin, and it never follows a redirect.
+    #[actix_web::test]
+    async fn the_forge_body_fetch_is_ssrf_checked_pinned_and_redirect_free() {
+        use solid_pod_rs_forge::bodies::FetchResult;
+        use solid_pod_rs_forge::LoopbackFetch;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/alice/public/forge/alice--demo/b.jsonld"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/alice/public/forge/alice--demo/r.jsonld"))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "location",
+                format!("{}/alice/public/forge/alice--demo/b.jsonld", server.uri()),
+            ))
+            .mount(&server)
+            .await;
+        let body = format!("{}/alice/public/forge/alice--demo/b.jsonld", server.uri());
+        let redirect = format!("{}/alice/public/forge/alice--demo/r.jsonld", server.uri());
+
+        // A Host-derived origin (no configured public base URL) on loopback:
+        // refused before any connection.
+        let untrusted = ServerLoopback { own_origin: None };
+        match untrusted.get(&body, 1024, 5).await {
+            FetchResult::Error(e) => assert!(e.contains("SSRF"), "{e}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // Another origin than the configured one gets the same treatment.
+        let elsewhere = ServerLoopback {
+            own_origin: Some("https://pod.example".into()),
+        };
+        assert!(matches!(
+            elsewhere.get(&body, 1024, 5).await,
+            FetchResult::Error(_)
+        ));
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // The operator's own configured origin is admitted, even on loopback.
+        let own = ServerLoopback {
+            own_origin: Some(server.uri()),
+        };
+        match own.get(&body, 1024, 5).await {
+            FetchResult::Body(b) => assert_eq!(b, b"{}"),
+            other => panic!("expected the body, got {other:?}"),
+        }
+        // A redirect is reported, not followed.
+        match own.get(&redirect, 1024, 5).await {
+            FetchResult::Error(e) => assert!(e.contains("302"), "{e}"),
+            other => panic!("expected the 302 to be reported, got {other:?}"),
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod proxy_target_tests {
+    use super::validate_proxy_target;
+
+    /// Every hop of the proxy goes through the shared SSRF check: embedded,
+    /// alternative and translated spellings of internal addresses are
+    /// refused, as are non-http(s) schemes.
+    #[actix_web::test]
+    async fn internal_targets_in_any_spelling_are_refused() {
+        for target in [
+            "http://127.0.0.1/",
+            "http://2130706433/",
+            "http://0x7f.1/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::a9fe:a9fe]/latest/meta-data/",
+            "http://[64:ff9b:1::808:808]/",
+            "http://[2001::1]/",
+            "http://100.64.0.1/",
+            "http://metadata.google.internal/",
+            "http://localhost:3000/",
+            "ftp://8.8.8.8/",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_proxy_target(target).await.is_err(),
+                "{target} must be refused"
+            );
+        }
+    }
+
+    /// A public IPv6 literal is judged as written and pinned (it was
+    /// refused before because its bracketed host failed the lookup).
+    #[actix_web::test]
+    async fn a_public_ipv6_literal_is_admitted_and_pinned() {
+        let t = validate_proxy_target("https://[2001:4860:4860::8888]/x")
+            .await
+            .unwrap_or_else(|_| panic!("public IPv6 literal refused"));
+        assert_eq!(t.addr(), "[2001:4860:4860::8888]:443".parse().unwrap());
     }
 }
 
@@ -7853,5 +8606,89 @@ mod lock_tests {
             .await
             .unwrap();
         let _p = lock_payment_state(&*ours).await.unwrap();
+    }
+
+    /// SP-LEDGER-LOCK-TIMEOUT-403: a payment-state lock another process holds
+    /// past the wait is a retryable `503`, not the WAC denial `403`.
+    #[actix_web::test]
+    async fn a_payment_lock_timeout_is_503_with_retry_after_not_a_denial() {
+        use crate::handlers::pay::StoragePaymentStore;
+        let (_d, ours, other) = two_handles().await;
+        let _held = other
+            .lock_exclusive(PAYMENT_STATE_LOCK_KEY, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .expect("the filesystem backend locks");
+        let did = format!("did:nostr:{}", "a".repeat(64));
+        let err = StoragePaymentStore::new(&*ours)
+            .charge_access_wait(&did, 1, Duration::from_millis(100))
+            .await
+            .expect_err("the lock is held elsewhere");
+        let rsp = charge_failure(err, None, Some(&did), "/paid").error_response();
+        assert_eq!(rsp.status().as_u16(), 503);
+        assert!(rsp.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    /// A ledger that cannot be read is a server failure (`500`), not the
+    /// caller's denial; only a ledger refusal is `403`.
+    #[actix_web::test]
+    async fn a_broken_ledger_is_500_and_a_refused_debit_is_still_403() {
+        use solid_pod_rs::payments::PaymentError;
+        let did = format!("did:nostr:{}", "a".repeat(64));
+        let broken = crate::handlers::pay::ChargeError::Ledger(PaymentError::Store(
+            "malformed payment state: /srv/data".into(),
+        ));
+        let rsp = charge_failure(broken, None, Some(&did), "/paid").error_response();
+        assert_eq!(rsp.status().as_u16(), 500);
+        let refused =
+            crate::handlers::pay::ChargeError::Ledger(PaymentError::InsufficientBalance {
+                balance: 0,
+                cost: 1,
+            });
+        let rsp = charge_failure(refused, None, Some(&did), "/paid").error_response();
+        assert_eq!(rsp.status().as_u16(), 403);
+    }
+
+    /// A mint whose candidate names are each taken under their lock in turn
+    /// gives up at one overall deadline, not one wait per attempt.
+    #[actix_web::test]
+    async fn minting_a_name_waits_at_most_one_deadline_in_total() {
+        let (_d, ours, other) = two_handles().await;
+        let other = Arc::new(other);
+        let names = ["/note", "/note-1", "/note-2"];
+        let mut held = Vec::new();
+        for n in names {
+            held.push(
+                other
+                    .lock_exclusive(n, Duration::from_secs(1))
+                    .await
+                    .unwrap(),
+            );
+        }
+        // The other process takes each name and releases its lock, one every
+        // 250 ms: without one deadline the mint follows it for 750 ms.
+        let releaser = {
+            let other = other.clone();
+            tokio::spawn(async move {
+                for (n, guard) in names.iter().zip(held) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    other
+                        .put(n, Bytes::from_static(b"x"), "text/plain")
+                        .await
+                        .unwrap();
+                    drop(guard);
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        let minted = mint_and_lock_target_wait(&*ours, "/note", Duration::from_millis(400)).await;
+        let took = started.elapsed();
+        releaser.await.unwrap();
+        assert!(
+            matches!(minted, Err(LockError::Busy(_))),
+            "minted {:?} after {took:?}",
+            minted.as_ref().ok().map(|(n, _)| n)
+        );
+        assert!(took < Duration::from_millis(650), "waited {took:?}");
     }
 }

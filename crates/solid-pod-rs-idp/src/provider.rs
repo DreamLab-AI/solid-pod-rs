@@ -326,6 +326,10 @@ impl Provider {
             .map_err(|e| ProviderError::InvalidDpop(e.to_string()))?
             .jkt;
 
+        // A completed login: the only thing that marks a dynamic
+        // registration used, so an unauthenticated `/authorize` cannot.
+        self.client_store.record_redemption(&code.client_id);
+
         // Sign the access token.
         let key = self.jwks.active_key();
         let token: AccessToken = issue_access_token(
@@ -793,6 +797,78 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ProviderError::InvalidDpop(_)));
+    }
+
+    /// First independent review, finding 6, re-run by the second: a registration was marked "used"
+    /// on any lookup, and `authorize` looks the client up before any login
+    /// check, so 4,096 pairs of (register, one unauthenticated authorize)
+    /// displaced every idle legitimate client (it then got `invalid_client`
+    /// and had to register again). Now only redeeming a code issued to a
+    /// client marks it used, so such a flood displaces only registrations
+    /// that never completed a login.
+    #[tokio::test]
+    async fn registration_flood_does_not_displace_a_client_that_logged_in() {
+        let (p, _, legit, verifier) = seed_provider().await;
+        let auth = p
+            .authorize(AuthorizeRequest {
+                client_id: legit.client_id.clone(),
+                response_type: "code".into(),
+                redirect_uri: "https://app.example/cb".into(),
+                state: None,
+                code_challenge: Some(s256(&verifier)),
+                code_challenge_method: Some("S256".into()),
+                scope: Some("openid webid".into()),
+                session_account_id: Some("acct-1".into()),
+            })
+            .await
+            .unwrap();
+        let AuthorizeResponse::Redirect { code, .. } = auth else {
+            panic!("expected a code");
+        };
+        let proof = test_dpop_proof("https://pod.example/idp/token", "POST", 1_700_000_000);
+        p.token(TokenRequest {
+            grant_type: "authorization_code".into(),
+            code: &code,
+            redirect_uri: "https://app.example/cb".into(),
+            client_id: legit.client_id.clone(),
+            code_verifier: Some(&verifier),
+            dpop_proof: Some(&proof),
+            now_unix: 1_700_000_000,
+        })
+        .await
+        .unwrap();
+
+        for i in 0..crate::registration::MAX_REGISTERED_CLIENTS {
+            let flood = register_client(
+                p.client_store(),
+                RegistrationRequest {
+                    redirect_uris: vec![format!("https://flood.example/{i}")],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let _ = p
+                .authorize(AuthorizeRequest {
+                    client_id: flood.client_id,
+                    response_type: "code".into(),
+                    redirect_uri: format!("https://flood.example/{i}"),
+                    state: None,
+                    code_challenge: Some(s256("x")),
+                    code_challenge_method: Some("S256".into()),
+                    scope: None,
+                    session_account_id: None,
+                })
+                .await;
+        }
+        assert!(
+            p.client_store()
+                .find(&legit.client_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the legitimate client survives 4,096 register + authorize pairs"
+        );
     }
 
     #[tokio::test]

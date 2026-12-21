@@ -7,9 +7,9 @@
 //!    client's signed response.
 //! 2. [`Nip07SchnorrSso`] — the production implementation. Stores
 //!    per-user challenges with a TTL and verifies BIP-340 Schnorr
-//!    signatures via the core crate's
-//!    [`solid_pod_rs::auth::nip98::verify_schnorr_signature`]
-//!    helper (feature `nip98-schnorr`).
+//!    signatures directly with `k256` (feature `schnorr-sso`). It does
+//!    not call the core crate's NIP-98 verifier, which checks NIP-98
+//!    events (kind 27235), not this challenge digest.
 //! 3. [`SchnorrTodo`] — a `#[doc(hidden)]` fallback whose methods
 //!    always return [`SchnorrError::Unimplemented`]. Useful for
 //!    integrators wiring a provider before deciding whether to
@@ -395,12 +395,10 @@ impl SchnorrSso for Nip07SchnorrSso {
         }
 
         // 4. Verify BIP-340 Schnorr signature of the canonical
-        //    digest. We use k256 directly here to keep the public
-        //    API of `solid_pod_rs::auth::nip98::verify_schnorr_signature`
-        //    focused on NIP-98 events (kind 27235). The underlying
-        //    cryptography is identical to what that helper enforces
-        //    and is exercised by the core crate's tests under the
-        //    `nip98-schnorr` feature.
+        //    digest with k256 directly. The core crate's NIP-98 helper
+        //    verifies NIP-98 events (kind 27235), not this digest, so it
+        //    is not used here. The cryptography is the same BIP-340
+        //    verification, from the same k256 crate.
         let vk = VerifyingKey::from_slice(&pub_bytes)
             .map_err(|e| SchnorrError::Parse(format!("pubkey parse: {e}")))?;
         let sig = Signature::try_from(sig_bytes.as_slice())

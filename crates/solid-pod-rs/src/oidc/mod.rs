@@ -831,6 +831,11 @@ pub fn verify_access_token(
 /// expired token usable for long.
 pub const MAX_CLOCK_LEEWAY_SECS: u64 = 300;
 
+/// Default `exp`/`nbf` leeway in seconds: the DPoP `iat` skew
+/// (`replay::DPOP_DEFAULT_SKEW_SECS` when `dpop-replay-cache` is on), kept
+/// here so the `oidc` feature builds without that module.
+const DEFAULT_CLOCK_LEEWAY_SECS: u64 = 60;
+
 /// Audience every Solid-OIDC access token is expected to carry.
 pub const SOLID_OIDC_AUDIENCE: &str = "solid";
 
@@ -847,8 +852,7 @@ pub struct AccessTokenPolicy {
     /// Clock-skew leeway, in seconds, applied to `exp` and `nbf`
     /// (RFC 7519 §4.1.4 and §4.1.5 allow "a small leeway"). A token is
     /// refused once `now >= exp + leeway` and while `nbf > now + leeway`.
-    /// Defaults to `replay::DPOP_DEFAULT_SKEW_SECS` (60 s; that module needs
-    /// the `dpop-replay-cache` feature), the same tolerance DPoP `iat` gets; `0` restores strict comparison. Values above
+    /// Defaults to 60 s, the DPoP skew (`replay::DPOP_DEFAULT_SKEW_SECS`), the same tolerance DPoP `iat` gets; `0` restores strict comparison. Values above
     /// [`MAX_CLOCK_LEEWAY_SECS`] are clamped, by the setter and again at the
     /// comparison (the field is public).
     pub clock_leeway_secs: u64,
@@ -860,7 +864,7 @@ impl AccessTokenPolicy {
     pub fn new(expected_audience: impl Into<String>) -> Self {
         Self {
             expected_audience: expected_audience.into(),
-            clock_leeway_secs: replay::DPOP_DEFAULT_SKEW_SECS,
+            clock_leeway_secs: DEFAULT_CLOCK_LEEWAY_SECS,
         }
     }
 
@@ -1077,6 +1081,10 @@ pub trait WebIdProfileSource: Send + Sync {
 /// [`crate::webid::extract_oidc_issuer`] surfaces is compared; a profile
 /// with no declared issuer is rejected, because otherwise any IdP could
 /// assert any WebID.
+#[deprecated(
+    since = "0.5.0-alpha.29",
+    note = "does not bind the WebID subject or the expanded predicate; use check_webid_profile_declares_issuer"
+)]
 pub fn check_profile_declares_issuer(profile: &[u8], iss: &str) -> Result<(), PodError> {
     let declared = crate::webid::extract_oidc_issuer(profile)
         .map_err(|e| PodError::Nip98(format!("WebID profile unreadable: {e}")))?
@@ -1090,8 +1098,40 @@ pub fn check_profile_declares_issuer(profile: &[u8], iss: &str) -> Result<(), Po
     }
 }
 
-/// Fetch the profile for `verified.webid` through `source` and require it
-/// to declare `verified.iss` as its OIDC issuer. Call after
+/// Check that the profile document `profile` of `webid` declares `iss` as
+/// one of that WebID's `solid:oidcIssuer` values (trailing slashes ignored).
+///
+/// The profile is read as RDF ([`crate::webid::extract_oidc_issuers_for_webid`]):
+/// only triples whose subject is exactly `webid` and whose predicate is the
+/// expanded `http://www.w3.org/ns/solid/terms#oidcIssuer` count, so a compact
+/// key under an unrelated subject or a rebound prefix is refused. A profile
+/// with no declared issuer is rejected, because otherwise any IdP could
+/// assert any WebID.
+pub fn check_webid_profile_declares_issuer(
+    profile: &[u8],
+    webid: &str,
+    iss: &str,
+) -> Result<(), PodError> {
+    let declared = crate::webid::extract_oidc_issuers_for_webid(profile, webid)
+        .map_err(|e| PodError::Nip98(format!("WebID profile unreadable: {e}")))?;
+    if declared.is_empty() {
+        return Err(PodError::Nip98(
+            "WebID profile declares no solid:oidcIssuer for the WebID".into(),
+        ));
+    }
+    let want = iss.trim_end_matches('/');
+    if declared.iter().any(|d| d.trim_end_matches('/') == want) {
+        Ok(())
+    } else {
+        Err(PodError::Nip98(format!(
+            "token issuer '{iss}' is not the WebID's declared solid:oidcIssuer"
+        )))
+    }
+}
+
+/// Fetch the profile for `verified.webid` through `source` and require that
+/// WebID to declare `verified.iss` as its OIDC issuer (see
+/// [`check_webid_profile_declares_issuer`]). Call after
 /// [`verify_access_token`] / [`verify_access_token_with_policy`]; without
 /// this a compromised or unrelated IdP can mint tokens for any WebID.
 pub async fn verify_webid_issuer_binding(
@@ -1099,7 +1139,7 @@ pub async fn verify_webid_issuer_binding(
     verified: &AccessTokenVerified,
 ) -> Result<(), PodError> {
     let profile = source.fetch_profile(&verified.webid).await?;
-    check_profile_declares_issuer(&profile, &verified.iss)
+    check_webid_profile_declares_issuer(&profile, &verified.webid, &verified.iss)
 }
 
 /// Backwards-compat shim — delegates to [`verify_access_token`] with
@@ -1130,7 +1170,14 @@ pub fn verify_access_token_hs256(
 /// claim falls back to a URL-shaped `sub`, the WebID-OIDC predecessor
 /// convention this crate documents (compatibility matrix, ADR-2003).
 pub fn extract_webid(claims: &SolidOidcClaims) -> Result<String, PodError> {
-    let is_http = |s: &str| s.starts_with("http://") || s.starts_with("https://");
+    // An absolute http(s) URL with a host: a bare `https://` prefix is not enough.
+    // The lower-case prefix test stays: an upper-case scheme is still refused.
+    let is_http = |s: &str| {
+        (s.starts_with("http://") || s.starts_with("https://"))
+            && url::Url::parse(s)
+                .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+                .unwrap_or(false)
+    };
     match &claims.webid {
         Some(w) if is_http(w) => return Ok(w.clone()),
         Some(_) => {
@@ -1430,8 +1477,10 @@ mod tests {
         // SP-TOKEN-CLOCK-SKEW: the default leeway equals the DPoP skew.
         assert_eq!(
             AccessTokenPolicy::default().clock_leeway_secs,
-            replay::DPOP_DEFAULT_SKEW_SECS
+            DEFAULT_CLOCK_LEEWAY_SECS
         );
+        #[cfg(feature = "dpop-replay-cache")]
+        assert_eq!(DEFAULT_CLOCK_LEEWAY_SECS, replay::DPOP_DEFAULT_SKEW_SECS);
         let secret = b"test-secret";
         let ks = TokenVerifyKey::Symmetric(secret.to_vec());
         let mut claims = base_claims();
@@ -1606,6 +1655,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn issuer_binding_requires_declared_issuer() {
         let profile = html_profile(r#"{"solid:oidcIssuer":{"@id":"https://op/"}}"#);
         let profile = profile.as_slice();
@@ -1634,12 +1684,138 @@ mod tests {
             scope: None,
             exp: 0,
         };
-        let good = Fixed(html_profile(r#"{"solid:oidcIssuer":{"@id":"https://op"}}"#));
-        let bad = Fixed(html_profile(
-            r#"{"solid:oidcIssuer":{"@id":"https://other"}}"#,
-        ));
+        let card = |iss: &str| {
+            html_profile(&format!(
+                r#"{{{SOLID_NS_CTX},"@id":"https://me.example/profile#me","solid:oidcIssuer":{{"@id":"{iss}"}}}}"#
+            ))
+        };
+        let good = Fixed(card("https://op"));
+        let bad = Fixed(card("https://other"));
         assert!(verify_webid_issuer_binding(&good, &v).await.is_ok());
         assert!(verify_webid_issuer_binding(&bad, &v).await.is_err());
+    }
+
+    struct FixedProfile(Vec<u8>);
+    #[async_trait::async_trait]
+    impl WebIdProfileSource for FixedProfile {
+        async fn fetch_profile(&self, _w: &str) -> Result<Vec<u8>, PodError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn verified_for(webid: &str) -> AccessTokenVerified {
+        AccessTokenVerified {
+            webid: webid.into(),
+            client_id: None,
+            iss: "https://op".into(),
+            jkt: "t".into(),
+            scope: None,
+            exp: 0,
+        }
+    }
+
+    const SOLID_NS_CTX: &str = r#""@context":{"solid":"http://www.w3.org/ns/solid/terms#"}"#;
+
+    /// SP-OIDC-05: the issuer must be declared by the WebID subject, with the
+    /// expanded `solid:oidcIssuer` predicate.
+    #[tokio::test]
+    async fn issuer_binding_requires_subject_and_expanded_predicate() {
+        let me = "https://me.example/profile#me";
+        let v = verified_for(me);
+        // Accepted: right subject, prefix bound to the Solid namespace.
+        let ok =
+            format!(r#"{{{SOLID_NS_CTX},"@id":"{me}","solid:oidcIssuer":{{"@id":"https://op"}}}}"#);
+        assert!(
+            verify_webid_issuer_binding(&FixedProfile(html_profile(&ok)), &v)
+                .await
+                .is_ok()
+        );
+        // Refused: the issuer hangs off an unrelated subject.
+        let other = format!(
+            r#"{{{SOLID_NS_CTX},"@id":"https://stranger.example/#me","solid:oidcIssuer":{{"@id":"https://op"}}}}"#
+        );
+        assert!(
+            verify_webid_issuer_binding(&FixedProfile(html_profile(&other)), &v)
+                .await
+                .is_err()
+        );
+        // Refused: the context assigns the `solid` prefix elsewhere.
+        let rebound = format!(
+            r#"{{"@context":{{"solid":"https://evil.example/ns#"}},"@id":"{me}","solid:oidcIssuer":{{"@id":"https://op"}}}}"#
+        );
+        assert!(
+            verify_webid_issuer_binding(&FixedProfile(html_profile(&rebound)), &v)
+                .await
+                .is_err()
+        );
+        // Refused: a literal compact key with no context at all.
+        let bare = format!(r#"{{"@id":"{me}","solid:oidcIssuer":{{"@id":"https://op"}}}}"#);
+        assert!(
+            verify_webid_issuer_binding(&FixedProfile(html_profile(&bare)), &v)
+                .await
+                .is_err()
+        );
+        // Accepted: the full predicate IRI as the key, and several issuers.
+        let full = format!(
+            r#"{{"@id":"{me}","http://www.w3.org/ns/solid/terms#oidcIssuer":[{{"@id":"https://x"}},{{"@id":"https://op/"}}]}}"#
+        );
+        assert!(
+            verify_webid_issuer_binding(&FixedProfile(html_profile(&full)), &v)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// The cards this crate writes itself (the JSON-LD card and the legacy
+    /// HTML card) still bind their issuer under the RDF reading of SP-OIDC-05.
+    #[test]
+    fn the_cards_this_crate_generates_still_bind_their_issuer() {
+        let pk = "a".repeat(64);
+        let base = "https://pod.example";
+        let jsonld = crate::webid::generate_webid_jsonld_string(
+            "alice",
+            Some(&pk),
+            None,
+            base,
+            Some("https://op.example"),
+        );
+        let webid = crate::webid::webid_jsonld_url(base, "alice");
+        check_webid_profile_declares_issuer(jsonld.as_bytes(), &webid, "https://op.example")
+            .expect("JSON-LD card binds");
+        let html = crate::webid::generate_webid_html_with_issuer(
+            &pk,
+            None,
+            base,
+            Some("https://op.example"),
+        );
+        let webid = crate::webid::webid_url(base, &pk);
+        check_webid_profile_declares_issuer(html.as_bytes(), &webid, "https://op.example/")
+            .expect("HTML card binds");
+    }
+
+    /// SP-WEBID-SCHEME-ONLY: a WebID must parse as an absolute http(s) URL
+    /// with a host, not merely start with the scheme.
+    #[test]
+    fn extract_webid_requires_a_parsed_http_url_with_a_host() {
+        let claims = |webid: Option<&str>, sub: &str| -> SolidOidcClaims {
+            serde_json::from_value(serde_json::json!({
+                "iss": "https://op", "sub": sub, "aud": "solid", "exp": 1, "iat": 1,
+                "webid": webid,
+            }))
+            .unwrap()
+        };
+        for bad in ["https://", "http://#me", "https://exa mple.com/"] {
+            assert!(extract_webid(&claims(Some(bad), "x")).is_err(), "{bad}");
+            assert!(extract_webid(&claims(None, bad)).is_err(), "sub {bad}");
+        }
+        assert_eq!(
+            extract_webid(&claims(Some("https://me.example/#me"), "x")).unwrap(),
+            "https://me.example/#me"
+        );
+        assert_eq!(
+            extract_webid(&claims(None, "http://me.example/card#me")).unwrap(),
+            "http://me.example/card#me"
+        );
     }
 
     #[test]

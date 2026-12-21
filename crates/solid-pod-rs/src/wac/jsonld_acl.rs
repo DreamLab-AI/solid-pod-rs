@@ -94,7 +94,8 @@ enum Obj {
 pub(crate) fn parse_expanded(body: &[u8], doc_path: &str) -> Result<AclDocument, PodError> {
     let err = |m: String| PodError::AclParse(format!("JSON-LD ACL: {m}"));
     // The placeholder authority must be unnameable: a document that spells it
-    // out is refused, so nothing but a relative reference can resolve to it.
+    // out is refused here, and one that reaches it any other way (a JSON
+    // escape, a prefix) is refused after expansion below.
     if std::str::from_utf8(body).is_ok_and(|t| t.contains(SENTINEL_HOST)) {
         return Err(err("the reserved placeholder host may not appear".into()));
     }
@@ -130,14 +131,32 @@ pub(crate) fn parse_expanded(body: &[u8], doc_path: &str) -> Result<AclDocument,
     };
     let patched = serde_json::to_vec(&value).map_err(|e| err(e.to_string()))?;
 
+    // Relative references resolve against an authority drawn afresh for each
+    // parse, which no document can spell, then are mapped onto the fixed
+    // placeholder. An IRI that expands to the fixed placeholder itself however
+    // it was written (escaped, split across a prefix, upper-cased) is refused
+    // below, so only a relative reference can become a local path
+    // (SP-JSONLD-ACL-PLACEHOLDER-BYTEMATCH).
+    let relative_origin = format!("https://acl-base-{}.invalid", uuid::Uuid::new_v4().simple());
     let base = format!(
-        "{SENTINEL}{}",
+        "{relative_origin}{}",
         if doc_path.starts_with('/') {
             doc_path
         } else {
             "/"
         }
     );
+    let local = |iri: &str| -> Result<String, PodError> {
+        if let Some(rest) = iri.strip_prefix(relative_origin.as_str()) {
+            if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
+                return Ok(format!("{SENTINEL}{rest}"));
+            }
+        }
+        if iri.to_ascii_lowercase().contains(SENTINEL_HOST) {
+            return Err(err("the reserved placeholder host may not appear".into()));
+        }
+        Ok(iri.to_string())
+    };
     let parser = oxjsonld::JsonLdParser::new()
         .with_base_iri(base)
         .map_err(|e| err(format!("bad base: {e}")))?;
@@ -158,13 +177,13 @@ pub(crate) fn parse_expanded(body: &[u8], doc_path: &str) -> Result<AclDocument,
             )));
         }
         let subject = match &q.subject {
-            oxrdf::Subject::NamedNode(n) => format!("<{}>", n.as_str()),
+            oxrdf::Subject::NamedNode(n) => format!("<{}>", local(n.as_str())?),
             oxrdf::Subject::BlankNode(b) => format!("_:{}", b.as_str()),
             #[allow(unreachable_patterns)]
             _ => return Err(err("quoted triples are not supported".into())),
         };
         let object = match &q.object {
-            oxrdf::Term::NamedNode(n) => Obj::Iri(n.as_str().to_string()),
+            oxrdf::Term::NamedNode(n) => Obj::Iri(local(n.as_str())?),
             oxrdf::Term::BlankNode(b) => Obj::Blank(format!("_:{}", b.as_str())),
             oxrdf::Term::Literal(l) => Obj::Literal {
                 value: l.value().to_string(),
@@ -566,6 +585,41 @@ mod tests {
         ] {
             assert_eq!(compact(foreign), foreign, "{foreign}");
         }
+    }
+
+    #[test]
+    fn a_placeholder_spelled_without_its_literal_bytes_is_refused_too() {
+        // SP-JSONLD-ACL-PLACEHOLDER-BYTEMATCH: the byte check sees neither,
+        // yet each names the placeholder host. The escaped spelling was read
+        // as a relative reference and granted on this pod's `/private/`.
+        let escaped = r##"{"@context": {"acl": "http://www.w3.org/ns/auth/acl#"}, "@graph": [{
+            "@id": "#o", "@type": "acl:Authorization",
+            "acl:agentClass": {"@id": "http://xmlns.com/foaf/0.1/Agent"},
+            "acl:accessTo": {"@id": "https://acl-base\u002einvalid/private/"},
+            "acl:mode": {"@id": "acl:Read"}}]}"##;
+        let upper = json!({"@context": {"acl": ACL_NS}, "@graph": [{
+            "@id": "#o", "@type": "acl:Authorization",
+            "acl:agentClass": {"@id": "foaf:Agent"},
+            "acl:accessTo": {"@id": "https://ACL-BASE.INVALID/private/"},
+            "acl:mode": {"@id": "acl:Read"}}]})
+        .to_string();
+        for body in [escaped.to_string(), upper] {
+            assert!(
+                !body.contains(SENTINEL_HOST),
+                "the case must dodge the byte check: {body}"
+            );
+            match parse_expanded(body.as_bytes(), "/.acl") {
+                Err(_) => {}
+                Ok(doc) => panic!("read as {doc:?} from {body}"),
+            }
+        }
+        // A genuine relative reference still reads as this pod's path.
+        let relative = json!({"@context": {"acl": ACL_NS}, "@graph": [{
+            "@id": "#o", "@type": "acl:Authorization",
+            "acl:agentClass": {"@id": "foaf:Agent"},
+            "acl:accessTo": {"@id": "/private/"},
+            "acl:mode": {"@id": "acl:Read"}}]});
+        assert!(read(&relative, "/private/", None, AccessMode::Read));
     }
 
     #[test]

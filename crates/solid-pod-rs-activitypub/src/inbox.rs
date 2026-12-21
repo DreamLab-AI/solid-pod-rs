@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::InboxError,
     http_sig::VerifiedActor,
-    store::{host_of, Store},
+    store::{host_of, registrable_domain, Store},
 };
 
 /// Most followers one actor keeps; a further `Follow` is refused with
@@ -38,10 +38,11 @@ pub const MAX_ACCEPT_ROWS: i64 = MAX_FOLLOWERS;
 /// it new deliveries are refused rather than queued.
 pub const MAX_DELIVERY_QUEUE: i64 = 4 * MAX_FOLLOWERS;
 
-/// Most followers one remote host (by hostname, any port) may have. Many
-/// actors on a shared instance are legitimate, so this is not tiny, but it is
-/// small enough that one host cannot take the whole [`MAX_FOLLOWERS`] budget
-/// or make the delivery worker's per-host queue deep.
+/// Most followers one remote registrable domain (any subdomain, any port) may
+/// have; see [`registrable_domain`]. Many actors on a shared instance are
+/// legitimate, so this is not tiny, but it is small enough that one domain
+/// cannot take the whole [`MAX_FOLLOWERS`] budget by minting subdomains, or
+/// make the delivery worker's per-host queue deep.
 pub const DEFAULT_MAX_FOLLOWERS_PER_HOST: i64 = 50;
 
 /// Longest activity `id` accepted (bytes).
@@ -50,9 +51,9 @@ pub const MAX_ACTIVITY_ID_BYTES: usize = 2_048;
 /// Operator-tunable inbox limits. [`Default`] is what [`handle_inbox`] uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InboxLimits {
-    /// Most followers one remote host may have (see
-    /// [`DEFAULT_MAX_FOLLOWERS_PER_HOST`]). A further new follower from that
-    /// host is refused with [`InboxError::Limit`].
+    /// Most followers one remote registrable domain, subdomains included, may
+    /// have (see [`DEFAULT_MAX_FOLLOWERS_PER_HOST`]). A further new follower
+    /// from that domain is refused with [`InboxError::Limit`].
     pub max_followers_per_host: i64,
 }
 
@@ -189,12 +190,12 @@ pub async fn handle_inbox_with(
             )));
         }
         if store
-            .follower_count_for_host(local_actor_id, &host_of(follower_id))
+            .follower_count_for_domain(local_actor_id, &registrable_domain(&host_of(follower_id)))
             .await?
             >= limits.max_followers_per_host
         {
             return Err(InboxError::Limit(format!(
-                "more than {} followers from one host",
+                "more than {} followers from one domain",
                 limits.max_followers_per_host
             )));
         }

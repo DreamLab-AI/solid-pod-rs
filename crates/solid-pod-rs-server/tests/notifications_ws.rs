@@ -67,6 +67,19 @@ impl Server {
             .map(|(ws, _)| ws)
             .map_err(|e| e.to_string())
     }
+
+    /// Connect as a reverse proxy would, naming `xff` as the client.
+    async fn connect_forwarded(&self, xff: &str) -> Result<Ws, String> {
+        let mut req = format!("ws://127.0.0.1:{}/.notifications", self.port)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("x-forwarded-for", xff.parse().unwrap());
+        tokio_tungstenite::connect_async(req)
+            .await
+            .map(|(ws, _)| ws)
+            .map_err(|e| e.to_string())
+    }
 }
 
 async fn put(storage: &MemoryBackend, path: &str, body: &str) {
@@ -310,6 +323,30 @@ async fn updates_via_and_the_route_are_on_or_off_together() {
     assert_eq!(rsp.status().as_u16(), 403);
 }
 
+/// SP-WELLKNOWN-OIDC-ISSUER: resource routes accept NIP-98 only and the
+/// server serves no OpenID discovery, so discovery must not name an OIDC
+/// issuer a client would obtain useless DPoP-bound tokens from.
+#[actix_web::test]
+async fn well_known_solid_names_no_oidc_issuer() {
+    use actix_web::test::{call_service, init_service, TestRequest};
+    let app = init_service(build_app(AppState::new(Arc::new(MemoryBackend::new())))).await;
+    let rsp = call_service(
+        &app,
+        TestRequest::get().uri("/.well-known/solid").to_request(),
+    )
+    .await;
+    assert!(rsp.status().is_success());
+    let doc: serde_json::Value =
+        serde_json::from_slice(&actix_web::test::read_body(rsp).await).unwrap();
+    assert!(doc.get("solid_oidc_issuer").is_none(), "{doc}");
+    assert!(doc.get("storage").is_some(), "{doc}");
+    // Nor does an unauthenticated denial advertise DPoP.
+    let rsp = call_service(&app, TestRequest::get().uri("/private/x").to_request()).await;
+    if let Some(ch) = rsp.headers().get("www-authenticate") {
+        assert!(!ch.to_str().unwrap().contains("DPoP"), "{ch:?}");
+    }
+}
+
 #[actix_web::test]
 async fn a_browser_origin_outside_the_allow_list_cannot_upgrade() {
     let s = Server::start(|st| st.allowed_origins = vec!["https://app.example".into()]).await;
@@ -354,6 +391,48 @@ async fn one_remote_address_cannot_hold_more_than_its_cap_and_slots_are_returned
     }
     assert!(again.is_some(), "a freed slot must be reusable");
     drop(b);
+}
+
+/// SP-NOTIFY-SOCKET-COST: behind a reverse proxy with `trust_proxy` on, the
+/// per-address cap counts each forwarded client, not the proxy as one peer;
+/// without `trust_proxy` the forwarded value is ignored.
+#[actix_web::test]
+async fn behind_a_trusted_proxy_each_client_has_its_own_socket_cap() {
+    use solid_pod_rs_server::notifications_ws::NotifyHub;
+    let hub = || {
+        Some(NotifyHub::with_limits(
+            100,
+            1,
+            Duration::from_secs(30),
+            Duration::from_secs(90),
+        ))
+    };
+    let s = Server::start(|st| {
+        st.trust_proxy = true;
+        st.notifications = hub();
+    })
+    .await;
+    let _a = s
+        .connect_forwarded("198.51.100.1")
+        .await
+        .expect("client one");
+    let _b = s
+        .connect_forwarded("198.51.100.2")
+        .await
+        .expect("client two is not counted against client one");
+    assert!(
+        s.connect_forwarded("192.0.2.9, 198.51.100.1")
+            .await
+            .is_err(),
+        "client one, behind an appending proxy, is still held to its cap"
+    );
+
+    let s = Server::start(|st| st.notifications = hub()).await;
+    let _a = s.connect_forwarded("198.51.100.1").await.expect("first");
+    assert!(
+        s.connect_forwarded("198.51.100.2").await.is_err(),
+        "without trust_proxy the header is not believed"
+    );
 }
 
 #[actix_web::test]

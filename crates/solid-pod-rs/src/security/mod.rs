@@ -13,8 +13,9 @@
 //!
 //! - [`SsrfPolicy`] — outbound URL validator. Classifies the resolved IP
 //!   of a target URL and enforces operator-configured
-//!   block/allow/deny lists. Use [`SsrfPolicy::resolve_and_check`]
-//!   before every server-side `fetch`.
+//!   block/allow/deny lists. Use [`SsrfPolicy::approve`] before every
+//!   server-side `fetch` and connect only to the approved addresses
+//!   (`pinned_client_builder`, feature `ssrf-client`).
 //! - [`DotfileAllowlist`] — inbound path filter. Rejects any path whose
 //!   components start with `.` unless explicitly allowlisted.
 //!   Default allowlist mirrors JSS (`.acl`, `.meta`).
@@ -30,7 +31,7 @@
 //! | LDP handler (pre-GET)          | inbound request       | `DotfileAllowlist::is_allowed` → 403 on deny | F7 |
 //! | LDP handler (pre-PUT/POST/PATCH) | inbound write       | `DotfileAllowlist::is_allowed` → 403 on deny | F7 |
 //! | OIDC JWKS fetcher              | `fetch_jwks`          | `SsrfPolicy::resolve_and_check` → 400 on deny | F5 |
-//! | Webhook delivery worker        | subscription + dispatch | `SsrfPolicy::resolve_and_check` (re-resolve per dispatch — DNS rebinding guard) | F3 |
+//! | Webhook delivery worker        | every delivery attempt | `SsrfPolicy::approve` + `pinned_client_builder` (re-resolved per attempt, pinned, redirects off) | F3 |
 //!
 //! ## DNS-rebinding resistance
 //!
@@ -48,6 +49,7 @@
 //! only `.acl` and `.meta`.
 
 // `dotfile` and `cors` are pure-logic primitives — always compiled.
+pub mod contained;
 pub mod cors;
 pub mod dotfile;
 
@@ -64,8 +66,12 @@ pub mod ssrf;
 pub use cors::{AllowedOrigins, CorsPolicy};
 pub use dotfile::{is_path_allowed, DotfileAllowlist, DotfileError, DotfilePathError};
 pub use rate_limit::{RateLimitDecision, RateLimitKey, RateLimitSubject, RateLimiter};
+#[cfg(feature = "ssrf-client")]
+pub use ssrf::pinned_client_builder;
 #[cfg(feature = "tokio-runtime")]
-pub use ssrf::{is_safe_url, resolve_and_check, IpClass, SsrfError, SsrfPolicy};
+pub use ssrf::{
+    approve_url, is_safe_url, resolve_and_check, ApprovedTarget, IpClass, SsrfError, SsrfPolicy,
+};
 
 #[cfg(feature = "rate-limit")]
 pub use rate_limit::LruRateLimiter;

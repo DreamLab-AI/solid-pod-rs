@@ -53,9 +53,11 @@
 //! - Storage is pluggable via [`UserStore`]. The built-in
 //!   [`InMemoryUserStore`] exists for tests and single-user
 //!   development; production deployments should ship a persistent store.
-//! - DPoP verification delegates to `solid_pod_rs::oidc::verify_dpop_proof`.
+//! - DPoP verification delegates to
+//!   `solid_pod_rs::oidc::verify_dpop_proof_unrecorded`; the `jti` is recorded
+//!   in the replay cache only after the authorisation code is accepted.
 //! - SSRF protection on Client Identifier Document fetches delegates to
-//!   `solid_pod_rs::security::is_safe_url`.
+//!   `solid_pod_rs::security::ssrf::resolve_and_check`.
 //! - Rate-limiting uses the core `RateLimiter` trait.
 
 #![doc = include_str!("../README.md")]

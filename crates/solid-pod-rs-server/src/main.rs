@@ -71,6 +71,31 @@ struct Cli {
     #[arg(long, env = "JSS_LIVE_RELOAD")]
     live_reload: bool,
 
+    /// Serve stored HTML, XHTML, SVG, XML and JavaScript documents as they
+    /// were before sandboxing became the default (no
+    /// `Content-Security-Policy`), so web apps hosted from pod storage run
+    /// with the pod origin's authority. Off by default: stored active
+    /// documents are sent with `Content-Security-Policy: default-src 'none';
+    /// sandbox` (they render, but run no script and have an opaque origin).
+    /// Has no effect under `/remotestorage/`, which is always hardened. Live
+    /// reload (`--live-reload`) needs this flag to run its injected script.
+    #[arg(long, env = "JSS_SERVE_ACTIVE_CONTENT")]
+    serve_active_content: bool,
+
+    /// Serve stored active documents without the sandbox under this pod
+    /// path prefix only (repeatable; the environment variable takes a
+    /// comma-separated list), for example `/alice/public/apps/`. Narrower
+    /// than `--serve-active-content`: every other path stays sandboxed.
+    /// Anyone who can write under a listed prefix can run script with the
+    /// pod origin's authority, so list only paths whose writers are trusted.
+    /// Never applies under `/remotestorage/`.
+    #[arg(
+        long = "active-content-path",
+        env = "JSS_ACTIVE_CONTENT_PATHS",
+        value_delimiter = ','
+    )]
+    active_content_paths: Vec<String>,
+
     /// Optional TLS key PEM path. When set together with
     /// `--ssl-cert`, the server binds via rustls on the chosen port.
     #[cfg(feature = "tls")]
@@ -171,6 +196,31 @@ struct Cli {
     #[arg(long, env = "JSS_TRUST_PROXY")]
     trust_proxy: bool,
 
+    /// This server's own reverse proxies, as addresses or prefixes (comma
+    /// separated: `10.0.0.1,100.64.0.0/16`). A request whose socket peer is
+    /// in the list and that carries no forwarding header is counted by the
+    /// NIP-98 replay guard per signing key and against its global bound only,
+    /// not as one shared client address. Set it when the proxy is on a public
+    /// or shared-address-space (100.64.0.0/10: Kubernetes, Tailscale)
+    /// address, which the loopback-and-private rule misses. Name the proxy's
+    /// own address or subnet: a prefix shorter than /16 (IPv4) or /32 (IPv6)
+    /// stops the server at start-up (exit status 2). The named peers are
+    /// listed in one start-up warning. It does not make forwarding headers
+    /// trusted; that is `--trust-proxy`.
+    #[arg(long, env = "JSS_NIP98_PROXY_PEERS", value_delimiter = ',')]
+    nip98_proxy_peers: Vec<String>,
+
+    /// Clients connect to this server from loopback or private addresses
+    /// themselves (a LAN, VPC or campus deployment, no proxy): give each
+    /// such address the NIP-98 replay guard's normal per-address and
+    /// per-network limits instead of exempting it as a probable proxy. Leave
+    /// it off behind a reverse proxy on a private address unless that proxy
+    /// is named in `--nip98-proxy-peers` or `--trust-proxy` is set: with it on,
+    /// every client behind an unnamed proxy is one shared address partition
+    /// again (17 future-dated events a second lock them all out).
+    #[arg(long, env = "JSS_NIP98_LOCAL_CLIENTS")]
+    nip98_local_clients: bool,
+
     /// Public base URL of this server, e.g. `https://pod.example`. It
     /// becomes the origin for NIP-98 URL matching and every generated
     /// absolute URL, so a forged `Host` / `X-Forwarded-Host` cannot retarget
@@ -229,10 +279,9 @@ struct Cli {
     /// address is the socket peer; with `--trust-proxy` it is the one the
     /// reverse proxy forwarded, so clients behind one proxy get a budget each.
     /// Without `--trust-proxy` every client behind a proxy shares the proxy's.
-    /// With `--trust-proxy` the proxy must overwrite `X-Forwarded-For` with the
-    /// peer address it saw (not append to a client-sent value) and strip or
-    /// overwrite `Forwarded`, which is read first; otherwise a client chooses
-    /// its own budget and only the 128-socket total still holds.
+    /// With `--trust-proxy` the last `X-Forwarded-For` entry is counted (the
+    /// one the proxy wrote, whether it appends or overwrites); a proxy that
+    /// sets only `Forwarded` must drop a client-sent `X-Forwarded-For`.
     #[arg(
         long,
         env = "JSS_WEBRTC_MAX_PER_IP",
@@ -390,6 +439,33 @@ async fn main() -> anyhow::Result<()> {
         cfg.server.port = port;
     }
     cfg.validate().map_err(anyhow::Error::msg)?;
+
+    // The NIP-98 replay guard's global bound bounds memory; above its
+    // ceiling the server refuses to start rather than run with a bound the
+    // host cannot hold (second independent review, finding 4).
+    if let Err(e) = solid_pod_rs::auth::replay_guard::Nip98GuardConfig::try_from_env() {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
+    // Named proxy peers, checked before anything is bound: an entry that is
+    // not an address, or a prefix wider than a small subnet (shorter than
+    // /16 for IPv4 or /32 for IPv6, which would exempt ordinary clients from
+    // the per-address limits), stops the server.
+    let mut peers = solid_pod_rs::auth::replay_guard::PeerPolicy::default()
+        .partition_local_peers(cli.nip98_local_clients);
+    for entry in cli
+        .nip98_proxy_peers
+        .iter()
+        .filter(|e| !e.trim().is_empty())
+    {
+        match peers.with_proxy(entry) {
+            Ok(p) => peers = p,
+            Err(e) => {
+                eprintln!("error: --nip98-proxy-peers / JSS_NIP98_PROXY_PEERS: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
 
     if cli.acl_layout_report {
         let StorageBackendConfig::Fs { root } = &cfg.storage else {
@@ -556,9 +632,22 @@ async fn main() -> anyhow::Result<()> {
     }
     state.mashlib_cdn = cli.mashlib_cdn.clone();
     state.live_reload = cli.live_reload;
+    state.serve_active_content = cli.serve_active_content;
+    state.active_content_paths =
+        solid_pod_rs_server::parse_active_content_paths(&cli.active_content_paths)
+            .map_err(|e| anyhow::anyhow!("--active-content-path: {e}"))?;
 
     state.conneg_enabled = cli.conneg || cfg.extras.conneg_enabled == Some(true);
     state.trust_proxy = cli.trust_proxy || cfg.extras.trust_proxy == Some(true);
+    if peers.has_proxies() {
+        tracing::warn!(
+            proxies = %peers.proxies().join(","),
+            "NIP-98 replay guard: these named proxy peers are exempt from per-address and \
+             per-network limits (a request from them with no trusted forwarded address counts \
+             only against its signing key and the global bound)"
+        );
+    }
+    state.nip98_peers = peers;
     if let Some(raw) = cli.public_base_url.as_deref() {
         match solid_pod_rs_server::scheme::normalise_origin(raw) {
             Some(o) => {
@@ -579,6 +668,36 @@ async fn main() -> anyhow::Result<()> {
         .collect();
     if state.trust_proxy {
         info!("trusting X-Forwarded-Proto / cf-visitor for the request scheme");
+    } else if !state.nip98_peers.has_proxies() {
+        #[cfg(feature = "tls")]
+        let listener_tls = cli.ssl_key.is_some() && cli.ssl_cert.is_some();
+        #[cfg(not(feature = "tls"))]
+        let listener_tls = false;
+        if let Some(reason) = solid_pod_rs_server::scheme::proxy_suspected(
+            state.public_base_url.as_deref(),
+            listener_tls,
+            &host,
+        ) {
+            let nip98 = if state.nip98_peers.partitions_local_peers() {
+                "With --nip98-local-clients on, NIP-98 replay accounting puts every client \
+                 behind it in the proxy's one address partition (17 future-dated events a \
+                 second lock them all out)."
+            } else {
+                "NIP-98 replay accounting exempts a loopback or private proxy from per-address \
+                 limits (one source can then hold the global bound alone, at about 542 \
+                 future-dated events a second), but a proxy on a public or 100.64.0.0/10 \
+                 address is one shared address partition (17 a second lock everyone out)."
+            };
+            tracing::warn!(
+                reason,
+                "a reverse proxy appears to be in front of this server ({reason}) but neither \
+                 --trust-proxy (JSS_TRUST_PROXY) nor --nip98-proxy-peers (JSS_NIP98_PROXY_PEERS) \
+                 is set: every client then arrives from the proxy's address. {nip98} Other \
+                 per-address limits (WebRTC, notifications) count all clients as one. Set \
+                 --trust-proxy and have the proxy write X-Forwarded-For, or name the proxy in \
+                 --nip98-proxy-peers."
+            );
+        }
     }
 
     // Row 60: did:nostr to WebID cross-identity for NIP-98 callers. Local

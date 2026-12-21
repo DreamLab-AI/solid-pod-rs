@@ -5,7 +5,7 @@
 //! | Subcommand                           | JSS ref                | Primitive                          |
 //! |--------------------------------------|------------------------|------------------------------------|
 //! | `quota reconcile <pod>` / `--all`    | `bin/jss.js quota reconcile` | [`solid_pod_rs::quota::QuotaPolicy::reconcile`] |
-//! | `account delete <pod>`               | JSS #292 (`d9e56d8`)   | [`run_account_delete`](crate::cli::run_account_delete) (removes the pod tree under `--root`) |
+//! | `account delete <pod>`               | JSS #292 (`d9e56d8`)   | [`run_account_delete`](crate::cli::run_account_delete) (removes every pod the account owns under `--root`) |
 //! | `invite create -u N [--expires-in]`  | JSS #304 (`6578ab9`)   | [`solid_pod_rs_idp::InviteStore`]  |
 //!
 //! Every runner is async and takes its inputs explicitly (a directory root,
@@ -19,6 +19,9 @@ pub use install::{parse_app_spec, run_install, AppSpec, InstallArgs};
 
 mod invite_store;
 pub use invite_store::{Consume, FileInviteStore, InviteRow};
+
+mod pod_owners;
+pub use pod_owners::{record_pod_owner, recorded_pods, PodKind};
 
 // ---------------------------------------------------------------------------
 // Public CLI surface
@@ -102,21 +105,23 @@ pub struct QuotaReconcileArgs {
 /// `account` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum AccountCommand {
-    /// Delete a pod account: the pod directory under `--root`, with its WebID
-    /// profile (`profile/card.jsonld`, or the legacy `profile/card`), ACLs and every
-    /// resource in it. Irreversible.
-    /// The pod name stays reserved afterwards (registration refuses it) so a
-    /// new owner cannot inherit the old WebID's ACL grants; delete its file
-    /// under `<root>/.server/deleted-pods/` to release it.
+    /// Delete a pod account: every pod directory under `--root` the account
+    /// owns (the named pod `<root>/<name>/`, and for a Nostr key the pod
+    /// `/_admin/provision` made at `<root>/pods/<key>/`), with its WebID
+    /// profile, ACLs and every resource in it. Irreversible.
+    /// The name stays reserved afterwards (registration and admin
+    /// provisioning refuse it) so a new owner cannot inherit the old grants;
+    /// delete its file under `<root>/.server/deleted-pods/` to release it.
     Delete(AccountDeleteArgs),
 }
 
 /// Arguments for `account delete`.
 #[derive(Debug, Args, Clone)]
 pub struct AccountDeleteArgs {
-    /// Name of the pod to delete: the single path segment `POST /.pods` created
-    /// under the storage root (`<root>/<name>/profile/card.jsonld` holds its WebID
-    /// profile).
+    /// The account to delete: a pod name `POST /.pods` accepted
+    /// (`<root>/<name>/`), or a Nostr public key in 64 lower-case hex digits,
+    /// which also covers the pod `/_admin/provision` made for that key
+    /// (`<root>/pods/<key>/`).
     pub user_id: String,
 
     /// Filesystem storage root the server runs on. Falls back to the
@@ -314,90 +319,231 @@ pub fn pod_name_is_tombstoned(root: &std::path::Path, name: &str) -> bool {
     }
 }
 
-/// Resolve the directory of pod `name` under `root`, refusing anything that is
-/// not exactly a pod this server created.
+/// One pod `account delete` will remove, and whether its directory is still
+/// there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeleteTarget {
+    dir: std::path::PathBuf,
+    present: bool,
+}
+
+/// Why a candidate directory is not a pod this server made.
+enum NotAPod {
+    /// Nothing is there.
+    Absent,
+    /// Something is there that `account delete` must never remove.
+    Refused(String),
+}
+
+/// Whether `dir` is a real directory (a symlink is refused, never followed).
+fn real_dir(dir: &std::path::Path) -> Result<(), NotAPod> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(NotAPod::Refused(
+            format!("{} is not a pod directory", dir.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(NotAPod::Absent),
+        Err(e) => Err(NotAPod::Refused(format!("{}: {e}", dir.display()))),
+    }
+}
+
+fn is_regular_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// Recognise a pod made before the pod-owner record existed, from what its
+/// creation route always wrote.
 ///
-/// The name must be one `POST /.pods` could have accepted (the server's own
-/// `valid_pod_name`: ASCII alphanumerics, `-` and `_`, minus the names the
-/// server reserves for itself, which also rules out `..`, dotfiles, separators
-/// and Windows drive or stream syntax). The directory must be a real
-/// directory (a symlink is refused, never followed) and must hold a WebID
-/// profile at `profile/card.jsonld` or the legacy `profile/card`, which keeps `account delete` from wiping
-/// anything that merely shares a name with a pod.
-fn resolve_pod_dir(root: &std::path::Path, name: &str) -> anyhow::Result<std::path::PathBuf> {
-    if !crate::valid_pod_name(name) {
-        anyhow::bail!("invalid pod name {name:?}: not a pod name this server can create");
+/// * Named (`POST /.pods`): a WebID profile at `profile/card.jsonld` or the
+///   legacy `profile/card`, or the layout record (`.webid-layout`), which only
+///   this server writes; a creation that crashed before the card has it.
+/// * Admin-provisioned: the owner ACL `/_admin/provision` writes (the sibling
+///   `pods/<key>.acl` or the inner `.acl`) granting `did:nostr:<key>`.
+fn recognise_unrecorded(
+    kind: PodKind,
+    dir: &std::path::Path,
+    account: &str,
+) -> Result<(), NotAPod> {
+    real_dir(dir)?;
+    let recognised = match kind {
+        PodKind::Named => {
+            let profile = dir.join("profile");
+            is_regular_file(&profile.join("card.jsonld"))
+                || is_regular_file(&profile.join("card"))
+                || is_regular_file(&dir.join(solid_pod_rs::webid::LAYOUT_RECORD_NAME))
+        }
+        PodKind::AdminProvisioned => {
+            let owner = format!("acl:agent <did:nostr:{account}>");
+            let sibling = dir.with_file_name(format!("{account}.acl"));
+            [sibling, dir.join(".acl")].iter().any(|acl| {
+                is_regular_file(acl)
+                    && std::fs::read_to_string(acl).is_ok_and(|text| text.contains(&owner))
+            })
+        }
+    };
+    if recognised {
+        Ok(())
+    } else {
+        Err(NotAPod::Refused(match kind {
+            PodKind::Named => format!(
+                "{} has no profile/card, profile/card.jsonld or layout record: not a pod created by this server",
+                dir.display()
+            ),
+            PodKind::AdminProvisioned => format!(
+                "{} has no owner ACL for did:nostr:{account}: not a pod created by this server",
+                dir.display()
+            ),
+        }))
+    }
+}
+
+/// Find every pod `account` owns under `root`: the one lookup `account delete`
+/// uses, whichever route created the pod.
+///
+/// The pod-owner record (written by `POST /.pods`, `POST /api/accounts/new`
+/// and `/_admin/provision` before anything else of the pod) is authoritative:
+/// a recorded pod whose directory is missing is still returned, so that its
+/// leftovers are cleared. A pod made before the record existed is recognised
+/// by what its route always wrote (see `recognise_unrecorded`). Anything else at
+/// a candidate location is never removed.
+///
+/// Returns the targets and, when there are none, the reason to report.
+fn find_account_pods(
+    root: &std::path::Path,
+    account: &str,
+) -> anyhow::Result<(Vec<DeleteTarget>, Option<String>)> {
+    if !crate::valid_pod_name(account) {
+        anyhow::bail!("invalid pod name {account:?}: not a pod name this server can create");
     }
     if !root.is_dir() {
         anyhow::bail!("storage root does not exist: {}", root.display());
     }
-    let dir = root.join(name);
-    let meta = std::fs::symlink_metadata(&dir)
-        .map_err(|_| anyhow::anyhow!("no such pod {name:?} under {}", root.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        anyhow::bail!("{} is not a pod directory", dir.display());
+    let recorded = recorded_pods(root, account)?;
+    let mut targets = Vec::new();
+    let mut refusal = None;
+    for kind in PodKind::ALL {
+        let Some(dir) = kind.dir(root, account) else {
+            continue;
+        };
+        // Refuse outright when a symbolic link sits anywhere between the root
+        // and the pod (`<root>/pods` itself, say): `remove_dir_all` would
+        // resolve it and delete outside the root. The pod's own place is
+        // judged by `real_dir` below.
+        pod_owners::within(root, dir.parent().unwrap_or(root))?;
+        if recorded.contains(&kind) {
+            match real_dir(&dir) {
+                Ok(()) => targets.push(DeleteTarget { dir, present: true }),
+                Err(NotAPod::Absent) => targets.push(DeleteTarget {
+                    dir,
+                    present: false,
+                }),
+                // A recorded pod location holding a symlink or a file is
+                // refused outright: nothing is deleted.
+                Err(NotAPod::Refused(why)) => anyhow::bail!(why),
+            }
+            continue;
+        }
+        match recognise_unrecorded(kind, &dir, account) {
+            Ok(()) => targets.push(DeleteTarget { dir, present: true }),
+            Err(NotAPod::Absent) => {}
+            Err(NotAPod::Refused(why)) => {
+                refusal.get_or_insert(why);
+            }
+        }
     }
-    // A pod made by this server has a card in either layout: `profile/card.jsonld`
-    // (current) or `profile/card` (pods created before the JSON-LD layout). A
-    // creation that crashed before it wrote the card has the layout record
-    // (`.webid-layout`), which only this server writes, and is recognised too.
-    let profile = dir.join("profile");
-    let record = dir.join(solid_pod_rs::webid::LAYOUT_RECORD_NAME);
-    let record_is_file = std::fs::symlink_metadata(&record)
-        .map(|m| m.file_type().is_file())
-        .unwrap_or(false);
-    if !profile.join("card.jsonld").is_file() && !profile.join("card").is_file() && !record_is_file
-    {
-        anyhow::bail!(
-            "{} has no profile/card, profile/card.jsonld or layout record: not a pod created by this server",
-            dir.display()
-        );
-    }
-    Ok(dir)
+    Ok((targets, refusal))
 }
 
-/// Run `account delete`: remove pod `args.user_id` from the storage root.
+/// The files beside a pod directory that its creation route writes:
+/// `<dir>.acl`, `<dir>.meta` and their `.meta.json` sidecars.
+fn pod_siblings(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for sibling in ["acl", "meta"] {
+        let file = std::path::PathBuf::from(format!("{}.{sibling}", dir.display()));
+        out.push(std::path::PathBuf::from(format!(
+            "{}.meta.json",
+            file.display()
+        )));
+        out.push(file);
+    }
+    out
+}
+
+/// What `account delete` did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountDeleteOutcome {
+    /// Pod directories this run removed.
+    pub removed: Vec<std::path::PathBuf>,
+    /// Pod directories the account owned that were already gone (removed by
+    /// hand, or by an earlier delete that stopped part-way); their sidecars
+    /// and record were cleared.
+    pub already_gone: Vec<std::path::PathBuf>,
+}
+
+/// Run `account delete`: remove every pod account `args.user_id` owns from the
+/// storage root.
 ///
-/// The exact inverse of `POST /.pods`: the pod directory (WebID profile at
-/// `profile/card.jsonld`, or the legacy `profile/card`, containers, inner ACLs, quota sidecar and every resource in
-/// it) and the root-level siblings the server writes for it
-/// (`<name>.acl`, `<name>.meta` and their `.meta.json` sidecars). Returns the
-/// removed pod directory. An unknown or non-pod name is an error, so the
-/// binary exits non-zero; so is skipping the confirmation without `--yes`.
+/// The exact inverse of the creation routes, for each pod the account owns
+/// (see `find_account_pods`): the pod directory (WebID profile, containers,
+/// inner ACLs, quota sidecar, git repository and every resource in it) and the
+/// siblings the server writes beside it (`<dir>.acl`, `<dir>.meta` and their
+/// `.meta.json` sidecars). That is `<root>/<name>/` for a pod `POST /.pods`
+/// made and, when the account is a Nostr key, `<root>/pods/<key>/` for the pod
+/// `/_admin/provision` made. Nothing else is removed: the IdP account store,
+/// invites and other pods are untouched, and so is `<root>/pods/` itself.
+///
+/// An unknown or non-pod name is an error, so the binary exits non-zero; so is
+/// skipping the confirmation without `--yes`. A name whose tombstone exists
+/// is a delete that stopped part-way, and a repeat finishes it (clearing
+/// whatever sidecars and record are left) instead of failing.
 ///
 /// The name is **not** freed: a tombstone under `<root>/.server/deleted-pods/`
-/// makes registration refuse it, because a new pod of the same name would have
-/// the same WebID and so inherit every ACL grant the old pod ever made (in
-/// other pods too). Remove the tombstone file to release the name on purpose.
+/// makes registration and admin provisioning refuse it, because a new pod of
+/// the same name would have the same WebID (or `did:nostr` owner) and so
+/// inherit every ACL grant the old pod ever made (in other pods too). Remove
+/// the tombstone file to release the name on purpose. The pod-owner record is
+/// removed last, so a crash part-way leaves a record a repeat completes.
+///
+/// Nothing is read, written or removed through a symbolic link below the
+/// storage root: when any component between `--root` and a pod, its
+/// sidecars, its record or its tombstone is a link (`<root>/pods`,
+/// `<root>/.server`, …), the command fails and deletes nothing. A layout that
+/// links these elsewhere must point `--root` at the real tree, or use a bind
+/// mount.
 ///
 /// Stop the server first: deleting a pod it is serving races with its open
 /// handles.
 pub async fn run_account_delete<P>(
     args: &AccountDeleteArgs,
     prompt: &mut P,
-) -> anyhow::Result<std::path::PathBuf>
+) -> anyhow::Result<AccountDeleteOutcome>
 where
     P: Prompt,
 {
-    let dir = resolve_pod_dir(&args.root, &args.user_id)?;
+    let account = args.user_id.as_str();
+    let (targets, refusal) = find_account_pods(&args.root, account)?;
+    let resuming = pod_name_is_tombstoned(&args.root, account);
+    if targets.is_empty() && !resuming {
+        anyhow::bail!(refusal
+            .unwrap_or_else(|| format!("no such pod {account:?} under {}", args.root.display())));
+    }
     if !args.yes {
         let banner = format!(
-            "About to delete pod {user} and everything in it, including its WebID profile.\n\
-             Type the pod name to confirm: ",
-            user = args.user_id
+            "About to delete every pod of account {account} and everything in them, including the WebID profile.\n\
+             Type the account name to confirm: "
         );
         let answer = prompt
             .ask(&banner)?
             .ok_or_else(|| anyhow::anyhow!("account delete aborted: stdin closed without --yes"))?;
-        if answer.trim() != args.user_id {
+        if answer.trim() != account {
             anyhow::bail!(
-                "account delete aborted: confirmation {answer:?} did not match {user:?}",
-                user = args.user_id
+                "account delete aborted: confirmation {answer:?} did not match {account:?}"
             );
         }
     }
     // Reserve the name first, so a crash part-way never frees it.
-    let tombstone = tombstone_path(&args.root, &args.user_id);
+    let tombstone = tombstone_path(&args.root, account);
+    pod_owners::within(&args.root, &tombstone)?;
     if let Some(parent) = tombstone.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -406,23 +552,50 @@ where
     tokio::fs::write(&tombstone, b"deleted\n")
         .await
         .map_err(|e| anyhow::anyhow!("write {}: {e}", tombstone.display()))?;
-    tokio::fs::remove_dir_all(&dir)
-        .await
-        .map_err(|e| anyhow::anyhow!("remove {}: {e}", dir.display()))?;
-    for sibling in ["acl", "meta"] {
-        let file = args.root.join(format!("{}.{sibling}", args.user_id));
-        for path in [
-            file.clone(),
-            std::path::PathBuf::from(format!("{}.meta.json", file.display())),
-        ] {
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+
+    // A finished earlier delete left no record and no directory; its
+    // sidecars may remain if it stopped part-way.
+    let leftovers: Vec<std::path::PathBuf> = if targets.is_empty() {
+        PodKind::ALL
+            .into_iter()
+            .filter_map(|kind| kind.dir(&args.root, account))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut outcome = AccountDeleteOutcome::default();
+    for target in &targets {
+        if target.present {
+            // Checked again just before the removal (the confirmation prompt
+            // may have waited).
+            pod_owners::within(&args.root, target.dir.parent().unwrap_or(&args.root))?;
+            if let Err(NotAPod::Refused(why)) = real_dir(&target.dir) {
+                anyhow::bail!(why);
+            }
+            match tokio::fs::remove_dir_all(&target.dir).await {
+                Ok(()) => outcome.removed.push(target.dir.clone()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    outcome.already_gone.push(target.dir.clone());
+                }
+                Err(e) => anyhow::bail!("remove {}: {e}", target.dir.display()),
+            }
+        } else {
+            outcome.already_gone.push(target.dir.clone());
+        }
+    }
+    for dir in targets.iter().map(|t| &t.dir).chain(leftovers.iter()) {
+        for path in pod_siblings(dir) {
+            pod_owners::within(&args.root, &path)?;
+            if is_regular_file(&path) {
                 tokio::fs::remove_file(&path)
                     .await
                     .map_err(|e| anyhow::anyhow!("remove {}: {e}", path.display()))?;
             }
         }
     }
-    Ok(dir)
+    pod_owners::remove_record(&args.root, account).await?;
+    Ok(outcome)
 }
 
 /// Run `invite create`. Returns the minted invite *and* the final
@@ -484,8 +657,23 @@ pub async fn dispatch(cmd: OperatorCommand) -> anyhow::Result<()> {
         }
         OperatorCommand::Account(AccountCommand::Delete(args)) => {
             let mut prompt = StdinPrompt;
-            let dir = run_account_delete(&args, &mut prompt).await?;
-            println!("deleted pod {} ({})", args.user_id, dir.display());
+            let outcome = run_account_delete(&args, &mut prompt).await?;
+            for dir in &outcome.removed {
+                println!("deleted pod {} ({})", args.user_id, dir.display());
+            }
+            for dir in &outcome.already_gone {
+                println!(
+                    "pod {} was already gone ({}); its sidecars and record are cleared",
+                    args.user_id,
+                    dir.display()
+                );
+            }
+            if outcome.removed.is_empty() && outcome.already_gone.is_empty() {
+                println!(
+                    "account {} was already deleted; leftover sidecars are cleared",
+                    args.user_id
+                );
+            }
             Ok(())
         }
         OperatorCommand::Invite { root, cmd } => run_invite_command(&root, cmd).await,

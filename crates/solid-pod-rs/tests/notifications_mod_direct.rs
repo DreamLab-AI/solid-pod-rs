@@ -226,12 +226,10 @@ fn webhook_channel_manager_constructs_with_default_config() {
     let m = WebhookChannelManager::new();
     assert_eq!(m.max_retries, 3, "default max_retries matches ADR default");
     assert_eq!(m.retry_base, Duration::from_millis(500));
-    // Second constructor form (with a user-supplied client) also works.
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(1))
-        .build()
-        .expect("reqwest client builds");
-    let _m2 = WebhookChannelManager::with_client(client);
+    // The SSRF policy and per-attempt timeout are configurable.
+    let _m2 = WebhookChannelManager::new()
+        .with_ssrf_policy(solid_pod_rs::security::ssrf::SsrfPolicy::new())
+        .with_timeout(Duration::from_secs(1));
     // Default is also Default::default()-constructible.
     let _m3 = WebhookChannelManager::default();
 }

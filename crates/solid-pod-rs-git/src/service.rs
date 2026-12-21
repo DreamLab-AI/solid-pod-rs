@@ -125,31 +125,70 @@ impl GitRequest {
     }
 
     /// `true` if this request requires a successful auth check (push).
+    ///
+    /// Classified by the parsed trailing path segments and the decoded
+    /// `service` query values, never by substring: a repository named
+    /// `git-receive-pack-notes` is not a push. Fail-closed on the query: any
+    /// `service` value equal to `git-receive-pack` marks the request a write,
+    /// whichever copy the backend would honour.
     #[must_use]
     pub fn is_write(&self) -> bool {
-        self.path.contains("/git-receive-pack") || self.query.contains("service=git-receive-pack")
+        let segs = self.path_segments();
+        segs.last() == Some(&"git-receive-pack")
+            || (ends_with_info_refs(&segs)
+                && self.service_values().any(|v| v == "git-receive-pack"))
     }
 
     /// `true` if this request fetches repository data (clone/fetch/ls).
     ///
     /// Smart-HTTP read traffic is the `git-upload-pack` service plus the
     /// `info/refs` capability advertisement that precedes it, and the
-    /// dumb-HTTP object/pack paths under `objects/`. These previously
-    /// bypassed every auth check while `GIT_HTTP_EXPORT_ALL` exported
-    /// each repo verbatim, so a private pod's git history was world-
-    /// clonable (P1-3). The service now gates reads through the same
-    /// auth provider as writes.
+    /// dumb-HTTP `HEAD` and object/pack paths under `objects/`. These
+    /// previously bypassed every auth check while `GIT_HTTP_EXPORT_ALL`
+    /// exported each repo verbatim, so a private pod's git history was
+    /// world-clonable (P1-3). The service now gates reads through the same
+    /// auth provider as writes. Classified by path segments, not substrings;
+    /// a write is never a read.
     #[must_use]
     pub fn is_read(&self) -> bool {
         if self.is_write() {
             return false;
         }
-        self.path.contains("/git-upload-pack")
-            || self.query.contains("service=git-upload-pack")
-            || self.path.contains("/info/refs")
-            || self.path.contains("/objects/")
-            || self.path.ends_with("/HEAD")
+        let segs = self.path_segments();
+        segs.last() == Some(&"git-upload-pack")
+            || segs.last() == Some(&"HEAD")
+            || ends_with_info_refs(&segs)
+            || segs.iter().rev().skip(1).any(|s| *s == "objects")
     }
+
+    /// `true` only for the two request shapes that may create a missing
+    /// repository: the `info/refs?service=git-receive-pack` advertisement
+    /// (GET) and the `git-receive-pack` POST. A read never qualifies.
+    fn may_initialise_repo(&self) -> bool {
+        let segs = self.path_segments();
+        let m = self.method.as_str();
+        self.is_write()
+            && ((m.eq_ignore_ascii_case("GET") && ends_with_info_refs(&segs))
+                || (m.eq_ignore_ascii_case("POST") && segs.last() == Some(&"git-receive-pack")))
+    }
+
+    /// Non-empty segments of the URL path (query already split off).
+    fn path_segments(&self) -> Vec<&str> {
+        let path = self.path.split(['?', '#']).next().unwrap_or("");
+        path.split('/').filter(|s| !s.is_empty()).collect()
+    }
+
+    /// Every percent-decoded `service` value in the query string.
+    fn service_values(&self) -> impl Iterator<Item = String> + '_ {
+        form_urlencoded::parse(self.query.as_bytes())
+            .filter(|(k, _)| k == "service")
+            .map(|(_, v)| v.into_owned())
+    }
+}
+
+/// `true` when the segments end in `info`, `refs`.
+fn ends_with_info_refs(segs: &[&str]) -> bool {
+    segs.len() >= 2 && segs[segs.len() - 2] == "info" && segs[segs.len() - 1] == "refs"
 }
 
 /// CGI response to return to the HTTP layer.
@@ -169,7 +208,7 @@ impl GitResponse {
     #[must_use]
     pub fn error(status: u16, msg: impl Into<String>) -> Self {
         let msg = msg.into();
-        let body = Bytes::from(format!("{{\"error\":\"{msg}\"}}"));
+        let body = Bytes::from(serde_json::json!({ "error": msg }).to_string());
         let mut headers: Vec<(String, String)> =
             vec![("content-type".into(), "application/json".into())];
         headers.extend(git_cors_header_pairs());
@@ -318,7 +357,11 @@ impl GitHttpService {
                 .auth
                 .as_ref()
                 .ok_or_else(|| GitError::Unauthorised("no auth provider configured".into()))?;
-            match auth.authorise(&req).await {
+            // The service is given no client address; `GitAuth::authorise`
+            // is the trait's only entry point (deprecated for that reason).
+            #[allow(deprecated)]
+            let outcome = auth.authorise(&req).await;
+            match outcome {
                 Ok(id) => remote_user = id,
                 Err(AuthError::Missing) => {
                     return Err(GitError::Unauthorised("missing Authorization".into()));
@@ -337,7 +380,7 @@ impl GitHttpService {
         //    canonical write path; there is no parallel branch.
         let git_dir = match find_git_dir(&repo_abs)? {
             Some(g) => g,
-            None if req.is_write() => {
+            None if req.may_initialise_repo() => {
                 crate::init::GitAutoInit::new()
                     .init_repo_at(&repo_abs)
                     .await
@@ -873,6 +916,81 @@ mod tests {
         let r = GitResponse::error(404, "not found");
         assert_eq!(r.status, 404);
         assert!(!r.body.is_empty());
+    }
+
+    fn classify_req(method: &str, path: &str, query: &str) -> GitRequest {
+        GitRequest {
+            method: method.into(),
+            path: path.into(),
+            query: query.into(),
+            headers: vec![],
+            body: Bytes::new(),
+            host_url: None,
+        }
+    }
+
+    #[test]
+    fn error_body_is_valid_json_for_quotes_and_backslashes() {
+        let msg = "bad \"quote\" and back\\slash\nnewline";
+        let r = GitResponse::error(400, msg);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).expect("body is valid JSON");
+        assert_eq!(v["error"], msg);
+    }
+
+    #[test]
+    fn repo_named_like_a_service_is_not_misclassified() {
+        // A repository directory whose name merely contains a service name.
+        let r = classify_req("GET", "/git-receive-pack-notes/info/refs", "");
+        assert!(!r.is_write(), "repo name must not make a read a write");
+        assert!(r.is_read());
+        let r = classify_req(
+            "GET",
+            "/git-receive-pack-notes/info/refs",
+            "service=git-upload-pack",
+        );
+        assert!(!r.is_write());
+        assert!(r.is_read());
+        let r = classify_req("GET", "/git-upload-pack-x/HEAD", "");
+        assert!(!r.is_write());
+        assert!(r.is_read());
+        // A query value that merely contains the service name.
+        let r = classify_req("GET", "/repo/info/refs", "service=git-receive-pack-not");
+        assert!(!r.is_write());
+        let r = classify_req("GET", "/repo/info/refs", "x=service%3Dgit-receive-pack");
+        assert!(!r.is_write());
+        // An unrelated path under a repo named like a service is neither.
+        let r = classify_req("GET", "/git-upload-pack-notes/readme", "");
+        assert!(!r.is_write());
+        assert!(!r.is_read());
+        // `objects` as a repo-name fragment is not the objects directory.
+        let r = classify_req("GET", "/my/objects-store/readme", "");
+        assert!(!r.is_read());
+    }
+
+    #[test]
+    fn genuine_services_are_still_classified() {
+        assert!(classify_req("POST", "/a/b/git-receive-pack", "").is_write());
+        assert!(classify_req("GET", "/a/info/refs", "service=git-receive-pack").is_write());
+        assert!(classify_req("GET", "/a/info/refs", "x=1&service=git-receive-pack").is_write());
+        assert!(classify_req("GET", "/a/info/refs", "service=git%2Dreceive%2Dpack").is_write());
+        assert!(classify_req("POST", "/a/git-upload-pack", "").is_read());
+        assert!(classify_req("GET", "/a/info/refs", "").is_read());
+        assert!(classify_req("GET", "/a/HEAD", "").is_read());
+        assert!(classify_req("GET", "/a/objects/pack/pack-1.idx", "").is_read());
+        assert!(classify_req("GET", "/a/objects/info/packs", "").is_read());
+    }
+
+    #[tokio::test]
+    async fn a_get_for_a_service_named_repo_never_initialises_it() {
+        let td = tempfile::tempdir().unwrap();
+        let svc = GitHttpService::new(td.path().to_path_buf());
+        let r = classify_req("GET", "/git-receive-pack-notes/info/refs", "");
+        let res = svc.handle(r).await;
+        assert!(matches!(res, Err(GitError::NotARepository(_))), "{res:?}");
+        assert!(
+            !td.path().join("git-receive-pack-notes").exists(),
+            "a read must not create the repository"
+        );
     }
 
     #[tokio::test]

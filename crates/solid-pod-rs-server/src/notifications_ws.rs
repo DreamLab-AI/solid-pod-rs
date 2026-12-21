@@ -30,12 +30,20 @@
 //! # Resource limits
 //!
 //! At most [`MAX_CONNECTIONS`] sockets in total and
-//! [`MAX_CONNECTIONS_PER_PEER`] per remote (TCP peer) address; a socket is
+//! [`MAX_CONNECTIONS_PER_PEER`] per client address (the TCP peer, or with
+//! `--trust-proxy` the address the reverse proxy recorded, see
+//! [`client_ip_with`](crate::scheme::client_ip_with)); a socket is
 //! pinged every [`HEARTBEAT`] and closed after [`IDLE_TIMEOUT`] without any
 //! inbound frame, so dead sockets give their slot back. Per socket: 100
 //! subscriptions (the library session's cap), 2 KiB per URL, 4 KiB per inbound
-//! frame. Behind a reverse proxy every client shares the proxy's address, so
-//! raise the per-peer cap with [`NotifyHub::with_limits`].
+//! frame. Behind a reverse proxy without `--trust-proxy` every client shares
+//! the proxy's address; set it, or raise the per-peer cap with
+//! [`NotifyHub::with_limits`].
+//!
+//! Each delivery re-checks the subscriber's WAC Read on the changed resource
+//! (one resolver walk per open matching socket per event, uncached), so the
+//! cost of an event grows with the sockets subscribed to it; the caps above
+//! bound it.
 //!
 //! # Origin policy (read this before relying on it)
 //!
@@ -303,7 +311,10 @@ pub(crate) async fn handle_notifications(
             return Ok(HttpResponse::Forbidden().body("origin not allowed"));
         }
     }
-    let Some(slot) = hub.admit(req.peer_addr().map(|a| a.ip())) else {
+    // The client address: the socket peer, or behind `--trust-proxy` the
+    // address the proxy recorded, so clients behind one proxy are counted
+    // apart (SP-NOTIFY-SOCKET-COST).
+    let Some(slot) = hub.admit(scheme::client_ip_with(&req, state.trust_proxy)) else {
         return Ok(HttpResponse::ServiceUnavailable().body("too many notification connections"));
     };
     if hub.ensure_started(&state.storage).await.is_err() {
@@ -312,7 +323,7 @@ pub(crate) async fn handle_notifications(
     let Ok(origin) = url::Url::parse(&scheme::request_origin(&req)).map(|u| u.origin()) else {
         return Ok(HttpResponse::BadRequest().body("bad origin"));
     };
-    let agent = agent_uri(extract_pubkey(&req).await.as_ref());
+    let agent = agent_uri(extract_pubkey(&req).await?.as_ref());
     let events = hub.tx.subscribe();
     let origin_text = origin.ascii_serialization();
     let (queries, query_rx) = mpsc::unbounded_channel();

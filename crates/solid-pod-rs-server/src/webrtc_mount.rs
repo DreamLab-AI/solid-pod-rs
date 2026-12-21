@@ -245,7 +245,7 @@ pub(crate) async fn handle_webrtc(
         return Ok(HttpResponse::NotFound().body("not found"));
     }
     // Authentication happens before any socket or slot is taken.
-    let Some(did) = crate::agent_uri(crate::extract_pubkey(&req).await.as_ref()) else {
+    let Some(did) = crate::agent_uri(crate::extract_pubkey(&req).await?.as_ref()) else {
         return Ok(HttpResponse::Unauthorized()
             .insert_header(("www-authenticate", "Nostr"))
             .body("authentication required"));

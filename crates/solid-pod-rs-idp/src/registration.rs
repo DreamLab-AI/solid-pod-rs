@@ -17,9 +17,32 @@
 //!    guarded), verifies the document's `client_id` equals the URL,
 //!    and caches the resolved metadata for
 //!    [`CLIENT_CACHE_TTL`].
+//!
+//! The document fetch goes through the store's [`SsrfPolicy`]
+//! ([`SsrfPolicy::approve`], strict by default; see
+//! [`ClientStore::with_ssrf_policy`]) and connects only to the addresses it
+//! approved. The body is capped at [`MAX_CLIENT_DOCUMENT_BYTES`]. The cache
+//! holds at most [`MAX_CLIENT_CACHE_ENTRIES`] documents, and a failed fetch
+//! is remembered for [`CLIENT_FAILURE_CACHE_TTL`] so that a URL that fails
+//! cannot be used to make the server fetch it on every request.
+//!
+//! Dynamically registered (opaque) clients ([`register_client`]) are bounded
+//! the same way: at most [`MAX_REGISTERED_CLIENTS`]. A registration counts as
+//! **used** only when an authorization code issued to it is redeemed at the
+//! token endpoint (a completed login), never on a lookup: `/authorize` looks
+//! the client up before any login check, so counting lookups let anyone mark
+//! their own registrations used. A never-used registration lapses after
+//! [`UNUSED_REGISTRATION_TTL`] and a used one after [`REGISTRATION_IDLE_TTL`]
+//! without a redemption, and a full store drops lapsed registrations first,
+//! then the oldest never-used one, then the least recently used. So a flood
+//! of registrations, with or without unauthenticated `/authorize` calls,
+//! displaces its own entries and other registrations that have not yet
+//! completed a login, never a client that has. A displaced client gets
+//! `invalid_client` (`unknown: <id>`) at `/authorize` and must register
+//! again. Clients inserted with [`ClientStore::insert`] (boot-time
+//! configuration) are never dropped.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,11 +52,43 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use solid_pod_rs::security::ssrf::resolve_and_check;
+use solid_pod_rs::security::ssrf::{pinned_client_builder, SsrfPolicy};
 
 /// JSS mirrors this with `CLIENT_CACHE_TTL = 5 * 60 * 1000` in
 /// `src/idp/provider.js:14`.
 pub const CLIENT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// How long a failed Client Identifier Document fetch is remembered. Within
+/// it, a lookup of the same URL answers the same error without fetching, so
+/// a URL that fails (slowly, or by being refused) cannot make the server
+/// fetch it on every request.
+pub const CLIENT_FAILURE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Largest Client Identifier Document body read (256 KiB). A declared
+/// `Content-Length` over it is refused before reading; a streamed body is
+/// refused as soon as it passes it. Real documents are a few hundred bytes.
+pub const MAX_CLIENT_DOCUMENT_BYTES: usize = 256 * 1024;
+
+/// Most entries (fetched documents and remembered failures together) the
+/// Client Identifier Document cache holds. Inserting drops expired entries
+/// first, then the oldest, so many distinct URLs cannot grow it without
+/// bound.
+pub const MAX_CLIENT_CACHE_ENTRIES: usize = 1024;
+
+/// Most dynamically registered (opaque) clients a [`ClientStore`] holds.
+pub const MAX_REGISTERED_CLIENTS: usize = 4096;
+
+/// A dynamically registered client that has not completed a login (no code
+/// issued to it redeemed) lapses after this (one hour): a real client
+/// registers and then logs in within minutes.
+pub const UNUSED_REGISTRATION_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// A dynamically registered client lapses after this long (30 days) without
+/// a completed login (a code issued to it redeemed).
+pub const REGISTRATION_IDLE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Timeout for one Client Identifier Document fetch.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Incoming registration body (RFC 7591 §2). Also used to re-render
 /// fetched Client Identifier Documents.
@@ -112,7 +167,7 @@ impl ClientDocument {
 }
 
 /// Errors emitted by the registration surface.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum RegError {
     /// Caller passed a bad request body.
     #[error("invalid registration: {0}")]
@@ -146,6 +201,8 @@ pub struct ClientStore {
     /// need to resolve `http://127.0.0.1:PORT/...` URLs to a
     /// wiremock server. Production deployments MUST leave this off.
     allow_unsafe_urls: bool,
+    /// The outbound policy every document fetch is approved by.
+    ssrf: SsrfPolicy,
 }
 
 impl Default for ClientStore {
@@ -156,10 +213,148 @@ impl Default for ClientStore {
 
 #[derive(Default)]
 struct ClientStoreInner {
-    /// Explicitly-registered clients (opaque id path).
-    registered: HashMap<String, ClientDocument>,
-    /// Cache of fetched Client Identifier Documents, keyed by URL.
-    cache: HashMap<String, (ClientDocument, Instant)>,
+    /// Registered clients (opaque id path): boot-time ones and, at most
+    /// [`MAX_REGISTERED_CLIENTS`], dynamic ones.
+    registered: HashMap<String, Registered>,
+    /// Fetched Client Identifier Documents and remembered failures, keyed by
+    /// URL; at most [`MAX_CLIENT_CACHE_ENTRIES`].
+    cache: HashMap<String, CacheEntry>,
+}
+
+/// One registered (opaque) client.
+struct Registered {
+    doc: ClientDocument,
+    /// `None` for a boot-time client ([`ClientStore::insert`]), which never
+    /// lapses; otherwise when it was registered and when a code issued to it
+    /// was last redeemed.
+    dynamic: Option<Usage>,
+}
+
+#[derive(Clone, Copy)]
+struct Usage {
+    registered_at: Instant,
+    last_used: Option<Instant>,
+}
+
+impl Usage {
+    fn live(&self, now: Instant) -> bool {
+        match self.last_used {
+            None => now.saturating_duration_since(self.registered_at) < UNUSED_REGISTRATION_TTL,
+            Some(t) => now.saturating_duration_since(t) < REGISTRATION_IDLE_TTL,
+        }
+    }
+
+    /// Eviction order when full: never-used before used, then oldest first.
+    fn eviction_key(&self) -> (bool, Instant) {
+        match self.last_used {
+            None => (false, self.registered_at),
+            Some(t) => (true, t),
+        }
+    }
+}
+
+/// One cached Client Identifier Document lookup.
+struct CacheEntry {
+    outcome: Result<ClientDocument, RegError>,
+    at: Instant,
+}
+
+impl CacheEntry {
+    /// A document lives for [`CLIENT_CACHE_TTL`], a failure for
+    /// [`CLIENT_FAILURE_CACHE_TTL`].
+    fn ttl(&self) -> Duration {
+        if self.outcome.is_ok() {
+            CLIENT_CACHE_TTL
+        } else {
+            CLIENT_FAILURE_CACHE_TTL
+        }
+    }
+
+    fn live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < self.ttl()
+    }
+}
+
+impl ClientStoreInner {
+    /// Hold a dynamically registered client within
+    /// [`MAX_REGISTERED_CLIENTS`]: lapsed registrations are dropped first,
+    /// then the oldest never-used one, then the least recently used.
+    fn register(&mut self, doc: ClientDocument, now: Instant) {
+        self.registered
+            .retain(|_, r| r.dynamic.is_none_or(|u| u.live(now)));
+        let dynamic = self
+            .registered
+            .values()
+            .filter(|r| r.dynamic.is_some())
+            .count();
+        if dynamic >= MAX_REGISTERED_CLIENTS && !self.registered.contains_key(&doc.client_id) {
+            if let Some(victim) = self
+                .registered
+                .iter()
+                .filter_map(|(k, r)| r.dynamic.map(|u| (u.eviction_key(), k)))
+                .min()
+                .map(|(_, k)| k.clone())
+            {
+                self.registered.remove(&victim);
+            }
+        }
+        self.registered.insert(
+            doc.client_id.clone(),
+            Registered {
+                doc,
+                dynamic: Some(Usage {
+                    registered_at: now,
+                    last_used: None,
+                }),
+            },
+        );
+    }
+
+    /// The registered client `client_id`, without marking it used; a lapsed
+    /// one is dropped and not returned.
+    fn lookup_registered(&mut self, client_id: &str, now: Instant) -> Option<ClientDocument> {
+        let entry = self.registered.get(client_id)?;
+        match entry.dynamic {
+            Some(u) if !u.live(now) => {
+                self.registered.remove(client_id);
+                None
+            }
+            _ => Some(entry.doc.clone()),
+        }
+    }
+
+    /// Mark a dynamic registration used: a code issued to it was redeemed.
+    /// A lapsed one is dropped instead.
+    fn redeemed(&mut self, client_id: &str, now: Instant) {
+        let Some(entry) = self.registered.get_mut(client_id) else {
+            return;
+        };
+        match entry.dynamic.as_mut() {
+            Some(u) if u.live(now) => u.last_used = Some(now),
+            Some(_) => {
+                self.registered.remove(client_id);
+            }
+            None => {}
+        }
+    }
+
+    /// Cache `outcome` for `url` within [`MAX_CLIENT_CACHE_ENTRIES`]: expired
+    /// entries are dropped, then the oldest if the cache is still full.
+    fn remember(&mut self, url: &str, outcome: Result<ClientDocument, RegError>, now: Instant) {
+        self.cache.retain(|_, e| e.live(now));
+        if !self.cache.contains_key(url) && self.cache.len() >= MAX_CLIENT_CACHE_ENTRIES {
+            if let Some(oldest) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, e)| e.at)
+                .map(|(k, _)| k.clone())
+            {
+                self.cache.remove(&oldest);
+            }
+        }
+        self.cache
+            .insert(url.to_string(), CacheEntry { outcome, at: now });
+    }
 }
 
 impl ClientStore {
@@ -172,7 +367,7 @@ impl ClientStore {
             http: HttpClient::builder()
                 // Never via an environment proxy (it would bypass the pin).
                 .no_proxy()
-                .timeout(Duration::from_secs(10))
+                .timeout(FETCH_TIMEOUT)
                 // CID documents are terminal JSON-LD resources — never a
                 // redirect. Disabling redirects closes the SSRF hole where
                 // a 3xx to an internal target is auto-followed past the
@@ -181,7 +376,19 @@ impl ClientStore {
                 .build()
                 .ok(),
             allow_unsafe_urls: false,
+            ssrf: SsrfPolicy::new(),
         }
+    }
+
+    /// Approve every Client Identifier Document fetch with `policy` instead
+    /// of the strict default ([`SsrfPolicy::new`]: only public addresses, no
+    /// lists). Pass the deployment's policy (for example
+    /// [`SsrfPolicy::from_env`]) so that its allowlist, denylist and toggles
+    /// apply here as they do to every other outbound fetch.
+    #[must_use]
+    pub fn with_ssrf_policy(mut self, policy: SsrfPolicy) -> Self {
+        self.ssrf = policy;
+        self
     }
 
     /// Use a caller-supplied HTTP client (e.g. with custom SSRF-aware
@@ -201,39 +408,68 @@ impl ClientStore {
         self
     }
 
-    /// Explicitly insert a registered client (test / boot-time).
+    /// Explicitly insert a registered client (test / boot-time). Such a
+    /// client is never dropped by the [`MAX_REGISTERED_CLIENTS`] bound.
     pub fn insert(&self, client: ClientDocument) {
         let mut inner = self.inner.write();
-        inner.registered.insert(client.client_id.clone(), client);
+        inner.registered.insert(
+            client.client_id.clone(),
+            Registered {
+                doc: client,
+                dynamic: None,
+            },
+        );
+    }
+
+    /// Hold a dynamically registered client (see [`register_client`]),
+    /// within [`MAX_REGISTERED_CLIENTS`].
+    fn insert_registered(&self, client: ClientDocument) {
+        self.inner.write().register(client, Instant::now());
+    }
+
+    /// How many registered (opaque) clients are held, boot-time and dynamic.
+    #[must_use]
+    pub fn registered_len(&self) -> usize {
+        self.inner.read().registered.len()
+    }
+
+    /// Record that an authorization code issued to `client_id` was redeemed:
+    /// the only thing that marks a dynamic registration used (see the module
+    /// documentation). Called by the provider's token endpoint once every
+    /// grant check has passed.
+    pub(crate) fn record_redemption(&self, client_id: &str) {
+        self.inner.write().redeemed(client_id, Instant::now());
     }
 
     /// Look up a client by id. If the id is a URL and not locally
     /// registered, attempt to resolve it as a Client Identifier
-    /// Document.
+    /// Document. A lookup does not mark a registration used.
     pub async fn find(&self, client_id: &str) -> Result<Option<ClientDocument>, RegError> {
         // Registered (opaque) client hit.
-        if let Some(doc) = self.inner.read().registered.get(client_id).cloned() {
-            return Ok(Some(doc));
-        }
-
-        // Cache hit.
+        if let Some(doc) = self
+            .inner
+            .write()
+            .lookup_registered(client_id, Instant::now())
         {
-            let inner = self.inner.read();
-            if let Some((doc, ts)) = inner.cache.get(client_id) {
-                if ts.elapsed() < CLIENT_CACHE_TTL {
-                    return Ok(Some(doc.clone()));
-                }
-            }
+            return Ok(Some(doc));
         }
 
         // URL shape? → try Client Identifier Document path.
         if client_id.starts_with("http://") || client_id.starts_with("https://") {
-            let doc = self.fetch_client_document(client_id).await?;
-            let mut inner = self.inner.write();
-            inner
-                .cache
-                .insert(client_id.to_string(), (doc.clone(), Instant::now()));
-            return Ok(Some(doc));
+            // Cache hit: a document, or a failure remembered briefly.
+            {
+                let inner = self.inner.read();
+                if let Some(entry) = inner.cache.get(client_id) {
+                    if entry.live(Instant::now()) {
+                        return entry.outcome.clone().map(Some);
+                    }
+                }
+            }
+            let outcome = self.fetch_client_document(client_id).await;
+            self.inner
+                .write()
+                .remember(client_id, outcome.clone(), Instant::now());
+            return outcome.map(Some);
         }
 
         Ok(None)
@@ -271,22 +507,22 @@ impl ClientStore {
                 .await
                 .map_err(|e| RegError::Fetch(e.to_string()))?
         } else {
-            // Production path: resolve the host via DNS and enforce the
-            // SSRF policy on *every* resolved address (unlike the previous
-            // host-only `is_safe_url`, which did NO DNS resolution and so
-            // let a hostname pointing at an internal IP through). Then PIN
-            // the connection to the validated IP so a rebinding DNS record
-            // cannot swap in an internal address between this check and the
-            // socket connect, and disable redirects so a 3xx to an internal
-            // target cannot be auto-followed past the guard.
-            let host = parsed
-                .host_str()
-                .ok_or_else(|| RegError::Ssrf("URL has no host".into()))?;
-            let port = parsed.port_or_known_default().unwrap_or(443);
-            let ip = resolve_and_check(host)
+            // Production path: the store's SSRF policy resolves the host and
+            // judges *every* resolved address (`SsrfPolicy::approve`, the
+            // check every outbound fetch shares, so the deployment's lists
+            // and toggles apply). The connection is then PINNED to the
+            // approved addresses, so a rebinding DNS record cannot swap in an
+            // internal address between this check and the connect, with no
+            // environment proxy and redirects disabled, so a 3xx to an
+            // internal target cannot be followed past the guard.
+            let target = self
+                .ssrf
+                .approve(&parsed)
                 .await
                 .map_err(|e| RegError::Ssrf(e.to_string()))?;
-            let client = pinned_client(host, SocketAddr::new(ip, port))
+            let client = pinned_client_builder(&target)
+                .timeout(FETCH_TIMEOUT)
+                .build()
                 .map_err(|e| RegError::Fetch(e.to_string()))?;
             client
                 .get(url)
@@ -303,9 +539,8 @@ impl ClientStore {
             )));
         }
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
+        let bytes = read_capped(resp).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| RegError::InvalidDocument(format!("JSON parse: {e}")))?;
 
         // JSS check (provider.js:55-58): if the document declares a
@@ -436,7 +671,7 @@ pub async fn register_client(
         scope: req.scope.or_else(|| Some("openid webid".into())),
         client_id_document_url: None,
     };
-    store.insert(doc.clone());
+    store.insert_registered(doc.clone());
     Ok(doc)
 }
 
@@ -464,25 +699,124 @@ fn rand_base36(len: usize) -> String {
         .collect()
 }
 
-/// A client that connects `host` to `addr`, the address the SSRF check
-/// approved, with redirects off. Never via an environment proxy: a proxy
-/// connects for the client and the pin would not be the address used.
-fn pinned_client(host: &str, addr: SocketAddr) -> reqwest::Result<HttpClient> {
-    HttpClient::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(host, addr)
-        .build()
+/// Read a Client Identifier Document body, refusing more than
+/// [`MAX_CLIENT_DOCUMENT_BYTES`]. A declared `Content-Length` over the cap is
+/// refused before any read; the chunked read enforces the same cap when the
+/// length is absent or false.
+async fn read_capped(mut resp: reqwest::Response) -> Result<Vec<u8>, RegError> {
+    let too_large = || {
+        RegError::Fetch(format!(
+            "Client Identifier Document too large (over {MAX_CLIENT_DOCUMENT_BYTES} bytes)"
+        ))
+    };
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_CLIENT_DOCUMENT_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| RegError::Fetch(format!("read failed: {e}")))?
+    {
+        if body.len() + chunk.len() > MAX_CLIENT_DOCUMENT_BYTES {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A flood of registrations stays within the bound and displaces its own
+    /// never-used entries, not a client in use or a boot-time one.
+    #[test]
+    fn dynamic_registrations_are_bounded_and_a_flood_displaces_only_itself() {
+        let mut inner = ClientStoreInner::default();
+        let t0 = Instant::now();
+        inner.registered.insert(
+            "boot".into(),
+            Registered {
+                doc: doc("boot"),
+                dynamic: None,
+            },
+        );
+        inner.register(doc("in-use"), t0);
+        inner.redeemed("in-use", t0);
+        for i in 0..(MAX_REGISTERED_CLIENTS * 2) {
+            inner.register(
+                doc(&format!("flood-{i}")),
+                t0 + Duration::from_millis(i as u64),
+            );
+        }
+        let dynamic = inner
+            .registered
+            .values()
+            .filter(|r| r.dynamic.is_some())
+            .count();
+        assert_eq!(dynamic, MAX_REGISTERED_CLIENTS);
+        assert!(inner.registered.contains_key("boot"));
+        assert!(inner.registered.contains_key("in-use"));
+        assert!(
+            !inner.registered.contains_key("flood-0"),
+            "oldest unused went first"
+        );
+        assert!(inner
+            .registered
+            .contains_key(&format!("flood-{}", MAX_REGISTERED_CLIENTS * 2 - 1)));
+    }
+
+    /// Lapsed registrations are dropped and no longer found.
+    #[test]
+    fn unused_and_idle_registrations_lapse() {
+        let mut inner = ClientStoreInner::default();
+        let t0 = Instant::now();
+        inner.register(doc("never-used"), t0);
+        inner.register(doc("used"), t0);
+        inner.redeemed("used", t0);
+        // A lookup is not a use.
+        assert!(inner.lookup_registered("never-used", t0).is_some());
+        let later = t0 + UNUSED_REGISTRATION_TTL;
+        assert!(inner.lookup_registered("never-used", later).is_none());
+        assert!(!inner.registered.contains_key("never-used"));
+        assert!(inner.lookup_registered("used", later).is_some());
+        let idle = t0 + REGISTRATION_IDLE_TTL;
+        assert!(inner.lookup_registered("used", idle).is_none());
+    }
+
+    #[tokio::test]
+    async fn register_client_goes_through_the_bound() {
+        let store = ClientStore::new();
+        let req = RegistrationRequest {
+            redirect_uris: vec!["https://app.example/cb".into()],
+            ..RegistrationRequest::default()
+        };
+        let a = register_client(&store, req).await.unwrap();
+        assert_eq!(store.registered_len(), 1);
+        assert!(store.inner.read().registered[&a.client_id]
+            .dynamic
+            .is_some());
+        assert_eq!(
+            store.find(&a.client_id).await.unwrap().unwrap().client_id,
+            a.client_id
+        );
+    }
+
     #[test]
     fn the_pinned_cid_client_uses_no_proxy() {
-        let c = pinned_client("app.example", "203.0.113.5:443".parse().unwrap()).unwrap();
+        let url = Url::parse("https://app.example/id").unwrap();
+        let target = SsrfPolicy::new()
+            .check_resolved(&url, &["93.184.216.34".parse().unwrap()])
+            .unwrap();
+        let c = pinned_client_builder(&target)
+            .timeout(FETCH_TIMEOUT)
+            .build()
+            .unwrap();
         assert!(!format!("{c:?}").contains("proxies"), "{c:?}");
     }
 
@@ -634,6 +968,224 @@ mod tests {
         let store = ClientStore::new().allow_unsafe_urls_for_testing();
         let err = store.find(&cid_url).await.unwrap_err();
         assert!(matches!(err, RegError::InvalidDocument(_)));
+    }
+
+    fn cid_body(url: &str) -> serde_json::Value {
+        serde_json::json!({
+            "client_id": url,
+            "redirect_uris": ["https://app.example/cb"]
+        })
+    }
+
+    /// A Client Identifier Document larger than 256 KiB is refused, whether
+    /// the server declares its length or streams it.
+    #[tokio::test]
+    async fn client_identifier_document_over_the_body_cap_is_refused() {
+        let server = MockServer::start().await;
+        let cid_url = format!("{}/big", server.uri());
+        let mut body = cid_body(&cid_url);
+        body["padding"] = serde_json::Value::String("x".repeat(300 * 1024));
+        Mock::given(method("GET"))
+            .and(path("/big"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let store = ClientStore::new().allow_unsafe_urls_for_testing();
+        let err = store.find(&cid_url).await.unwrap_err();
+        assert!(
+            matches!(&err, RegError::Fetch(m) if m.contains("too large")),
+            "got {err:?}"
+        );
+    }
+
+    /// Distinct document URLs cannot grow the cache past its bound.
+    #[tokio::test]
+    async fn client_document_cache_is_bounded() {
+        use wiremock::matchers::path_regex;
+        let server = MockServer::start().await;
+        let base = server.uri();
+        Mock::given(method("GET"))
+            .and(path_regex("^/c/[0-9]+$"))
+            .respond_with(move |req: &wiremock::Request| {
+                ResponseTemplate::new(200)
+                    .set_body_json(cid_body(&format!("{base}{}", req.url.path())))
+            })
+            .mount(&server)
+            .await;
+        let store = ClientStore::new().allow_unsafe_urls_for_testing();
+        for i in 0..1024 + 20 {
+            let url = format!("{}/c/{i}", server.uri());
+            store.find(&url).await.unwrap().unwrap();
+        }
+        let len = store.inner.read().cache.len();
+        assert!(len <= 1024, "cache grew to {len} entries");
+        // The newest document is still cached.
+        let newest = format!("{}/c/{}", server.uri(), 1024 + 19);
+        assert!(store.inner.read().cache.contains_key(&newest));
+    }
+
+    /// A failed fetch is remembered for a short time: a second lookup of
+    /// the same URL does not fetch again.
+    #[tokio::test]
+    async fn a_failed_client_document_fetch_is_cached_briefly() {
+        let server = MockServer::start().await;
+        let cid_url = format!("{}/broken", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/broken"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let store = ClientStore::new().allow_unsafe_urls_for_testing();
+        let first = store.find(&cid_url).await.unwrap_err();
+        assert!(matches!(first, RegError::Fetch(_)), "got {first:?}");
+        let second = store.find(&cid_url).await.unwrap_err();
+        assert!(matches!(second, RegError::Fetch(_)), "got {second:?}");
+    }
+
+    fn doc(url: &str) -> ClientDocument {
+        ClientDocument {
+            client_id: url.into(),
+            client_secret: None,
+            client_id_issued_at: 0,
+            redirect_uris: vec!["https://app.example/cb".into()],
+            client_name: None,
+            grant_types: vec![],
+            response_types: vec![],
+            token_endpoint_auth_method: "none".into(),
+            application_type: None,
+            scope: None,
+            client_id_document_url: Some(url.into()),
+        }
+    }
+
+    /// Inserting drops expired entries (documents after five minutes,
+    /// failures after thirty seconds) and keeps live ones.
+    #[test]
+    fn remembering_drops_expired_documents_and_failures() {
+        let now = Instant::now();
+        let mut inner = ClientStoreInner::default();
+        let long_ago = now - CLIENT_CACHE_TTL - Duration::from_secs(1);
+        let a_minute_ago = now - Duration::from_secs(60);
+        inner.remember(
+            "https://old.example/id",
+            Ok(doc("https://old.example/id")),
+            long_ago,
+        );
+        inner.remember(
+            "https://failed.example/id",
+            Err(RegError::Fetch("HTTP 500".into())),
+            a_minute_ago,
+        );
+        inner.remember(
+            "https://live.example/id",
+            Ok(doc("https://live.example/id")),
+            a_minute_ago,
+        );
+        inner.remember(
+            "https://new.example/id",
+            Ok(doc("https://new.example/id")),
+            now,
+        );
+        let mut keys: Vec<_> = inner.cache.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["https://live.example/id", "https://new.example/id"]);
+    }
+
+    /// A remembered failure is answered within its 30 s and fetched again
+    /// after it.
+    #[test]
+    fn a_remembered_failure_expires_after_its_short_ttl() {
+        let now = Instant::now();
+        let fail = CacheEntry {
+            outcome: Err(RegError::Fetch("HTTP 500".into())),
+            at: now - CLIENT_FAILURE_CACHE_TTL + Duration::from_secs(1),
+        };
+        assert!(fail.live(now));
+        let stale = CacheEntry {
+            outcome: Err(RegError::Fetch("HTTP 500".into())),
+            at: now - CLIENT_FAILURE_CACHE_TTL,
+        };
+        assert!(!stale.live(now));
+        let document = CacheEntry {
+            outcome: Ok(doc("https://a.example/id")),
+            at: now - CLIENT_FAILURE_CACHE_TTL,
+        };
+        assert!(document.live(now), "a document keeps its five minutes");
+    }
+
+    /// When full of live entries, the oldest makes room.
+    #[test]
+    fn a_full_cache_evicts_its_oldest_entry() {
+        let now = Instant::now();
+        let mut inner = ClientStoreInner::default();
+        for i in 0..MAX_CLIENT_CACHE_ENTRIES {
+            let url = format!("https://c{i}.example/id");
+            let at = now - Duration::from_secs(60) + Duration::from_millis(i as u64);
+            inner.remember(&url, Ok(doc(&url)), at);
+        }
+        inner.remember(
+            "https://next.example/id",
+            Ok(doc("https://next.example/id")),
+            now,
+        );
+        assert_eq!(inner.cache.len(), MAX_CLIENT_CACHE_ENTRIES);
+        assert!(!inner.cache.contains_key("https://c0.example/id"));
+        assert!(inner.cache.contains_key("https://c1.example/id"));
+        assert!(inner.cache.contains_key("https://next.example/id"));
+    }
+
+    /// The production path (no test escape hatch) goes through the store's
+    /// `SsrfPolicy::approve`: an operator policy that allows loopback reaches
+    /// a local server, and the same policy with the host denylisted refuses
+    /// before any request is made.
+    #[tokio::test]
+    async fn the_document_fetch_goes_through_the_store_ssrf_policy() {
+        let server = MockServer::start().await;
+        let cid_url = format!("{}/client", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/client"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(cid_body(&cid_url)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // The strict default refuses loopback without a request.
+        let strict = ClientStore::new();
+        assert!(matches!(
+            strict.find(&cid_url).await.unwrap_err(),
+            RegError::Ssrf(_)
+        ));
+
+        let denied = ClientStore::new().with_ssrf_policy(
+            SsrfPolicy::new()
+                .with_allow_loopback(true)
+                .with_denylist(vec!["127.0.0.1".into()]),
+        );
+        let err = denied.find(&cid_url).await.unwrap_err();
+        assert!(
+            matches!(&err, RegError::Ssrf(m) if m.contains("denylisted")),
+            "got {err:?}"
+        );
+
+        let allowed =
+            ClientStore::new().with_ssrf_policy(SsrfPolicy::new().with_allow_loopback(true));
+        let got = allowed.find(&cid_url).await.unwrap().unwrap();
+        assert_eq!(got.client_id, cid_url);
+    }
+
+    /// An SSRF refusal is remembered like any other failure.
+    #[tokio::test]
+    async fn an_ssrf_refusal_is_remembered() {
+        let store = ClientStore::new();
+        let url = "http://127.0.0.1:9/client";
+        assert!(matches!(store.find(url).await, Err(RegError::Ssrf(_))));
+        assert!(store
+            .inner
+            .read()
+            .cache
+            .get(url)
+            .is_some_and(|e| matches!(e.outcome, Err(RegError::Ssrf(_)))));
     }
 
     #[test]

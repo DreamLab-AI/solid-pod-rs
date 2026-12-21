@@ -392,7 +392,7 @@ async fn handle_resolve(
     };
     let resource = format!("/{pod}/{resource_rel}");
     let principal = crate::extract_pubkey(&req)
-        .await
+        .await?
         .map(|p| format!("did:nostr:{p}"));
     let audience = crate::enforce_read_ctx(
         &state,
@@ -476,7 +476,7 @@ async fn handle_anchor(
 
     // (1) AuthN: NIP-98, and the caller MUST be the pod owner (only the owner
     // upgrades their own provenance — keys + on-chain spend live pod-side).
-    let owner = match extract_pubkey_with_body(&req, Some(&body)).await {
+    let owner = match extract_pubkey_with_body(&req, Some(&body)).await? {
         Some(pk) if pk == pod => pk,
         Some(_) => return Ok(prov_err("not the pod owner", 403)),
         None => return Ok(prov_err("NIP-98 authentication required", 401)),

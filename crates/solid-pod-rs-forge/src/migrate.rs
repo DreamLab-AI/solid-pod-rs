@@ -273,14 +273,21 @@ pub(crate) async fn run_in(
 
 /// The hardened `git` command every runner here spawns: an explicit
 /// `--git-dir` (git never searches upward),
-/// [`solid_pod_rs_git::hardened_git_async`] (no hooks, no ambient config, no
-/// prompts), an argv, `HOME` and `XDG_CONFIG_HOME` removed, stdin closed,
-/// stdout and stderr piped, killed on drop, and (on Unix) its own process
-/// group so a timeout can take down the helpers it spawned.
-fn git_command(git_dir: &Path, cwd: &Path, args: &[&str]) -> tokio::process::Command {
+/// [`solid_pod_rs_git::hardened_git_transport_async`] (no hooks, no ambient
+/// config, no prompts; no redirects, no proxy from the environment, no
+/// credential helper, and only the transports in `allow`, none when `None`),
+/// an argv, `HOME` and `XDG_CONFIG_HOME` removed, stdin closed, stdout and
+/// stderr piped, killed on drop, and (on Unix) its own process group so a
+/// timeout can take down the helpers it spawned.
+pub(crate) fn git_command(
+    git_dir: &Path,
+    cwd: &Path,
+    args: &[&str],
+    allow: Option<&str>,
+) -> tokio::process::Command {
     let mut explicit = std::ffi::OsString::from("--git-dir=");
     explicit.push(git_dir);
-    let mut cmd = solid_pod_rs_git::hardened_git_async();
+    let mut cmd = solid_pod_rs_git::hardened_git_transport_async(allow.unwrap_or(""));
     cmd.arg(explicit)
         .args(args)
         .current_dir(cwd)
@@ -300,10 +307,10 @@ fn git_command(git_dir: &Path, cwd: &Path, args: &[&str]) -> tokio::process::Com
 /// git could not be run to completion (it could not start, it timed out, the
 /// cap killed it).
 ///
-/// Every spawn goes through [`solid_pod_rs_git::hardened_git_async`] (no
-/// hooks, no ambient config, no prompts) with an argv, in its own process
-/// group, with `HOME` and `XDG_CONFIG_HOME` removed. `allow`, when set,
-/// becomes `GIT_ALLOW_PROTOCOL`.
+/// Every spawn goes through [`git_command`] (the shared hardened launcher)
+/// with an argv, in its own process group, with `HOME` and `XDG_CONFIG_HOME`
+/// removed. `allow`, when set, is the `GIT_ALLOW_PROTOCOL` list; `None`
+/// allows no transport.
 pub(crate) async fn run_output(
     git_dir: &Path,
     watch: &Path,
@@ -328,12 +335,9 @@ async fn run_output_env(
     poll: SizePoll,
     env: &[(&str, &str)],
 ) -> Result<std::process::Output, String> {
-    let mut cmd = git_command(git_dir, watch, args);
+    let mut cmd = git_command(git_dir, watch, args, allow);
     for (k, v) in env {
         cmd.env(k, v);
-    }
-    if let Some(a) = allow {
-        cmd.env("GIT_ALLOW_PROTOCOL", a);
     }
     let child = cmd
         .spawn()
@@ -395,7 +399,7 @@ pub(crate) async fn first_line(
     pick: impl Fn(&str) -> bool,
 ) -> Result<Option<String>, String> {
     use tokio::io::AsyncBufReadExt;
-    let mut cmd = git_command(git_dir, git_dir, args);
+    let mut cmd = git_command(git_dir, git_dir, args, None);
     cmd.stderr(std::process::Stdio::null());
     let mut child = cmd
         .spawn()
@@ -1726,6 +1730,12 @@ async fn clear_staging(staging_dir: &Path, name: &str) {
             .strip_prefix(&prefix)
             .is_some_and(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_alphanumeric()));
         if ours {
+            if let Err(err) =
+                solid_pod_rs::security::contained::check_within(staging_dir, &e.path())
+            {
+                tracing::warn!(error = %err, "forge: stale staging store not removed");
+                continue;
+            }
             if let Err(err) = tokio::fs::remove_dir_all(e.path()).await {
                 tracing::warn!(error = %err, "forge: stale staging store not removed");
             }
@@ -1825,7 +1835,7 @@ async fn rebuild(
     let built = match attempt.await {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
-            remove_dir(&staging).await;
+            remove_dir(&p.staging_dir, &staging).await;
             return fail(plugin, p, owner, name, j, &e);
         }
         Err(_) => {
@@ -1837,7 +1847,7 @@ async fn rebuild(
             for pid in left {
                 kill_group(Some(pid)).await;
             }
-            remove_dir(&staging).await;
+            remove_dir(&p.staging_dir, &staging).await;
             return fail(
                 plugin,
                 p,
@@ -1854,12 +1864,12 @@ async fn rebuild(
         || std::fs::symlink_metadata(source.join(crate::PUBLICATION_MARKER))
             .is_ok_and(|m| m.is_file());
     if let Err(e) = seal(&staging, &j.id, marker) {
-        remove_dir(&staging).await;
+        remove_dir(&p.staging_dir, &staging).await;
         return fail(plugin, p, owner, name, j, &e);
     }
     j.state = Stage::Verified;
     if let Err(e) = write_journal(&p.journal, &j) {
-        remove_dir(&staging).await;
+        remove_dir(&p.staging_dir, &staging).await;
         return fail(plugin, p, owner, name, j, &e);
     }
     if let Err(e) = write_report(
@@ -1872,7 +1882,7 @@ async fn rebuild(
         record_bytes,
         kind,
     ) {
-        remove_dir(&staging).await;
+        remove_dir(&p.staging_dir, &staging).await;
         return fail(plugin, p, owner, name, j, &e);
     }
     if !moved {
@@ -1882,7 +1892,7 @@ async fn rebuild(
             .and_then(|()| p.served.parent().map_or(Ok(()), sync_dir));
         if let Err(e) = renamed {
             if is_dir(&p.served) {
-                remove_dir(&staging).await;
+                remove_dir(&p.staging_dir, &staging).await;
                 return fail(
                     plugin,
                     p,
@@ -1954,7 +1964,13 @@ fn seal(staging: &Path, id: &str, marked: bool) -> Result<(), String> {
         .map_err(|e| format!("could not write the publication marker: {e}"))
 }
 
-async fn remove_dir(dir: &Path) {
+/// Remove the staging store `dir`, unless a component from `root` down to it
+/// is a symbolic link or leaves `root`.
+async fn remove_dir(root: &Path, dir: &Path) {
+    if let Err(e) = solid_pod_rs::security::contained::check_within(root, dir) {
+        tracing::warn!(error = %e, "forge: staging store not removed");
+        return;
+    }
     if let Err(e) = tokio::fs::remove_dir_all(dir).await {
         if e.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!(error = %e, "forge: staging store not removed");
@@ -1985,7 +2001,9 @@ fn finish(plugin: &Path, p: &Paths, owner: &str, name: &str) -> Result<(), Strin
             }
         }
     }
-    if let Err(e) = std::fs::remove_dir_all(&p.candidate) {
+    if let Err(e) = solid_pod_rs::security::contained::check_within(plugin, &p.candidate)
+        .and_then(|()| std::fs::remove_dir_all(&p.candidate))
+    {
         if e.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!(owner = %owner, name = %name, error = %e, "forge: candidate not removed after migration");
         }
@@ -2787,7 +2805,7 @@ pub(crate) async fn write_marker(dir: &Path) -> Result<(), String> {
 /// follow a legacy `info/grafts`, so the closures the filter and the
 /// verification compute would not be the store's history.
 fn migration_command(git_dir: &Path, args: &[&str]) -> tokio::process::Command {
-    let mut cmd = git_command(git_dir, git_dir, args);
+    let mut cmd = git_command(git_dir, git_dir, args, None);
     for (k, v) in MIGRATION_ENV {
         cmd.env(k, v);
     }
