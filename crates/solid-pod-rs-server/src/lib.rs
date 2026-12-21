@@ -97,7 +97,8 @@
 //!   (a replay is unauthenticated, so the WAC gate answers 401). Its
 //!   accounting is partitioned per signing key, client address and client
 //!   network: a full partition answers `429` with `Retry-After` to that
-//!   partition only (SP-NIP98-REPLAY-FILL). Sizes and window via the
+//!   partition, and at the guard's global bound every new credential is
+//!   `429` (scope `global`) from everyone (SP-NIP98-REPLAY-FILL). Sizes and window via the
 //!   `SOLID_POD_NIP98_*` variables (`solid_pod_rs::auth::replay_guard`). The
 //!   guard is per-process; multi-replica deployments share no state.
 //! - **Fail-open compile guard** — this binary references
@@ -214,13 +215,15 @@ pub(crate) static NIP98_GUARD: std::sync::LazyLock<Nip98ReplayGuard> =
 /// A NIP-98 credential that verified but was not admitted because its
 /// partition of the replay guard (its signing key, or the client's address or
 /// network) is full, or the guard holds its global bound (scope `global`;
-/// nothing is evicted). Answered `429 Too Many Requests` with `Retry-After`
-/// (SP-NIP98-REPLAY-FILL).
+/// nothing is evicted), or the event is dated before the guard started,
+/// inside its first window (scope `restart`: sign a new event). Answered
+/// `429 Too Many Requests` with `Retry-After` (SP-NIP98-REPLAY-FILL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nip98Throttled {
     /// Which partition was full.
     pub scope: solid_pod_rs::auth::replay_store::ReplayScope,
-    /// Seconds until the partition's oldest id expires.
+    /// Seconds until the partition's oldest id expires (for `restart`: how
+    /// far the event is dated before the start).
     pub retry_after_secs: u64,
 }
 
@@ -1247,11 +1250,15 @@ pub(crate) async fn extract_pubkey_with_body(
 /// (from any key; see ADR-2002, SP-NIP98-REPLAY-FILL).
 ///
 /// F3 replay guard: a re-presented token (same signature-bound event id while
-/// it still verifies) is refused (`Ok(None)`). A token whose signing key,
-/// client address or client network already holds its share of the guard is
-/// `Err(Nip98Throttled)`: that partition only, never every caller
-/// (SP-NIP98-REPLAY-FILL). The guard logs partition-full events and evictions
-/// itself, rate-limited and without full keys or addresses.
+/// it still verifies) is refused (`Ok(None)`), as is an event whose window
+/// ended before the latest time the guard has seen. A token whose signing
+/// key, client address or client network already holds its share of the
+/// guard is `Err(Nip98Throttled)` for that partition; while the guard holds
+/// its global bound every new token is `Err(Nip98Throttled)` with scope
+/// `global`, from every caller; an event dated before the guard started,
+/// inside its first window, is scope `restart` (SP-NIP98-REPLAY-FILL). The
+/// guard never evicts a live id; it logs refusals itself, rate-limited and
+/// without full keys or addresses.
 pub(crate) fn nip98_verify_and_record(
     guard: &Nip98ReplayGuard,
     header: &str,

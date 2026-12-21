@@ -555,6 +555,9 @@ static WARNED_ADDRESS_LOWERED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static WARNED_UNADDRESSED_LOWERED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static WARNED_LEGACY_TTL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WARNED_LEGACY_MAX_SIZE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static WARNED_CEILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Nip98GuardConfig {
@@ -660,14 +663,14 @@ impl Nip98GuardConfig {
                 .filter(|v| *v != T::default())
                 .unwrap_or(default)
         }
-        if std::env::var_os(ENV_LEGACY_TTL_SECS).is_some() {
+        if std::env::var_os(ENV_LEGACY_TTL_SECS).is_some() && warn_once(&WARNED_LEGACY_TTL) {
             tracing::warn!(
                 variable = ENV_LEGACY_TTL_SECS,
                 "ignored: the NIP-98 replay guard keeps each event id until its event leaves the \
                  verification window (SOLID_POD_NIP98_MAX_AGE_SECS / SOLID_POD_NIP98_MAX_FUTURE_SECS)"
             );
         }
-        if std::env::var_os(ENV_LEGACY_MAX_SIZE).is_some() {
+        if std::env::var_os(ENV_LEGACY_MAX_SIZE).is_some() && warn_once(&WARNED_LEGACY_MAX_SIZE) {
             tracing::warn!(
                 variable = ENV_LEGACY_MAX_SIZE,
                 replacement = ENV_MAX_ENTRIES,
