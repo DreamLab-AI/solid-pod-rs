@@ -223,13 +223,15 @@ const PAYMENT_STATE_LOCK_KEY: &str = "state:payments";
 /// so two server processes on one data root cannot overwrite each other's
 /// balance with a stale copy. Busy past the wait is `503`.
 pub(crate) async fn lock_payment_state(storage: &dyn Storage) -> Result<ResourceGuard, LockError> {
-    lock_pair(
-        &PAYMENT_STATE_LOCK,
-        storage,
-        PAYMENT_STATE_LOCK_KEY,
-        CROSS_PROCESS_LOCK_WAIT,
-    )
-    .await
+    lock_payment_state_wait(storage, CROSS_PROCESS_LOCK_WAIT).await
+}
+
+/// [`lock_payment_state`], waiting at most `wait` for another process.
+pub(crate) async fn lock_payment_state_wait(
+    storage: &dyn Storage,
+    wait: std::time::Duration,
+) -> Result<ResourceGuard, LockError> {
+    lock_pair(&PAYMENT_STATE_LOCK, storage, PAYMENT_STATE_LOCK_KEY, wait).await
 }
 
 /// Number of stripes in [`RESOURCE_WRITE_LOCKS`].
@@ -336,7 +338,7 @@ async fn lock_pair(
 
 /// How long a write waits for another process's lock on the same resource
 /// before answering `503` with `Retry-After`.
-const CROSS_PROCESS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const CROSS_PROCESS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Both halves of a resource write lock; released together on drop (the
 /// cross-process lock first, then the in-process mutex).
@@ -406,7 +408,8 @@ const MINT_LOCK_ATTEMPTS: usize = 64;
 /// it first, the lock is released and a fresh name minted. Only one stripe
 /// is held at any moment. Running out of names is `409` (a
 /// [`PodError::Conflict`]); a lock another process holds past the wait is
-/// [`LockError::Busy`], `503`, as on every other write path.
+/// [`LockError::Busy`], `503`, as on every other write path. The wait is one
+/// deadline for the whole mint, however many names are tried.
 pub(crate) async fn mint_and_lock_target(
     storage: &dyn Storage,
     target: &str,
@@ -419,6 +422,10 @@ async fn mint_and_lock_target_wait(
     target: &str,
     wait: std::time::Duration,
 ) -> Result<(String, ResourceGuard), LockError> {
+    // One deadline for the whole mint, not one wait per attempt: otherwise a
+    // name taken under each lock in turn could hold the request for up to
+    // MINT_LOCK_ATTEMPTS times the wait (SP-LEDGER-LOCK-TIMEOUT-403).
+    let deadline = std::time::Instant::now() + wait;
     let mut previous: Option<String> = None;
     for _ in 0..MINT_LOCK_ATTEMPTS {
         let candidate = mint_unique_target(storage, target).await;
@@ -427,7 +434,8 @@ async fn mint_and_lock_target_wait(
         if previous.as_deref() == Some(candidate.as_str()) {
             break;
         }
-        let guard = lock_resource_pod_wait(storage, &candidate, wait).await?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let guard = lock_resource_pod_wait(storage, &candidate, remaining).await?;
         // A failed probe is not evidence the name is free: refuse rather
         // than risk overwriting.
         if !storage.exists(&candidate).await? {
@@ -1495,9 +1503,11 @@ async fn enforce_write_inner(
 /// [`wac::granted_payment_cost`] and, when that cost is non-zero and the
 /// caller is an authenticated principal, debits their Web Ledger exactly
 /// once. A zero cost (no PaymentCondition on the granting rule) is a
-/// no-op. A debit failure (insufficient balance after a concurrent
-/// spend, or ledger I/O error) is surfaced as the same WAC denial the
-/// caller would have received, so the request is never served unpaid.
+/// no-op. A debit the ledger refuses (insufficient balance after a
+/// concurrent spend) is the WAC denial the caller would have received; a
+/// payment-state lock held elsewhere past the wait is `503` and a ledger I/O
+/// failure `500` (SP-LEDGER-LOCK-TIMEOUT-403). The request is never served
+/// unpaid.
 #[allow(clippy::too_many_arguments)]
 async fn charge_granted_payment(
     state: &AppState,
@@ -1516,11 +1526,38 @@ async fn charge_granted_payment(
     // The ledger is keyed by the authenticated principal (`payer`), which is
     // the `did:nostr` agent even when a linked WebID is what the ACL granted.
     if let Some(did) = payer {
-        if debit_ledger(&*state.storage, did, cost).await.is_err() {
-            return Err(acl_denial(acl_doc, payer, path));
+        if let Err(e) = debit_ledger(&*state.storage, did, cost).await {
+            return Err(charge_failure(e, acl_doc, payer, path));
         }
     }
     Ok(())
+}
+
+/// The answer to a payment debit that failed for a request WAC granted.
+///
+/// Only a ledger refusal (the balance no longer covers the cost, after a
+/// concurrent spend) is the caller's WAC denial. A payment-state lock another
+/// process held past the wait is `503` with `Retry-After`, so a client knows
+/// to retry rather than treat its grant as gone; a ledger that cannot be read
+/// or written is `500`. Neither serves the resource unpaid.
+fn charge_failure(
+    err: handlers::pay::ChargeError,
+    acl_doc: Option<&wac::AclDocument>,
+    payer: Option<&str>,
+    path: &str,
+) -> ActixError {
+    use solid_pod_rs::payments::PaymentError;
+    match err {
+        handlers::pay::ChargeError::Lock(e) => {
+            tracing::warn!(path, error = %e, "payment-state lock not obtained for a paid request");
+            e.into()
+        }
+        handlers::pay::ChargeError::Ledger(PaymentError::Store(detail)) => {
+            tracing::error!(path, error = %detail, "payment ledger unavailable for a paid request");
+            actix_web::error::ErrorInternalServerError("payment ledger unavailable")
+        }
+        handlers::pay::ChargeError::Ledger(_) => acl_denial(acl_doc, payer, path),
+    }
 }
 
 /// Evaluate WAC for the principal and each identity linked to it (row 60),
@@ -1755,12 +1792,12 @@ async fn enforce_read_inner(
 /// payment-gated request.
 ///
 /// Uses the same canonical store and transaction lock as `/pay/*`.
-/// A read, debit, or write failure denies the request.
+/// Any failure refuses the request (see [`charge_failure`] for the status).
 async fn debit_ledger(
     storage: &dyn Storage,
     did: &str,
     cost: u64,
-) -> Result<(), solid_pod_rs::payments::PaymentError> {
+) -> Result<(), handlers::pay::ChargeError> {
     handlers::pay::StoragePaymentStore::new(storage)
         .charge_access(did, cost)
         .await
@@ -8038,5 +8075,88 @@ mod lock_tests {
             .await
             .unwrap();
         let _p = lock_payment_state(&*ours).await.unwrap();
+    }
+
+    /// SP-LEDGER-LOCK-TIMEOUT-403: a payment-state lock another process holds
+    /// past the wait is a retryable `503`, not the WAC denial `403`.
+    #[actix_web::test]
+    async fn a_payment_lock_timeout_is_503_with_retry_after_not_a_denial() {
+        use crate::handlers::pay::StoragePaymentStore;
+        let (_d, ours, other) = two_handles().await;
+        let _held = other
+            .lock_exclusive(PAYMENT_STATE_LOCK_KEY, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .expect("the filesystem backend locks");
+        let did = format!("did:nostr:{}", "a".repeat(64));
+        let err = StoragePaymentStore::new(&*ours)
+            .charge_access_wait(&did, 1, Duration::from_millis(100))
+            .await
+            .expect_err("the lock is held elsewhere");
+        let rsp = charge_failure(err, None, Some(&did), "/paid").error_response();
+        assert_eq!(rsp.status().as_u16(), 503);
+        assert!(rsp.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    /// A ledger that cannot be read is a server failure (`500`), not the
+    /// caller's denial; only a ledger refusal is `403`.
+    #[actix_web::test]
+    async fn a_broken_ledger_is_500_and_a_refused_debit_is_still_403() {
+        use solid_pod_rs::payments::PaymentError;
+        let did = format!("did:nostr:{}", "a".repeat(64));
+        let broken = crate::handlers::pay::ChargeError::Ledger(PaymentError::Store(
+            "malformed payment state: /srv/data".into(),
+        ));
+        let rsp = charge_failure(broken, None, Some(&did), "/paid").error_response();
+        assert_eq!(rsp.status().as_u16(), 500);
+        let refused = crate::handlers::pay::ChargeError::Ledger(PaymentError::InsufficientBalance {
+            balance: 0,
+            cost: 1,
+        });
+        let rsp = charge_failure(refused, None, Some(&did), "/paid").error_response();
+        assert_eq!(rsp.status().as_u16(), 403);
+    }
+
+    /// A mint whose candidate names are each taken under their lock in turn
+    /// gives up at one overall deadline, not one wait per attempt.
+    #[actix_web::test]
+    async fn minting_a_name_waits_at_most_one_deadline_in_total() {
+        let (_d, ours, other) = two_handles().await;
+        let other = Arc::new(other);
+        let names = ["/note", "/note-1", "/note-2"];
+        let mut held = Vec::new();
+        for n in names {
+            held.push(
+                other
+                    .lock_exclusive(n, Duration::from_secs(1))
+                    .await
+                    .unwrap(),
+            );
+        }
+        // The other process takes each name and releases its lock, one every
+        // 250 ms: without one deadline the mint follows it for 750 ms.
+        let releaser = {
+            let other = other.clone();
+            tokio::spawn(async move {
+                for (n, guard) in names.iter().zip(held) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    other
+                        .put(n, Bytes::from_static(b"x"), "text/plain")
+                        .await
+                        .unwrap();
+                    drop(guard);
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        let minted = mint_and_lock_target_wait(&*ours, "/note", Duration::from_millis(400)).await;
+        let took = started.elapsed();
+        releaser.await.unwrap();
+        assert!(
+            matches!(minted, Err(LockError::Busy(_))),
+            "minted {:?} after {took:?}",
+            minted.as_ref().ok().map(|(n, _)| n)
+        );
+        assert!(took < Duration::from_millis(650), "waited {took:?}");
     }
 }

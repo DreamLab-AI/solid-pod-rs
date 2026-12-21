@@ -144,6 +144,16 @@ struct PaymentIntent {
 // StoragePaymentStore — the PaymentStore impl over Arc<dyn Storage>
 // ---------------------------------------------------------------------------
 
+/// Why a debit for a WAC payment grant did not happen.
+#[derive(Debug)]
+pub(crate) enum ChargeError {
+    /// The payment-state lock was not obtained (another process held it past
+    /// the wait, or the backend failed): the request may be retried.
+    Lock(crate::LockError),
+    /// The ledger refused the debit or could not be read or written.
+    Ledger(PaymentError),
+}
+
 /// [`PaymentStore`] backed by the server's [`Storage`] trait object.
 ///
 /// This is the sole ledger read/write path for the payment handlers. The
@@ -163,13 +173,27 @@ pub struct StoragePaymentStore<'a> {
 
 impl<'a> StoragePaymentStore<'a> {
     /// Atomically charge the canonical ledger for a WAC payment grant.
-    pub(crate) async fn charge_access(&self, did: &str, cost: u64) -> Result<(), PaymentError> {
-        let _transaction = crate::lock_payment_state(self.storage)
+    pub(crate) async fn charge_access(&self, did: &str, cost: u64) -> Result<(), ChargeError> {
+        self.charge_access_wait(did, cost, crate::CROSS_PROCESS_LOCK_WAIT)
             .await
-            .map_err(|e| PaymentError::Store(e.to_string()))?;
-        let mut state = self.read_state().await?;
-        state.ledger.charge(did, cost)?;
-        self.commit_state(&mut state).await
+    }
+
+    /// [`Self::charge_access`], waiting at most `wait` for another process's
+    /// payment-state lock.
+    pub(crate) async fn charge_access_wait(
+        &self,
+        did: &str,
+        cost: u64,
+        wait: std::time::Duration,
+    ) -> Result<(), ChargeError> {
+        let _transaction = crate::lock_payment_state_wait(self.storage, wait)
+            .await
+            .map_err(ChargeError::Lock)?;
+        let mut state = self.read_state().await.map_err(ChargeError::Ledger)?;
+        state.ledger.charge(did, cost).map_err(ChargeError::Ledger)?;
+        self.commit_state(&mut state)
+            .await
+            .map_err(ChargeError::Ledger)
     }
 
     pub fn new(storage: &'a dyn Storage) -> Self {

@@ -52,6 +52,12 @@ API changes, which the pre-release line permits but which a caret requirement su
   default mempool endpoint), and answer 400 otherwise (`deposit network not configured`, `Chain not enabled`). A
   deployment that wants another chain configures it. The stock `solid-pod-rs-server` binary configures no token, so
   its MRC20 deposit route was not reachable; embedders that set `PayConfig` are affected.
+- **Behaviour change: a payment-ledger lock timeout on a paid resource is `503`, not `403`
+  (SP-LEDGER-LOCK-TIMEOUT-403).** When WAC grants a request whose rule carries an `acl:PaymentCondition`, a debit that
+  could not take the payment-state lock (another process held it past the 30 s wait) now answers `503` with
+  `Retry-After: 1`, and a ledger that cannot be read or written answers `500`; only a debit the ledger refuses is still
+  the caller's `403`. Before, all three were `403`, so a client did not retry. Minting a name for `POST` now waits at
+  most one 30 s deadline in total, not up to 30 s for each of its 64 attempts.
 - **Breaking (server library API):** `solid_pod_rs_server::cli::run_account_delete` returns `AccountDeleteOutcome`
   (`removed`, `already_gone`) instead of the one removed `PathBuf`. New: `cli::PodKind`, `cli::record_pod_owner`,
   `cli::recorded_pods`.
