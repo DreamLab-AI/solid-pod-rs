@@ -66,8 +66,17 @@
 //! so its id is kept until then and no longer: about 60 s for a client whose
 //! clock is right, at most `max_future_secs + max_age_secs` (120 s at the
 //! default ±60 s window) for an event dated ahead. Expiry is judged on the
-//! same Unix clock the verifier uses, so an id is never forgotten while its
-//! event still verifies.
+//! same Unix clock the verifier uses, but against the **latest** time the
+//! guard has been given, never a reading that stepped back below it; and an
+//! event whose window ended before that latest time is refused
+//! ([`ReplayError::WindowPassed`](crate::auth::replay_store::ReplayError::WindowPassed)).
+//! So an id is never forgotten while its event can still be admitted,
+//! whatever the clock does: a step forward and back, a step back after an id
+//! expired, or [`Nip98ReplayGuard::purge_expired`](crate::auth::replay_guard::Nip98ReplayGuard::purge_expired)
+//! given a later time. The cost: after the clock steps back by `D` seconds,
+//! events signed at the stepped-back clock are refused for about `D − 60`
+//! seconds (an event signed now is admitted once its window, `created_at +
+//! 60`, reaches the latest time seen). A restart clears it.
 //!
 //! # The global bound: refuse, never evict
 //!
@@ -826,6 +835,7 @@ enum Warning {
     Address,
     Network,
     Global,
+    Clock,
 }
 
 #[derive(Debug, Default)]
@@ -837,7 +847,12 @@ struct State {
     networks: HashMap<Bucket, Partition>,
     seq: u64,
     stats: Nip98GuardStats,
-    last_warning: [Option<Instant>; 4],
+    last_warning: [Option<Instant>; 5],
+    /// The latest Unix time this guard has been given (by an admission or
+    /// [`Nip98ReplayGuard::purge_expired`]). Ids are purged against it, and
+    /// an event whose window ended before it is refused, so a clock that
+    /// steps back cannot bring back an event whose id was forgotten.
+    high_water: u64,
     /// Logged once: a loopback or private peer reached the guard with no
     /// trusted forwarded address.
     warned_unforwarded: bool,
@@ -855,6 +870,22 @@ impl State {
             *slot = Some(now);
         }
         due
+    }
+
+    /// Record the time `now` and return the latest time seen. A reading
+    /// more than a second behind it is a backward clock step, logged at most
+    /// once per [`GUARD_WARNING_INTERVAL`].
+    fn observe(&mut self, now: u64) -> u64 {
+        if now.saturating_add(1) < self.high_water && self.warn_due(Warning::Clock) {
+            tracing::warn!(
+                behind_secs = self.high_water - now,
+                "NIP-98 replay guard: the clock is behind the latest time this guard has seen; \
+                 events whose window ended before that time are refused until the clock \
+                 catches up"
+            );
+        }
+        self.high_water = self.high_water.max(now);
+        self.high_water
     }
 
     fn insert(&mut self, id: String, entry: Entry) {
@@ -1037,8 +1068,16 @@ impl Nip98ReplayGuard {
     /// Drop every id whose event no longer verifies at `now` (Unix seconds);
     /// returns how many. [`Self::admit`] does this itself; call it to release
     /// memory when idle.
+    ///
+    /// `now` must be the verifier's own clock reading, the one passed to
+    /// [`Self::admit`]: the guard remembers the latest time it is given and
+    /// from then on refuses every event whose window ended before it
+    /// ([`ReplayError::WindowPassed`]), so a later time here than the
+    /// verifier's makes honest events fail until the clock catches up.
     pub fn purge_expired(&self, now: u64) -> usize {
-        self.lock().purge(now)
+        let mut s = self.lock();
+        let latest = s.observe(now);
+        s.purge(latest)
     }
 
     /// Record a verified event as used; [`Self::admit_origin`] with
@@ -1134,7 +1173,10 @@ impl Nip98ReplayGuard {
         let mut guard = self.lock();
         // Borrow the fields separately (an entry and the counters together).
         let s = &mut *guard;
-        s.purge(now);
+        // Expiry is judged against the latest time seen, never a reading
+        // that stepped back below it (review r15, finding 6).
+        let latest = s.observe(now);
+        s.purge(latest);
 
         if let ClientOrigin::UnforwardedPeer(peer) = origin {
             if !s.warned_unforwarded {
@@ -1168,6 +1210,15 @@ impl Nip98ReplayGuard {
             return Err(ReplayError::Replayed { ttl: remaining });
         }
 
+        // An event whose window ended before the latest time seen may have
+        // had its id purged already: refuse it rather than admit it again.
+        let valid_until = cfg.window.valid_until(verified.created_at);
+        if valid_until < latest {
+            return Err(ReplayError::WindowPassed {
+                behind: Duration::from_secs(latest - valid_until),
+            });
+        }
+
         let key: Arc<str> = Arc::from(verified.pubkey.as_str());
         let refusal = if let Some(p) = full_partition(s.keys.get(&key), cfg.max_per_key) {
             Some((ReplayScope::Key, p.retry_after(now), Warning::Key))
@@ -1193,7 +1244,7 @@ impl Nip98ReplayGuard {
                 Warning::Key => &mut s.stats.key_refusals,
                 Warning::Address => &mut s.stats.address_refusals,
                 Warning::Network => &mut s.stats.network_refusals,
-                Warning::Global => &mut s.stats.global_refusals,
+                Warning::Global | Warning::Clock => &mut s.stats.global_refusals,
             };
             *counter = counter.saturating_add(1);
             let total = *counter;
@@ -1225,7 +1276,6 @@ impl Nip98ReplayGuard {
             return Err(ReplayError::RateLimited { scope, retry_after });
         }
 
-        let valid_until = cfg.window.valid_until(verified.created_at).max(now);
         s.seq = s.seq.wrapping_add(1);
         let at = (valid_until, s.seq);
         s.insert(

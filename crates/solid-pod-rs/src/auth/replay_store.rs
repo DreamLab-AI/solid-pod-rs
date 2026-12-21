@@ -93,6 +93,21 @@ pub enum ReplayError {
         /// When the partition's oldest live id expires, so a slot frees.
         retry_after: Duration,
     },
+
+    /// The event's verification window ended before the latest time the
+    /// partitioned guard has seen (`crate::auth::replay_guard`): the clock
+    /// it is given stepped back, or `purge_expired` was given a later time.
+    /// An id from such a window may already have been forgotten, so the
+    /// event is refused rather than risk admitting it a second time. Treat
+    /// it as unauthenticated, like an expired event; a newly signed event
+    /// is admitted once its window reaches past that time.
+    #[error(
+        "NIP-98 event's window ended {behind:?} before the latest time the replay guard has seen"
+    )]
+    WindowPassed {
+        /// How far the event's window ended before that time.
+        behind: Duration,
+    },
 }
 
 /// The partition of a partitioned replay guard that refused a credential
