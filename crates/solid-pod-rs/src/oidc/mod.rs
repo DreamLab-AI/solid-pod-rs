@@ -831,6 +831,11 @@ pub fn verify_access_token(
 /// expired token usable for long.
 pub const MAX_CLOCK_LEEWAY_SECS: u64 = 300;
 
+/// Default `exp`/`nbf` leeway in seconds: the DPoP `iat` skew
+/// (`replay::DPOP_DEFAULT_SKEW_SECS` when `dpop-replay-cache` is on), kept
+/// here so the `oidc` feature builds without that module.
+const DEFAULT_CLOCK_LEEWAY_SECS: u64 = 60;
+
 /// Audience every Solid-OIDC access token is expected to carry.
 pub const SOLID_OIDC_AUDIENCE: &str = "solid";
 
@@ -847,8 +852,7 @@ pub struct AccessTokenPolicy {
     /// Clock-skew leeway, in seconds, applied to `exp` and `nbf`
     /// (RFC 7519 §4.1.4 and §4.1.5 allow "a small leeway"). A token is
     /// refused once `now >= exp + leeway` and while `nbf > now + leeway`.
-    /// Defaults to `replay::DPOP_DEFAULT_SKEW_SECS` (60 s; that module needs
-    /// the `dpop-replay-cache` feature), the same tolerance DPoP `iat` gets; `0` restores strict comparison. Values above
+    /// Defaults to 60 s, the DPoP skew (`replay::DPOP_DEFAULT_SKEW_SECS`), the same tolerance DPoP `iat` gets; `0` restores strict comparison. Values above
     /// [`MAX_CLOCK_LEEWAY_SECS`] are clamped, by the setter and again at the
     /// comparison (the field is public).
     pub clock_leeway_secs: u64,
@@ -860,7 +864,7 @@ impl AccessTokenPolicy {
     pub fn new(expected_audience: impl Into<String>) -> Self {
         Self {
             expected_audience: expected_audience.into(),
-            clock_leeway_secs: replay::DPOP_DEFAULT_SKEW_SECS,
+            clock_leeway_secs: DEFAULT_CLOCK_LEEWAY_SECS,
         }
     }
 
@@ -1473,8 +1477,10 @@ mod tests {
         // SP-TOKEN-CLOCK-SKEW: the default leeway equals the DPoP skew.
         assert_eq!(
             AccessTokenPolicy::default().clock_leeway_secs,
-            replay::DPOP_DEFAULT_SKEW_SECS
+            DEFAULT_CLOCK_LEEWAY_SECS
         );
+        #[cfg(feature = "dpop-replay-cache")]
+        assert_eq!(DEFAULT_CLOCK_LEEWAY_SECS, replay::DPOP_DEFAULT_SKEW_SECS);
         let secret = b"test-secret";
         let ks = TokenVerifyKey::Symmetric(secret.to_vec());
         let mut claims = base_claims();
