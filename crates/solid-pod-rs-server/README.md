@@ -365,7 +365,9 @@ Verification is hardened three ways (closeout 0.5.0-alpha.4):
 
   Behind a reverse proxy set `--trust-proxy` and have the proxy write
   `X-Forwarded-For`; if it cannot, name it with `--nip98-proxy-peers`
-  (`JSS_NIP98_PROXY_PEERS`, addresses or prefixes). Set
+  (`JSS_NIP98_PROXY_PEERS`, addresses or prefixes of at least /16 for IPv4
+  and /32 for IPv6; a wider prefix such as `0.0.0.0/0` stops the server at
+  start-up, and the named peers are listed in one start-up warning). Set
   `--nip98-local-clients` (`JSS_NIP98_LOCAL_CLIENTS`) only when clients reach
   the pod from private addresses themselves. The server warns at start-up
   when the configuration suggests a proxy and neither `--trust-proxy` nor

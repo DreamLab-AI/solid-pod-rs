@@ -116,7 +116,10 @@ only on a chain the pod configured.
 > What an operator must do behind a reverse proxy: enable `--trust-proxy` (`JSS_TRUST_PROXY`) and have the proxy
 > write `X-Forwarded-For` with real addresses (as for the WebRTC and notification limits); or, if the proxy cannot,
 > name it with `--nip98-proxy-peers` (`JSS_NIP98_PROXY_PEERS`, comma-separated addresses or prefixes; default empty),
-> which exempts it from the per-address limits explicitly instead of by the private-range rule. Without either,
+> which exempts it from the per-address limits explicitly instead of by the private-range rule. A named prefix must be a
+> host or a small subnet: one shorter than /16 (IPv4) or /32 (IPv6), or an IPv4-mapped prefix mapping to such an
+> IPv4 one (`0.0.0.0/0`, `::/0`, `::ffff:0:0/96`) stops the server at start-up with exit status 2 and a message
+> naming the entry, and the named peers are listed in one start-up warning, so an operator sees what is exempt. Without either,
 > every client arrives from the proxy's address. The server warns at start-up when the configuration suggests a
 > proxy (the public base URL is https on a plain-HTTP listener, or the listener is bound to a loopback, private or
 > 100.64.0.0/10 address) and neither is set, and logs once at runtime when an address partition of a loopback,
@@ -163,7 +166,7 @@ API changes, which the pre-release line permits but which a caret requirement su
   (`AboveCeiling`), `Nip98GuardStats` (`global_refusals`, `restart_refusals`), the `DEFAULT_*` (including
   `DEFAULT_MAX_UNADDRESSED`), `ENV_*` (including `ENV_MAX_UNADDRESSED`, `ENV_REFUSE_BEFORE_START`),
   `MAX_ENTRIES_CEILING`, `MIN_NETWORKS_AT_BOUND` and `GUARD_WARNING_INTERVAL` constants, `ClientOrigin` (how the
-  client address is known), `PeerPolicy` (named proxy peers and the local-peer switch) with `InvalidProxyPeer`,
+  client address is known), `PeerPolicy` (named proxy peers, `proxies()`, and the local-peer switch) with `InvalidProxyPeer` (`NotAnAddress`, `TooBroad`) and `MIN_PROXY_PREFIX_V4` / `MIN_PROXY_PREFIX_V6`,
   `is_local_peer` and `is_shared_address`; the config, stats and `ClientOrigin` are `#[non_exhaustive]`.
   `auth::nip98` gains `Nip98Window`, `MAX_WINDOW_SECS`, `ENV_MAX_AGE_SECS`, `ENV_MAX_FUTURE_SECS` and
   `verify_at_with_window`; `auth::replay_store::ReplayError` gains `RateLimited { scope, retry_after }` and

@@ -213,7 +213,7 @@ pub fn nip98_origin_with(
 /// use solid_pod_rs::auth::replay_guard::{ClientOrigin, PeerPolicy};
 /// use solid_pod_rs_server::scheme::nip98_origin_for;
 ///
-/// let policy = PeerPolicy::default().with_proxy("100.64.0.0/10").unwrap();
+/// let policy = PeerPolicy::default().with_proxy("100.64.0.0/16").unwrap();
 /// let req = TestRequest::get()
 ///     .peer_addr("100.64.1.1:4000".parse().unwrap())
 ///     .to_http_request();

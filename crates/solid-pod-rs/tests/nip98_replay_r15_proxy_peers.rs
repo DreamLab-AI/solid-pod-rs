@@ -51,7 +51,7 @@ fn refusals(origin: ClientOrigin, rate: u64) -> u64 {
 fn r15_f1b_a_proxy_on_100_64_named_in_the_list_is_exempt_and_unnamed_is_one_partition() {
     let proxy: IpAddr = "100.64.1.1".parse().unwrap();
 
-    let named = PeerPolicy::default().with_proxy("100.64.0.0/10").unwrap();
+    let named = PeerPolicy::default().with_proxy("100.64.0.0/16").unwrap();
     assert!(named.names_proxy(proxy));
     assert_eq!(
         named.origin(Some(proxy), None),

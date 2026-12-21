@@ -197,13 +197,16 @@ struct Cli {
     trust_proxy: bool,
 
     /// This server's own reverse proxies, as addresses or prefixes (comma
-    /// separated: `10.0.0.1,100.64.0.0/10`). A request whose socket peer is
+    /// separated: `10.0.0.1,100.64.0.0/16`). A request whose socket peer is
     /// in the list and that carries no forwarding header is counted by the
     /// NIP-98 replay guard per signing key and against its global bound only,
     /// not as one shared client address. Set it when the proxy is on a public
     /// or shared-address-space (100.64.0.0/10: Kubernetes, Tailscale)
-    /// address, which the loopback-and-private rule misses. It does not make
-    /// forwarding headers trusted; that is `--trust-proxy`.
+    /// address, which the loopback-and-private rule misses. Name the proxy's
+    /// own address or subnet: a prefix shorter than /16 (IPv4) or /32 (IPv6)
+    /// stops the server at start-up (exit status 2). The named peers are
+    /// listed in one start-up warning. It does not make forwarding headers
+    /// trusted; that is `--trust-proxy`.
     #[arg(long, env = "JSS_NIP98_PROXY_PEERS", value_delimiter = ',')]
     nip98_proxy_peers: Vec<String>,
 
@@ -444,6 +447,25 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("error: {e}");
         std::process::exit(2);
     }
+    // Named proxy peers, checked before anything is bound: an entry that is
+    // not an address, or a prefix wider than a small subnet (shorter than
+    // /16 for IPv4 or /32 for IPv6, which would exempt ordinary clients from
+    // the per-address limits), stops the server.
+    let mut peers = solid_pod_rs::auth::replay_guard::PeerPolicy::default()
+        .partition_local_peers(cli.nip98_local_clients);
+    for entry in cli
+        .nip98_proxy_peers
+        .iter()
+        .filter(|e| !e.trim().is_empty())
+    {
+        match peers.with_proxy(entry) {
+            Ok(p) => peers = p,
+            Err(e) => {
+                eprintln!("error: --nip98-proxy-peers / JSS_NIP98_PROXY_PEERS: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
 
     if cli.acl_layout_report {
         let StorageBackendConfig::Fs { root } = &cfg.storage else {
@@ -617,23 +639,13 @@ async fn main() -> anyhow::Result<()> {
 
     state.conneg_enabled = cli.conneg || cfg.extras.conneg_enabled == Some(true);
     state.trust_proxy = cli.trust_proxy || cfg.extras.trust_proxy == Some(true);
-    let mut peers = solid_pod_rs::auth::replay_guard::PeerPolicy::default()
-        .partition_local_peers(cli.nip98_local_clients);
-    for entry in cli
-        .nip98_proxy_peers
-        .iter()
-        .filter(|e| !e.trim().is_empty())
-    {
-        match peers.with_proxy(entry) {
-            Ok(p) => peers = p,
-            Err(e) => {
-                eprintln!("error: --nip98-proxy-peers / JSS_NIP98_PROXY_PEERS: {e}");
-                std::process::exit(2);
-            }
-        }
-    }
     if peers.has_proxies() {
-        info!(proxies = ?cli.nip98_proxy_peers, "NIP-98 replay guard: named proxy peers");
+        tracing::warn!(
+            proxies = %peers.proxies().join(","),
+            "NIP-98 replay guard: these named proxy peers are exempt from per-address and \
+             per-network limits (a request from them with no trusted forwarded address counts \
+             only against its signing key and the global bound)"
+        );
     }
     state.nip98_peers = peers;
     if let Some(raw) = cli.public_base_url.as_deref() {

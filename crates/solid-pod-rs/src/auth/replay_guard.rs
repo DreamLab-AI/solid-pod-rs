@@ -344,11 +344,39 @@ impl ClientOrigin {
     }
 }
 
-/// A [`PeerPolicy::with_proxy`] value that is neither an IP address nor an
-/// address prefix (`192.0.2.1`, `100.64.0.0/10`, `fd00::/8`).
+/// The shortest IPv4 prefix [`PeerPolicy::with_proxy`] accepts: /16 (65,536
+/// addresses, 256 of the guard's /24 networks). A trusted proxy is a host or
+/// a small subnet; a wider prefix would exempt ordinary clients from the
+/// per-address and per-network partitions (`0.0.0.0/0` exempts everyone).
+pub const MIN_PROXY_PREFIX_V4: u8 = 16;
+
+/// The shortest IPv6 prefix [`PeerPolicy::with_proxy`] accepts: /32. An
+/// IPv4-mapped prefix (`::ffff:a.b.c.d/n`, `n >= 96`) is judged as the IPv4
+/// prefix it maps to, so `::ffff:0:0/96` (all of IPv4) is refused.
+pub const MIN_PROXY_PREFIX_V6: u8 = 32;
+
+/// A [`PeerPolicy::with_proxy`] value that cannot name a proxy.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("not an IP address or address prefix: {0:?}")]
-pub struct InvalidProxyPeer(pub String);
+#[non_exhaustive]
+pub enum InvalidProxyPeer {
+    /// Neither an IP address nor an address prefix (`192.0.2.1`,
+    /// `100.64.0.0/16`, `fd00:1::/64`).
+    #[error("not an IP address or address prefix: {0:?}")]
+    NotAnAddress(String),
+    /// A prefix wider than a small subnet: shorter than
+    /// [`MIN_PROXY_PREFIX_V4`] for IPv4 (or an IPv4-mapped IPv6 prefix that
+    /// maps to one), or than [`MIN_PROXY_PREFIX_V6`] for IPv6.
+    #[error(
+        "{entry:?} covers too wide a range to name as a proxy: a proxy is a host or a small \
+         subnet, so the prefix must be /{min_prefix} or longer"
+    )]
+    TooBroad {
+        /// The entry as given.
+        entry: String,
+        /// The shortest prefix length accepted for its address family.
+        min_prefix: u8,
+    },
+}
 
 /// How a request's socket peer is classified when it brings no usable
 /// forwarded address (see [`ClientOrigin`]).
@@ -359,7 +387,10 @@ pub struct InvalidProxyPeer(pub String);
 ///   the global bound apply, whatever its address. This covers proxies the
 ///   private-range heuristic misses: on shared address space
 ///   (`100.64.0.0/10`, used by Kubernetes pod networks and Tailscale) or on a
-///   public address (a cloud load balancer).
+///   public address (a cloud load balancer). Name the proxy's own address or
+///   subnet, not the whole range: a prefix shorter than /16 (IPv4) or /32
+///   (IPv6) is refused ([`InvalidProxyPeer::TooBroad`]), because it would
+///   exempt ordinary clients from the per-address and per-network limits.
 /// * **The private-range heuristic** (on by default): any other loopback or
 ///   private peer ([`is_local_peer`]) is treated the same way, because it is
 ///   almost always a proxy the server was not told about.
@@ -374,7 +405,7 @@ pub struct InvalidProxyPeer(pub String);
 /// use solid_pod_rs::auth::replay_guard::{ClientOrigin, PeerPolicy};
 ///
 /// let policy = PeerPolicy::default()
-///     .with_proxy("100.64.0.0/10").unwrap()
+///     .with_proxy("100.64.0.0/16").unwrap()
 ///     .partition_local_peers(true);
 /// let k8s = "100.64.3.4".parse().unwrap();
 /// let lan = "10.0.0.5".parse().unwrap();
@@ -388,18 +419,22 @@ pub struct PeerPolicy {
 }
 
 impl PeerPolicy {
-    /// Name one reverse proxy: an address (`10.0.0.1`, `::1`) or a prefix
-    /// (`100.64.0.0/10`). IPv4-mapped IPv6 peers are matched as IPv4.
+    /// Name one reverse proxy: an address (`10.0.0.1`, `::1`) or a prefix of
+    /// at least [`MIN_PROXY_PREFIX_V4`] bits for IPv4 (`100.64.0.0/16`) or
+    /// [`MIN_PROXY_PREFIX_V6`] bits for IPv6. IPv4-mapped IPv6 peers and
+    /// prefixes are matched and judged as IPv4.
     ///
     /// # Errors
     ///
-    /// [`InvalidProxyPeer`] when `entry` is neither.
+    /// [`InvalidProxyPeer::NotAnAddress`] when `entry` is neither an address
+    /// nor a prefix; [`InvalidProxyPeer::TooBroad`] when the prefix is
+    /// shorter than the minimum for its family.
     pub fn with_proxy(mut self, entry: &str) -> Result<Self, InvalidProxyPeer> {
         let entry = entry.trim();
         let net = entry
             .parse::<ipnet::IpNet>()
             .or_else(|_| entry.parse::<IpAddr>().map(ipnet::IpNet::from))
-            .map_err(|_| InvalidProxyPeer(entry.to_string()))?;
+            .map_err(|_| InvalidProxyPeer::NotAnAddress(entry.to_string()))?;
         let net = match net {
             ipnet::IpNet::V6(v6) => match v6.addr().to_ipv4_mapped() {
                 Some(v4) if v6.prefix_len() >= 96 => {
@@ -409,6 +444,16 @@ impl PeerPolicy {
             },
             ipnet::IpNet::V4(_) => net,
         };
+        let min_prefix = match net {
+            ipnet::IpNet::V4(_) => MIN_PROXY_PREFIX_V4,
+            ipnet::IpNet::V6(_) => MIN_PROXY_PREFIX_V6,
+        };
+        if net.prefix_len() < min_prefix {
+            return Err(InvalidProxyPeer::TooBroad {
+                entry: entry.to_string(),
+                min_prefix,
+            });
+        }
         self.proxies.push(net.trunc());
         Ok(self)
     }
@@ -432,6 +477,13 @@ impl PeerPolicy {
     #[must_use]
     pub fn has_proxies(&self) -> bool {
         !self.proxies.is_empty()
+    }
+
+    /// The named proxies, as normalised prefixes (IPv4-mapped entries as
+    /// IPv4), for logging what is exempt.
+    #[must_use]
+    pub fn proxies(&self) -> Vec<String> {
+        self.proxies.iter().map(ToString::to_string).collect()
     }
 
     /// `true` when `peer` is a named proxy.
