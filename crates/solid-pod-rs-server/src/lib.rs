@@ -5569,8 +5569,16 @@ pub(crate) async fn require_pod_owner_with_body(
 #[cfg(feature = "git")]
 fn git_json_err(msg: &str, status: u16) -> HttpResponse {
     HttpResponse::build(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
-        .content_type("application/json")
-        .body(format!(r#"{{"error":"{}"}}"#, msg.replace('"', "\\\"")))
+        .json(serde_json::json!({ "error": msg }))
+}
+
+/// The answer to a failed git control-panel operation: the error class's
+/// fixed message and status, with the detail (backend stderr, absolute
+/// repository paths) in the log only (SP-GIT-03).
+#[cfg(feature = "git")]
+fn git_op_err(e: &solid_pod_rs_git::GitError) -> HttpResponse {
+    tracing::warn!(error = %e, "git control-panel operation failed");
+    git_json_err(e.public_message(), e.status_code())
 }
 
 // Request body types for git control panel endpoints.
@@ -5614,7 +5622,7 @@ async fn handle_git_status(
         Ok(s) => HttpResponse::Ok()
             .content_type("application/json")
             .body(serde_json::to_string(&s).unwrap_or_default()),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5640,7 +5648,7 @@ async fn handle_git_log(
         Ok(entries) => HttpResponse::Ok()
             .content_type("application/json")
             .body(serde_json::to_string(&entries).unwrap_or_default()),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5665,7 +5673,7 @@ async fn handle_git_diff(
         .unwrap_or(false);
     match solid_pod_rs_git::api::git_diff(&repo, file_path, staged).await {
         Ok(diff) => HttpResponse::Ok().content_type("text/plain").body(diff),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5693,7 +5701,7 @@ async fn handle_git_stage(
         Ok(()) => HttpResponse::Ok()
             .content_type("application/json")
             .body(r#"{"ok":true}"#),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5721,7 +5729,7 @@ async fn handle_git_unstage(
         Ok(()) => HttpResponse::Ok()
             .content_type("application/json")
             .body(r#"{"ok":true}"#),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5753,7 +5761,7 @@ async fn handle_git_commit(
         Ok(result) => HttpResponse::Ok()
             .content_type("application/json")
             .body(serde_json::to_string(&result).unwrap_or_default()),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5774,7 +5782,7 @@ async fn handle_git_branches(
         Ok(info) => HttpResponse::Ok()
             .content_type("application/json")
             .body(serde_json::to_string(&info).unwrap_or_default()),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5800,7 +5808,7 @@ async fn handle_git_create_branch(
         Ok(()) => HttpResponse::Ok()
             .content_type("application/json")
             .body(r#"{"ok":true}"#),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 
@@ -5827,7 +5835,7 @@ async fn handle_git_discard(
         Ok(()) => HttpResponse::Ok()
             .content_type("application/json")
             .body(r#"{"ok":true}"#),
-        Err(e) => git_json_err(&e.to_string(), e.status_code()),
+        Err(e) => git_op_err(&e),
     }
 }
 

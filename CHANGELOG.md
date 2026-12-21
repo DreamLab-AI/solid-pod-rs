@@ -159,6 +159,19 @@ API changes, which the pre-release line permits but which a caret requirement su
   was accepted. The documented fallback from an absent `webid` claim to a URL-shaped `sub` is unchanged, and held to
   the same test.
 
+- **Behaviour change: git errors no longer show the backend's stderr or server paths (SP-GIT-03, SP-GIT-04,
+  SP-GIT-05).** The smart-HTTP git route and the owner's control-panel routes (`/pods/<pk>/_git/*`) answered
+  `{"error": <the error's text>}`, which carried `git-http-backend` stderr and absolute data-root paths; they now
+  answer a fixed message per error class (`GitError::public_message`, new) with the same status, and log the detail.
+  Their JSON is built by `serde_json` (`GitResponse::error` and the control-panel helper interpolated the message
+  unescaped, so a quote, backslash or newline made it invalid). `GitRequest::is_write` and `is_read` classify by the
+  trailing path segments and the decoded `service` value instead of substrings, so a repository named like a service
+  (`git-receive-pack-notes`) is no longer a push, and only the receive-pack advertisement and push may create a
+  missing repository: a read never does. New dependency of `solid-pod-rs-git`: `form_urlencoded`.
+- The forge token key (`.forge-token-key`) is written to a private temporary file and published with a no-clobber
+  hard link, so concurrent starts agree on one key and no reader sees a partly written one
+  (SP-FORGE-TOKEN-KEY-RACE). It now needs a filesystem with hard links.
+
 ### Changed
 
 - **Behaviour change: `/.well-known/solid` from the server names no `solid_oidc_issuer` (SP-WELLKNOWN-OIDC-ISSUER).**
