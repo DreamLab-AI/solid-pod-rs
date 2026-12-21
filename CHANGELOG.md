@@ -135,6 +135,13 @@ API changes, which the pre-release line permits but which a caret requirement su
 - The 5xx logger (`ErrorLoggingMiddleware`) is now the outermost middleware, as its comment always said (AW1-07). It
   had been wrapped first, which in actix makes it the innermost; no response changes.
 
+- **Behaviour change: a JSON-LD ACL that names the relative-reference placeholder in any spelling is refused
+  (SP-JSONLD-ACL-PLACEHOLDER-BYTEMATCH).** The refusal of `acl-base.invalid` was a raw byte match, so a JSON escape
+  (`acl-base\u002einvalid`) or upper case got past it, and the escaped form was then read as a relative reference: a
+  rule on `https://acl-base\u002einvalid/private/` governed this pod's `/private/`. Relative references now resolve
+  against an authority drawn afresh for each parse, and any expanded IRI that still contains the placeholder host is
+  refused, as the literal spelling already was. Only the document's own author could write such a rule.
+
 ### Changed
 
 - **Behaviour change: `/.well-known/solid` from the server names no `solid_oidc_issuer` (SP-WELLKNOWN-OIDC-ISSUER).**
