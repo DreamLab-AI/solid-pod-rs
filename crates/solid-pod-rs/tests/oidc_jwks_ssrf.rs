@@ -319,3 +319,36 @@ async fn oidc_jwks_refuses_oversized_body() {
         .expect_err("oversized JWKS body must be refused");
     assert!(err.to_string().contains("too large"), "{err}");
 }
+
+/// A JWKS cache miss reuses the cached discovery document and populates it.
+#[tokio::test]
+async fn oidc_jwks_miss_uses_cached_discovery() {
+    let issuer = MockServer::start().await;
+    Mock::given(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(discovery_body(&issuer.uri())))
+        .mount(&issuer)
+        .await;
+    Mock::given(path("/jwks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keys": []})))
+        .mount(&issuer)
+        .await;
+    let policy = Arc::new(SsrfPolicy::new().with_allowlist(vec!["127.0.0.1".into()]));
+    let fetcher = CachedFetcher::new(
+        OidcConfigCache::new(Duration::from_secs(60)),
+        // A zero TTL keeps the JWKS cache cold so every call is a JWKS miss.
+        JwksCache::new(Duration::ZERO),
+        policy,
+        Client::new(),
+    );
+    let url = Url::parse(&issuer.uri()).unwrap();
+    fetcher.jwks(&url).await.unwrap();
+    fetcher.jwks(&url).await.unwrap();
+    let reqs = issuer.received_requests().await.unwrap();
+    let discovery = reqs
+        .iter()
+        .filter(|r| r.url.path() == "/.well-known/openid-configuration")
+        .count();
+    let jwks = reqs.iter().filter(|r| r.url.path() == "/jwks").count();
+    assert_eq!(discovery, 1, "discovery must be fetched once and cached");
+    assert_eq!(jwks, 2);
+}

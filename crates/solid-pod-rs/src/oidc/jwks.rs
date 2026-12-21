@@ -336,6 +336,16 @@ pub async fn fetch_jwks(
     client: &Client,
 ) -> Result<JwkSet, PodError> {
     let doc = fetch_oidc_config(issuer, ssrf, client).await?;
+    fetch_jwks_for_doc(issuer, &doc, ssrf, client).await
+}
+
+/// Fetch the JWKS named by an already validated discovery document.
+async fn fetch_jwks_for_doc(
+    issuer: &Url,
+    doc: &OidcDiscoveryDoc,
+    ssrf: &SsrfPolicy,
+    client: &Client,
+) -> Result<JwkSet, PodError> {
     let jwks_url = Url::parse(&doc.jwks_uri)
         .map_err(|e| PodError::Nip98(format!("malformed jwks_uri '{}': {e}", doc.jwks_uri)))?;
 
@@ -441,7 +451,9 @@ impl CachedFetcher {
         if let Some(cached) = self.jwks_cache.get(&key) {
             return Ok(cached);
         }
-        let set = fetch_jwks(issuer, &self.ssrf, &self.client).await?;
+        // Reuse (and populate) the discovery cache rather than refetching.
+        let doc = self.config(issuer).await?;
+        let set = fetch_jwks_for_doc(issuer, &doc, &self.ssrf, &self.client).await?;
         self.jwks_cache.put(key, set.clone());
         Ok(set)
     }
