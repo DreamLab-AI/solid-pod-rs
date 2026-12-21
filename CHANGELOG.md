@@ -107,6 +107,14 @@ API changes, which the pre-release line permits but which a caret requirement su
   Brought in from `2865c54`, `9e42a12`, `29b78a7` and `55328d2` (branch `parity3/2026-11-21`). **Breaking (server
   library API):** `AppState` gains the public field `serve_active_content`, so a struct literal must name it.
 
+- **Behaviour change: behind `--trust-proxy`, the per-client address is the last `X-Forwarded-For` entry
+  (SP-WEBRTC-FORWARDED-TRUST).** `scheme::client_ip_with` read the first entry (actix-web's `realip_remote_addr`,
+  which also prefers `Forwarded`), so behind a proxy that appends to `X-Forwarded-For` a client chose the address its
+  WebRTC socket budget was counted under. It now takes the entry the proxy itself wrote: the last `X-Forwarded-For`
+  entry over every line of the header, or with no `X-Forwarded-For` the last `for=` of `Forwarded`; an unusable value
+  is the socket peer. Proxies that append (nginx `$proxy_add_x_forwarded_for`) and that overwrite both work; one that
+  sets only `Forwarded` must drop a client-sent `X-Forwarded-For`.
+
 ### Changed
 
 - **Behaviour change: `/.well-known/solid` from the server names no `solid_oidc_issuer` (SP-WELLKNOWN-OIDC-ISSUER).**

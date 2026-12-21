@@ -99,19 +99,30 @@ fn parse_forwarded_ip(raw: &str) -> Option<std::net::IpAddr> {
     raw.parse::<std::net::IpAddr>()
         .ok()
         .or_else(|| raw.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()))
+        .or_else(|| {
+            // `Forwarded` writes a bare IPv6 address in brackets (RFC 7239).
+            raw.strip_prefix('[')
+                .and_then(|r| r.strip_suffix(']'))
+                .and_then(|r| r.parse::<std::net::Ipv6Addr>().ok())
+                .map(std::net::IpAddr::V6)
+        })
 }
 
 /// The address of the client that made the request.
 ///
 /// With `trust_proxy` off this is the socket peer, and every forwarding header
-/// is ignored. With it on, the address the proxy forwarded (the first
-/// `Forwarded: for=` or `X-Forwarded-For` entry, as actix-web's
-/// [`ConnectionInfo::realip_remote_addr`](actix_web::dev::ConnectionInfo::realip_remote_addr)
-/// reads it) is used, so clients behind one reverse proxy are told apart. A
+/// is ignored. With it on, it is the address the trusted proxy itself recorded:
+/// the **last** `X-Forwarded-For` entry (over every line of that header), or,
+/// when there is no `X-Forwarded-For` at all, the last `for=` of `Forwarded`.
+/// The last entry is the one the proxy nearest this server wrote, so a client
+/// that sends its own `X-Forwarded-For` through a proxy that appends to it
+/// cannot choose the address it is counted under (SP-WEBRTC-FORWARDED-TRUST);
+/// a proxy that overwrites the header leaves one entry, which is the same. A
 /// forwarded value that is not an IP address falls back to the socket peer,
-/// never to "no address", so a malformed header cannot dodge a per-address
-/// limit. Like [`effective_scheme_with`], this is only sound behind a proxy
-/// that overwrites the forwarding headers it receives.
+/// never to "no address" and never to the other header, so a malformed or
+/// client-supplied value cannot dodge a per-address limit. The proxy must set
+/// `X-Forwarded-For` (append or overwrite), or, if it sets only `Forwarded`,
+/// must drop any `X-Forwarded-For` the client sent.
 ///
 /// ```
 /// use actix_web::test::TestRequest;
@@ -119,7 +130,7 @@ fn parse_forwarded_ip(raw: &str) -> Option<std::net::IpAddr> {
 ///
 /// let req = TestRequest::get()
 ///     .peer_addr("10.0.0.1:4000".parse().unwrap())
-///     .insert_header(("x-forwarded-for", "203.0.113.7"))
+///     .insert_header(("x-forwarded-for", "198.51.100.9, 203.0.113.7"))
 ///     .to_http_request();
 /// assert_eq!(client_ip_with(&req, true), Some("203.0.113.7".parse().unwrap()));
 /// assert_eq!(client_ip_with(&req, false), Some("10.0.0.1".parse().unwrap()));
@@ -129,10 +140,31 @@ pub fn client_ip_with(req: &HttpRequest, trust_proxy: bool) -> Option<std::net::
     if !trust_proxy {
         return peer;
     }
-    let info = req.connection_info();
-    info.realip_remote_addr()
-        .and_then(parse_forwarded_ip)
-        .or(peer)
+    nearest_forwarded_ip(req).or(peer)
+}
+
+/// The address the nearest proxy recorded (see [`client_ip_with`]), or `None`
+/// when no forwarding header is present or its last entry is not an address.
+fn nearest_forwarded_ip(req: &HttpRequest) -> Option<std::net::IpAddr> {
+    let last_entry = |name: &str| {
+        req.headers()
+            .get_all(name)
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .last()
+            .map(str::to_owned)
+    };
+    if let Some(xff) = last_entry("x-forwarded-for") {
+        return parse_forwarded_ip(&xff);
+    }
+    let element = last_entry("forwarded")?;
+    let node = element.split(';').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("for")
+            .then(|| value.trim().trim_matches('"').to_string())
+    })?;
+    parse_forwarded_ip(&node)
 }
 
 /// Reduce a configured public base URL to its origin (`scheme://authority`,
@@ -437,5 +469,59 @@ mod tests {
             .insert_header(("cf-visitor", big))
             .to_http_request();
         assert_eq!(effective_scheme_with(&r, true), "http");
+    }
+
+    fn from_peer(headers: &[(&'static str, &'static str)]) -> HttpRequest {
+        let mut r = TestRequest::get()
+            .uri("/x")
+            .peer_addr("10.0.0.1:4000".parse().unwrap());
+        for h in headers {
+            r = r.append_header(*h);
+        }
+        r.to_http_request()
+    }
+
+    fn ip(s: &str) -> Option<std::net::IpAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    /// SP-WEBRTC-FORWARDED-TRUST: behind a proxy that appends, the client's
+    /// own entry comes first and the proxy's last; only the last counts.
+    #[test]
+    fn the_last_forwarded_entry_is_the_one_counted() {
+        let r = from_peer(&[("x-forwarded-for", "192.0.2.66, 203.0.113.7")]);
+        assert_eq!(client_ip_with(&r, true), ip("203.0.113.7"));
+        // Over several header lines, the last line's last entry.
+        let r = from_peer(&[
+            ("x-forwarded-for", "192.0.2.66"),
+            ("x-forwarded-for", "198.51.100.1, 203.0.113.8"),
+        ]);
+        assert_eq!(client_ip_with(&r, true), ip("203.0.113.8"));
+        let r = from_peer(&[(
+            "forwarded",
+            "for=192.0.2.66, for=\"[2001:db8::7]:4711\";proto=https",
+        )]);
+        assert_eq!(client_ip_with(&r, true), ip("2001:db8::7"));
+        let r = from_peer(&[("forwarded", "for=192.0.2.66;by=x, for=203.0.113.9")]);
+        assert_eq!(client_ip_with(&r, true), ip("203.0.113.9"));
+    }
+
+    /// A client-sent `Forwarded` cannot override the proxy's
+    /// `X-Forwarded-For`, and an unusable last entry is the peer, not an
+    /// earlier (client-chosen) entry.
+    #[test]
+    fn a_client_supplied_header_cannot_pick_the_counted_address() {
+        let r = from_peer(&[
+            ("forwarded", "for=192.0.2.66"),
+            ("x-forwarded-for", "203.0.113.7"),
+        ]);
+        assert_eq!(client_ip_with(&r, true), ip("203.0.113.7"));
+        let r = from_peer(&[
+            ("forwarded", "for=192.0.2.66"),
+            ("x-forwarded-for", "192.0.2.67, unknown"),
+        ]);
+        assert_eq!(client_ip_with(&r, true), ip("10.0.0.1"));
+        let r = from_peer(&[("x-forwarded-for", "192.0.2.66, 203.0.113.7")]);
+        assert_eq!(client_ip_with(&r, false), ip("10.0.0.1"));
     }
 }

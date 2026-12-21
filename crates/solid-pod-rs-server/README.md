@@ -220,11 +220,11 @@ the target receives it with `from` set to your authenticated identity. Bounded:
 128 sockets (8 per client address, set with `--webrtc-max-per-ip` /
 `JSS_WEBRTC_MAX_PER_IP`; the address is the socket peer, or with `--trust-proxy`
 the one the reverse proxy forwarded, so behind nginx or Caddy set `--trust-proxy`
-or every client shares one budget. With it set the proxy must overwrite
-`X-Forwarded-For` with the peer it saw, not append to a client-sent value (nginx
-`proxy_set_header X-Forwarded-For $remote_addr;`, not `$proxy_add_x_forwarded_for`),
-and strip or overwrite `Forwarded`, which is read first; otherwise a client picks its
-own budget and only the 128-socket total holds), 64 KiB frames,
+or every client shares one budget. With it set the counted address is the last
+`X-Forwarded-For` entry, the one the proxy itself wrote, so a proxy that appends
+(nginx `$proxy_add_x_forwarded_for`) or overwrites (`$remote_addr`) both work; a
+proxy that sets only `Forwarded` (whose last `for=` is then read) must drop any
+`X-Forwarded-For` the client sent), 64 KiB frames,
 120 s idle, a 1 h session limit however active, 60 frames of any kind per 10 s, and
 at most 8 queued messages per sender in one recipient's queue. The relay never says
 whether a peer is online: a message to an absent or busy peer gets no reply. No
