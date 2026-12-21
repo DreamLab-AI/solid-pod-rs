@@ -142,6 +142,23 @@ API changes, which the pre-release line permits but which a caret requirement su
   against an authority drawn afresh for each parse, and any expanded IRI that still contains the placeholder host is
   refused, as the literal spelling already was. Only the document's own author could write such a rule.
 
+- **OIDC library hardening (SP-OIDC-PRE-EXPENSIVE-API-ABUSE, SP-OIDC-PRE-OTHER-CACHE-EXHAUSTION,
+  SP-OIDC-PRE-OTHER-LOGIC-BUG).** `oidc::jwks::fetch_oidc_config` and `fetch_jwks` refuse a response body over
+  256 KiB (a declared `Content-Length` before reading, the chunked read otherwise). `OidcConfigCache` and `JwksCache`
+  hold at most 1,024 issuers each and drop expired entries on insert (then the oldest). `CachedFetcher::jwks` reuses
+  the cached discovery document on a JWKS miss instead of fetching discovery again. No server route uses these
+  fetchers today; they are library API.
+- **Behaviour change (library): `oidc::verify_webid_issuer_binding` reads the profile as RDF (SP-OIDC-05).** The issuer
+  must be the object of a triple whose subject is exactly the WebID and whose predicate expands to
+  `http://www.w3.org/ns/solid/terms#oidcIssuer`; a compact `solid:oidcIssuer` key under another subject, with no
+  context, or with `solid` bound elsewhere no longer counts. The cards this crate generates still bind. New:
+  `oidc::check_webid_profile_declares_issuer`, `webid::extract_oidc_issuers_for_webid`. Deprecated:
+  `oidc::check_profile_declares_issuer` (it does not bind the subject). The helper still has no caller in the server.
+- **Behaviour change (library): `oidc::extract_webid` requires the WebID to parse as an absolute `http(s)` URL with a
+  host (SP-WEBID-SCHEME-ONLY).** A value that only started with `https://` (`https://`, `http://#me`, one with a space)
+  was accepted. The documented fallback from an absent `webid` claim to a URL-shaped `sub` is unchanged, and held to
+  the same test.
+
 ### Changed
 
 - **Behaviour change: `/.well-known/solid` from the server names no `solid_oidc_issuer` (SP-WELLKNOWN-OIDC-ISSUER).**

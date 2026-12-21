@@ -718,7 +718,8 @@ const SOLID_OIDC_ISSUER_IRI: &str = "http://www.w3.org/ns/solid/terms#oidcIssuer
 /// prefix to the Solid namespace, and an issuer attached to any other subject
 /// is ignored. Relative IRIs resolve against the document URL (the WebID
 /// without its fragment). Returns an empty list when nothing is declared, and
-/// an error when the profile cannot be read as JSON-LD.
+/// an error when the profile cannot be read as JSON or an HTML island. A term
+/// definition the JSON-LD 1.0 processor cannot read is skipped.
 ///
 /// ```
 /// use solid_pod_rs::webid::extract_oidc_issuers_for_webid;
@@ -739,7 +740,12 @@ pub fn extract_oidc_issuers_for_webid(data: &[u8], webid: &str) -> Result<Vec<St
     let body = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
     let mut issuers = Vec::new();
     for item in parser.for_slice(&body) {
-        let q = item.map_err(|e| format!("WebID JSON-LD error: {e}"))?;
+        // The processor runs in JSON-LD 1.0 mode, so a 1.1 term definition
+        // (the card's own context has `"@type": "@json"` for `publicKeyJwk`)
+        // is reported as an error and skipped. Skipping a definition can only
+        // lose triples, never make one match the exact subject and expanded
+        // predicate below, so it is passed over rather than refusing the card.
+        let Ok(q) = item else { continue };
         if q.predicate.as_str() != SOLID_OIDC_ISSUER_IRI {
             continue;
         }

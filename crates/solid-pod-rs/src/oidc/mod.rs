@@ -1760,6 +1760,33 @@ mod tests {
         );
     }
 
+    /// The cards this crate writes itself (the JSON-LD card and the legacy
+    /// HTML card) still bind their issuer under the RDF reading of SP-OIDC-05.
+    #[test]
+    fn the_cards_this_crate_generates_still_bind_their_issuer() {
+        let pk = "a".repeat(64);
+        let base = "https://pod.example";
+        let jsonld = crate::webid::generate_webid_jsonld_string(
+            "alice",
+            Some(&pk),
+            None,
+            base,
+            Some("https://op.example"),
+        );
+        let webid = crate::webid::webid_jsonld_url(base, "alice");
+        check_webid_profile_declares_issuer(jsonld.as_bytes(), &webid, "https://op.example")
+            .expect("JSON-LD card binds");
+        let html = crate::webid::generate_webid_html_with_issuer(
+            &pk,
+            None,
+            base,
+            Some("https://op.example"),
+        );
+        let webid = crate::webid::webid_url(base, &pk);
+        check_webid_profile_declares_issuer(html.as_bytes(), &webid, "https://op.example/")
+            .expect("HTML card binds");
+    }
+
     /// SP-WEBID-SCHEME-ONLY: a WebID must parse as an absolute http(s) URL
     /// with a host, not merely start with the scheme.
     #[test]
