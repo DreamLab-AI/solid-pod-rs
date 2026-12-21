@@ -188,23 +188,32 @@ fn now_secs() -> u64 {
 fn load_or_create_token_key(plugin_dir: &Path) -> Result<[u8; 32], ForgeError> {
     use std::io::Write;
     let path = plugin_dir.join(".forge-token-key");
-    // A concurrent creator may win the race; read what it wrote. A file of the
-    // wrong length (a torn write) is removed and created afresh.
-    for _ in 0..4 {
-        if let Ok(bytes) = std::fs::read(&path) {
-            if bytes.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&bytes);
-                return Ok(key);
+    let read_key = |path: &Path| -> Option<[u8; 32]> {
+        let bytes = std::fs::read(path).ok()?;
+        <[u8; 32]>::try_from(bytes.as_slice()).ok()
+    };
+    // The key is written to a private temp file, fsynced, and only then
+    // published under its final name with a no-clobber `hard_link`, so a
+    // reader sees either no file or the whole key, and two creators cannot
+    // both win: the loser reads the winner's key. A wrong-length file can only
+    // be a legacy torn write; it is removed (after a second look, to narrow
+    // the window against a concurrent repair) and creation is retried.
+    for _ in 0..8 {
+        if let Some(key) = read_key(&path) {
+            return Ok(key);
+        }
+        if path.exists() {
+            if read_key(&path).is_none() {
+                let _ = std::fs::remove_file(&path);
             }
-            let _ = std::fs::remove_file(&path);
+            continue;
         }
         let mut key = [0u8; 32];
         key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        // Create with mode 0600 in the same call that creates the file, so
-        // the key is never on disk with a umask-derived mode, and refuse to
-        // overwrite (`create_new`).
+        let tmp = plugin_dir.join(format!(".forge-token-key.{}.tmp", uuid::Uuid::new_v4()));
+        // Mode 0600 in the call that creates the file, so the key is never on
+        // disk with a umask-derived mode.
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -212,12 +221,15 @@ fn load_or_create_token_key(plugin_dir: &Path) -> Result<[u8; 32], ForgeError> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        match opts.open(&path) {
-            Ok(mut f) => {
-                f.write_all(&key)?;
-                f.sync_all()?;
-                return Ok(key);
-            }
+        let written = opts.open(&tmp).and_then(|mut f| {
+            f.write_all(&key)?;
+            f.sync_all()
+        });
+        let linked = written.and_then(|()| std::fs::hard_link(&tmp, &path));
+        let _ = std::fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => return Ok(key),
+            // Another creator published first: read its key on the next pass.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
@@ -1526,6 +1538,36 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use tempfile::TempDir;
+
+    /// Many threads racing to create the key all end up with the same one,
+    /// and the published file is exactly that key (never torn).
+    #[test]
+    fn concurrent_token_key_creation_yields_one_key() {
+        for _ in 0..20 {
+            let td = tempfile::tempdir().unwrap();
+            let dir = td.path().to_path_buf();
+            let barrier = Arc::new(std::sync::Barrier::new(16));
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    let dir = dir.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        load_or_create_token_key(&dir).unwrap()
+                    })
+                })
+                .collect();
+            let keys: Vec<[u8; 32]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(keys.windows(2).all(|w| w[0] == w[1]), "threads saw different keys");
+            assert_eq!(std::fs::read(dir.join(".forge-token-key")).unwrap(), keys[0]);
+            let stray: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n != ".forge-token-key")
+                .collect();
+            assert!(stray.is_empty(), "temp files left behind: {stray:?}");
+        }
+    }
 
     fn req(method: &str, path: &str) -> ForgeRequest {
         ForgeRequest {
