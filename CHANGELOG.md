@@ -46,48 +46,98 @@ only on a chain the pod configured.
 > or IPv6 /64, default 2,048) and its client network (an IPv4 /24 or IPv6 /48, default 8,192), and kept only until
 > the event stops verifying (`created_at` + 60 s: about 60 s for a client with a correct clock, instead of a fixed
 > 122 s). The guard holds at most 65,536 live ids in all; at that bound it **refuses** new ids and never evicts a
-> live one, as the store it replaces did (ADR-2006), so no flood can make an admitted request replayable. What a
-> client sees:
+> live one, as the store it replaces did (ADR-2006), so no flood can make an admitted request replayable. Callers
+> with no address (the library entry points given none) share one partition of 10,000, the old store's size. The
+> design is the coordinating agent's, under the owner's general instruction of 2026-12-21; the owner did not choose
+> it in their own words and may reverse it. What a client sees:
 >
 > - A verified NIP-98 request whose key, address or network already holds its share, or that arrives while the guard
 >   holds its global bound, is answered `429 Too Many Requests` with `Retry-After: <seconds>` and a JSON body
 >   `{"error":"too many NIP-98 requests","reason":"nip98_rate_limited","scope":"key|address|network|global",…}`,
 >   instead of being treated as unauthenticated. A replayed event is still unauthenticated (`401` where the resource
 >   needs authentication).
+> - For one window (60 s) after the server starts, an event dated more than a second before the start is answered
+>   `429` with `Retry-After` and `{"error":"NIP-98 event dated before this server started; sign a new event and
+>   retry","reason":"nip98_event_predates_start","scope":"restart",…}`, so a restart does not grant one more use of
+>   an event captured before it. A client that signs a new event is admitted at once (one whose clock lags by L
+>   seconds waits up to L). Turn it off with `SOLID_POD_NIP98_REPLAY_REFUSE_BEFORE_START=false`.
+> - If the server's clock steps back, events whose window ended before the latest time the guard has seen are
+>   unauthenticated until the clock catches up (about D − 60 s for a step of D s), so a forgotten id can never be
+>   used again.
 > - Nothing else changes for a client below those rates: the window is still ±60 s, every vector of the estate's
 >   NIP-98 conformance corpus passes, and a client that signs one event per request is far from its key's share.
 > - Git: an event signed for method `*` (the stock-client `Basic nostr:` credential) is accepted for up to 32
->   requests of one clone or fetch, inside its window, from the address of its first use; before, it was not checked
->   for replay at all.
+>   requests of one clone or fetch, inside its window, from the origin of its first use (the same IPv4 address or
+>   IPv6 /64; for an unforwarded proxy or private peer, the exact same peer address); before, it was not checked for
+>   replay at all.
 >
-> **Residual risk (not hidden).** Partitioning moves the lockout from everyone to neighbours. At the defaults, with
-> events dated 60 s ahead: anyone sharing a client's exact public address (CGNAT commonly puts tens to hundreds of
-> subscribers on one IPv4 address) can lock that client out at 17 events a second, and can replay that client's git
-> session tokens up to 31 times inside their window; anyone in the same /24 or /48 can lock out the whole network at
-> 68 events a second (four addresses; on a CGNAT pool, campus or office NAT that can be thousands of people; a mobile
-> carrier that numbers /64s out of shared /48s may let one subscriber do it). An attacker holding at least 32
-> addresses in at least 8 networks at their caps (about 542 events a second) can refuse new credentials to everyone
-> while it lasts. `Retry-After` reaches about 121 s while a partition is held full; the remedy is raising the caps.
+> **Who can lock whom out, against the store this replaces.** Lockout cost is the rate of valid signed events
+> (fresh keys, dated 60 s ahead, so each id lives 121 s) at which honest NIP-98 requests start being refused; an
+> attacker who sends its quota at the start of each second refuses about all of them at that rate. The original
+> store held 10,000 ids for 122 s: 82 a second from one source, in every deployment. Figures from the independent
+> reviews r11 and r15 and this release's tests.
+>
+> | Deployment shape | Original store | Now, defaults | Now, with the new settings | Who can cause it now |
+> |---|---|---|---|---|
+> | Directly exposed | 82/s | 542/s, needing ≥ 32 addresses in ≥ 8 networks (IPv4 /24s or IPv6 /48s); 17/s locks out one address, 68/s one network | same | everyone: a multi-network attacker (cheap where IPv6 /48s are free); an address or network: anyone sharing it |
+> | Behind a proxy, `--trust-proxy` on and the proxy writing real addresses | 82/s | as directly exposed | same | as directly exposed |
+> | **Behind a trusted proxy that writes `unknown` or obfuscated `for=` nodes** | 82/s | **17/s: every client is the proxy's one address partition. WORSE than the original** | same until the proxy writes real addresses | any one client |
+> | Behind a loopback or private proxy, no `--trust-proxy` | 82/s | 542/s from one source (honest capacity about 1,074 on-time requests a second) | `--nip98-proxy-peers` naming it: same. `--nip98-local-clients` without naming it: **17/s, worse** | any one client, unauthenticated |
+> | **Behind a proxy on a public or 100.64.0.0/10 address (cloud load balancer, Kubernetes, Tailscale), no `--trust-proxy`** | 82/s | **17/s: one shared address partition. WORSE than the original** | `--nip98-proxy-peers` naming it: 542/s from one source; `--trust-proxy`: as directly exposed | any one client |
+> | Clients on a private network (LAN, VPC, campus), no proxy | 82/s | 542/s from one internal host; no per-address isolation | `--nip98-local-clients`: as directly exposed (17/s one address, 68/s one /24) | any internal host (defaults); neighbours (setting on) |
+> | Library embedder with no client address (`ForgeService::resolve_agent`, `GitAuth::authorise`, both deprecated) | 82/s (forge); git had no replay check and no lockout | 82/s (10,000-id partition); for git that is a new lockout where there was none | the `*_from` forms with the address: as directly exposed | any caller of that entry point |
+>
+> So the sentence "one party can no longer lock every user out" is true only directly exposed or behind a correctly
+> trusted proxy. Behind an unconfigured local proxy, a named proxy, or on a private network at the defaults, one
+> unauthenticated source still can, at about 542 events a second instead of 82; in the two shapes marked WORSE it
+> takes 17 a second until the operator acts.
+>
+> **Residual risks an operator accepts.**
+> - Behind an unconfigured local proxy, a named proxy, or on a private network at the defaults: one unauthenticated
+>   source can refuse every NIP-98 request at about 542 events a second for as long as it keeps sending; there is no
+>   per-address isolation there.
+> - Behind a proxy on a public or 100.64.0.0/10 address without `--trust-proxy` or `--nip98-proxy-peers`, or a
+>   trusted proxy writing unusable forwarded entries: one source does it at 17 a second.
+> - Elsewhere: 32 addresses in 8 networks (cheap with IPv6 where /48s are handed out freely) do it at about 542 a
+>   second. Neighbours on one address, /24 or /48 lock each other out at 17 or 68 a second; anyone sharing a
+>   client's exact address (or /64) can replay that client's git session tokens up to 31 times inside their window.
+>   `Retry-After` reaches about 121 s while a partition is held full.
+> - A restart refuses events dated before it for one window, but an event captured before a restart and dated after
+>   the restart instant (a client clock running ahead) can still be used once more; every replica allows one use of
+>   a captured event within its remaining window (at most 120 s), because replicas share no state.
+> - Replay protection relies on the server's clock: after it steps back, honest events are refused until it catches
+>   up (never the reverse).
+> - Everything depends on the proxy honestly writing the last `X-Forwarded-For` entry when `--trust-proxy` is on.
+> - Memory: at the default bound of 65,536 live ids, about 53 MiB for a fresh-key flood from one source (about 850
+>   bytes per id) and up to about 75 MiB in the worst case (a distinct IPv6 /64 per id, about 1.2 KiB per id), as
+>   the review measured, against about 1.4 MiB for the old store at 10,000. Hash-map capacity is released after a
+>   purge that leaves a map under a quarter full. At the ceiling (1,048,576) the worst case is about 1.2 GiB.
 >
 > What an operator must do behind a reverse proxy: enable `--trust-proxy` (`JSS_TRUST_PROXY`) and have the proxy
-> write `X-Forwarded-For` (as for the WebRTC and notification limits). Without it every client arrives from the
-> proxy's address. The server warns at start-up when the configuration suggests a proxy (the public base URL is
-> https on a plain-HTTP listener, or the listener is bound to a loopback or private address) and `--trust-proxy` is
-> off. A loopback or private peer with no trusted forwarded address is not given the address and network partitions
-> (only the key partitions and the global bound apply, about 1,000 on-time requests a second in all), so an
-> unconfigured proxy is no worse off than with the old store (about 82 a second); the guard logs this once, naming
-> the setting. Settings (environment): `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` (the global bound, default 65,536;
-> raised with a warning to at least 8 × the per-network cap and to the per-address cap),
-> `SOLID_POD_NIP98_REPLAY_MAX_PER_KEY`, `SOLID_POD_NIP98_REPLAY_MAX_PER_ADDRESS`,
-> `SOLID_POD_NIP98_REPLAY_MAX_PER_NETWORK`, `SOLID_POD_NIP98_REPLAY_SESSION_MAX_USES`, and the window,
-> `SOLID_POD_NIP98_MAX_AGE_SECS` and `SOLID_POD_NIP98_MAX_FUTURE_SECS` (each 60 by default and at most 60; the
-> corpus needs the age side at 60). **Retired, ignored with a warning:** `SOLID_POD_NIP98_REPLAY_TTL_SECS` and
-> `SOLID_POD_NIP98_REPLAY_MAX_SIZE` (it sized a store that refused when full; reading it as the new bound would have
-> changed its meaning, so set `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` instead). Logged at `warn`, at most once a minute
-> per kind, with keys cut to 8 hex digits and addresses to their /24 or /48: "partition full" (with the scope and
-> `Retry-After`); counters in `Nip98ReplayGuard::stats` (`global_refusals`; `evictions` is always 0). The network
-> prefix lengths (/24, /48) are fixed in this release. Memory: the guard holds at most 65,536 ids (tens of MB at
-> most), against 10,000 before.
+> write `X-Forwarded-For` with real addresses (as for the WebRTC and notification limits); or, if the proxy cannot,
+> name it with `--nip98-proxy-peers` (`JSS_NIP98_PROXY_PEERS`, comma-separated addresses or prefixes; default empty),
+> which exempts it from the per-address limits explicitly instead of by the private-range rule. Without either,
+> every client arrives from the proxy's address. The server warns at start-up when the configuration suggests a
+> proxy (the public base URL is https on a plain-HTTP listener, or the listener is bound to a loopback, private or
+> 100.64.0.0/10 address) and neither is set, and logs once at runtime when an address partition of a loopback,
+> private or 100.64.0.0/10 address fills. A deployment whose clients connect from a private network themselves sets
+> `--nip98-local-clients` (`JSS_NIP98_LOCAL_CLIENTS`, default off) to give them the normal per-address limits; with
+> it on, a proxy on a private address that is not named is one shared partition again (17 a second). Settings
+> (environment): `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` (the global bound, default 65,536; never raised; above
+> 1,048,576 the server refuses to start), `SOLID_POD_NIP98_REPLAY_MAX_PER_KEY` (1,024),
+> `SOLID_POD_NIP98_REPLAY_MAX_PER_ADDRESS` (2,048; lowered with a warning to at most the per-network cap),
+> `SOLID_POD_NIP98_REPLAY_MAX_PER_NETWORK` (8,192; lowered with a warning to `MAX_ENTRIES / 8`, so raising the caps
+> for a CGNAT pool needs `MAX_ENTRIES` raised too), `SOLID_POD_NIP98_REPLAY_MAX_UNADDRESSED` (10,000; at most
+> `MAX_ENTRIES`), `SOLID_POD_NIP98_REPLAY_SESSION_MAX_USES` (32), `SOLID_POD_NIP98_REPLAY_REFUSE_BEFORE_START`
+> (`true`), and the window, `SOLID_POD_NIP98_MAX_AGE_SECS` and `SOLID_POD_NIP98_MAX_FUTURE_SECS` (each 60 by default
+> and at most 60; the corpus needs the age side at 60). **Retired, ignored with a warning (once per process):**
+> `SOLID_POD_NIP98_REPLAY_TTL_SECS` and `SOLID_POD_NIP98_REPLAY_MAX_SIZE` (it sized a store that refused when full;
+> reading it as the new bound would have changed its meaning, so set `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` instead: a
+> deployment that set `MAX_SIZE=1000` to limit memory now uses up to the default bound's 53 to 75 MiB under attack
+> unless it sets `MAX_ENTRIES=1000`, which also lowers the per-network and per-address caps to 125). Logged at
+> `warn`, at most once a minute per kind, with keys cut to 8 hex digits and addresses to their /24 or /48:
+> "partition full" (with the scope and `Retry-After`); counters in `Nip98ReplayGuard::stats` (`global_refusals`,
+> `restart_refusals`; `evictions` is always 0). The network prefix lengths (/24, /48) are fixed in this release.
 
 Release preparation (not released): every crate of the workspace moves together, so this is `0.5.0-alpha.29` for all
 eight (`solid-pod-rs`, `-git`, `-nostr`, `-idp`, `-didkey`, `-activitypub`, `-forge`, `-server`). It carries breaking
@@ -107,27 +157,40 @@ API changes, which the pre-release line permits but which a caret requirement su
 - `solid-pod-rs`: additions `auth::replay::Nip98ReplayCache::capacity_refusals` and
   `auth::replay::FULL_WARNING_INTERVAL`.
 - NIP-98 replay guard (SP-NIP98-REPLAY-FILL). `solid-pod-rs`: new module `auth::replay_guard` (feature
-  `nip98-replay`) with `Nip98ReplayGuard`, `Nip98GuardConfig`, `Nip98GuardStats`, the `DEFAULT_*`, `ENV_*` and
-  `GUARD_WARNING_INTERVAL` constants, `MIN_NETWORKS_AT_BOUND`, `ClientOrigin` (how the client address is known),
-  `is_local_peer`, `Nip98ReplayGuard::admit_origin` and `admit_session_origin`; `auth::nip98` gains `Nip98Window`, `MAX_WINDOW_SECS`, `ENV_MAX_AGE_SECS`,
-  `ENV_MAX_FUTURE_SECS` and `verify_at_with_window`; `auth::replay_store::ReplayError` gains `RateLimited { scope,
-  retry_after }` (the enum is `#[non_exhaustive]`, so no `match` breaks), with a new `ReplayScope` (`Key`, `Address`,
-  `Network`, `Global`; also re-exported from `auth::replay`). `Nip98ReplayCache` and the `ReplayStore` seam are unchanged and still exported.
+  `nip98-replay`) with `Nip98ReplayGuard` (`new`, `with_start`, `from_env`, `admit`, `admit_origin`,
+  `admit_session`, `admit_session_origin`, `purge_expired`, `stats`), `Nip98GuardConfig` (`from_env`,
+  `try_from_env`; fields include `max_unaddressed` and `refuse_before_start`), `GuardConfigError`
+  (`AboveCeiling`), `Nip98GuardStats` (`global_refusals`, `restart_refusals`), the `DEFAULT_*` (including
+  `DEFAULT_MAX_UNADDRESSED`), `ENV_*` (including `ENV_MAX_UNADDRESSED`, `ENV_REFUSE_BEFORE_START`),
+  `MAX_ENTRIES_CEILING`, `MIN_NETWORKS_AT_BOUND` and `GUARD_WARNING_INTERVAL` constants, `ClientOrigin` (how the
+  client address is known), `PeerPolicy` (named proxy peers and the local-peer switch) with `InvalidProxyPeer`,
+  `is_local_peer` and `is_shared_address`; the config, stats and `ClientOrigin` are `#[non_exhaustive]`.
+  `auth::nip98` gains `Nip98Window`, `MAX_WINDOW_SECS`, `ENV_MAX_AGE_SECS`, `ENV_MAX_FUTURE_SECS` and
+  `verify_at_with_window`; `auth::replay_store::ReplayError` gains `RateLimited { scope, retry_after }` and
+  `WindowPassed { behind }` (the enum is `#[non_exhaustive]`, so no `match` breaks), with a new `ReplayScope`
+  (`Key`, `Address`, `Network`, `Global`, `Restart`; `#[non_exhaustive]`; also re-exported from `auth::replay`).
+  `Nip98ReplayCache` and the `ReplayStore` seam are unchanged and still exported.
   `solid-pod-rs-forge`: additions `auth::resolve_agent_guarded`, `ForgeService::with_nip98_guard`,
-  `ForgeService::nip98_guard` and `ForgeService::resolve_agent_from`; `auth::resolve_agent` (store-based) is
-  deprecated; `ForgeService::resolve_agent` keeps its signature (it now uses the guard; every caller without an
-  address counts as one capped address and network, and a full partition resolves to anonymous).
-  `resolve_agent_guarded` and `resolve_agent_from` take `impl Into<ClientOrigin>` (an `Option<IpAddr>` still works).
-  `solid-pod-rs-git`: depends on `solid-pod-rs` with `nip98-replay`, which also pulls in `lru` and the
-  `tokio-runtime` feature; additions `GitAuthRefusal`, `BasicNostrExtractor::with_replay_guard`, `replay_guard`,
-  `authorise_from` and `authorise_at` (both take `impl Into<ClientOrigin>`); `GitAuth::authorise` keeps its
-  signature and now records each event in a process-wide guard, as the one shared capped unaddressed client (a full
-  partition is `AuthError::Verification`; an embedder that calls it twice for one request is refused the second
-  time). `solid-pod-rs-server` (library): additions `Nip98Throttled` (`ResponseError`, `429`), `scheme::client_ip`,
-  `scheme::nip98_origin`, `scheme::nip98_origin_with` and `scheme::proxy_suspected`.
+  `ForgeService::nip98_guard` and `ForgeService::resolve_agent_from` (both take `impl Into<ClientOrigin>`; an
+  `Option<IpAddr>` still works); `auth::resolve_agent` (store-based) is deprecated; `ForgeService::resolve_agent`
+  keeps its signature but is **deprecated**: it knows no address, so every caller shares one 10,000-id partition
+  (82 future-dated events a second from anyone refuse every such caller, as with the alpha.28 store), and a full
+  partition resolves to anonymous. `solid-pod-rs-git`: depends on `solid-pod-rs` with `nip98-replay`, which also
+  pulls in `lru` and the `tokio-runtime` feature; additions `GitAuthRefusal`, `BasicNostrExtractor::with_replay_guard`,
+  `replay_guard`, `authorise_from` and `authorise_at` (both take `impl Into<ClientOrigin>`); the trait method
+  `GitAuth::authorise` keeps its signature but is **deprecated** (calling it warns; implementing it does not): for
+  `BasicNostrExtractor` it records each event in a process-wide guard as the one shared unaddressed client (10,000
+  ids: a new lockout at 82 a second where alpha.28 had no replay check), a full partition is
+  `AuthError::Verification`, and an embedder that calls it twice for one request is refused the second time.
+  `GitHttpService::handle` still calls it. `solid-pod-rs-server` (library): additions `Nip98Throttled`
+  (`ResponseError`, `429`), `scheme::client_ip`, `scheme::nip98_origin`, `scheme::nip98_origin_with`,
+  `scheme::nip98_origin_for` and `scheme::proxy_suspected`; `AppState` gains the public field `nip98_peers` (a
+  struct literal must name it); binary flags `--nip98-proxy-peers` (`JSS_NIP98_PROXY_PEERS`) and
+  `--nip98-local-clients` (`JSS_NIP98_LOCAL_CLIENTS`).
 - `solid-pod-rs-idp`: additions `MAX_REGISTERED_CLIENTS`, `UNUSED_REGISTRATION_TTL`, `REGISTRATION_IDLE_TTL` and
   `ClientStore::registered_len`; a dynamically registered client now lapses (a behaviour change for an embedder that
-  registers a client and leaves it unused for an hour, or idle for 30 days).
+  registers a client and completes no login with it within an hour, or none for 30 days: only redeeming a code
+  issued to it counts as use).
 - `solid-pod-rs-nostr`: `Relay::store()` is no longer public. `solid-pod-rs-idp`: `DiscoveryDocument` loses
   `introspection_endpoint`, `revocation_endpoint` and `end_session_endpoint`; additions `ClientStore::with_ssrf_policy`,
   `CLIENT_FAILURE_CACHE_TTL`, `MAX_CLIENT_DOCUMENT_BYTES` and `MAX_CLIENT_CACHE_ENTRIES`, and `RegError` derives
@@ -143,38 +206,60 @@ API changes, which the pre-release line permits but which a caret requirement su
   operator-configured mirror clone URL that redirects no longer works.
 - Operators: `account delete` refuses (deleting nothing) when `pods/` or `.server/` under `--root` is a symbolic link.
 - Wire, NIP-98: a verified credential over its key's, address's or network's share, or arriving while the guard
-  holds its global bound, is `429` with `Retry-After` (see the upgrade note); git `*` credentials are now replay-checked. Forge: an announcement to a relay that the SSRF
+  holds its global bound, or dated before the server started within its first minute (scope `restart`), is `429`
+  with `Retry-After` (see the upgrade note); after a backward clock step an event whose window ended before the
+  latest time seen is unauthenticated; git `*` credentials are now replay-checked. Operators: the server refuses to
+  start (exit 2) when `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` is above 1,048,576 or `--nip98-proxy-peers` has an entry
+  that is not an address or prefix. Forge: an announcement to a relay that the SSRF
   check approved by address is sent over a connection pinned to that address.
 
 ### Fixed
 
-- **NIP-98: one party can no longer lock every user out of NIP-98 login from one address or network
-  (SP-NIP98-REPLAY-FILL).** The replay store was one bounded store shared by everyone and refused every new
-  credential when full; about 82 valid signed events a second from fresh keys (unauthenticated, from any address)
-  kept the default store full. On the server, the forge and the git bridge it is replaced by `Nip98ReplayGuard`: one
-  implementation and one shared instance, called at three sites (`nip98_verify_and_record` in the server,
-  `auth::resolve_agent_guarded` in the forge, and `BasicNostrExtractor::authorise_from` in the git bridge, which had
-  no replay check). It is partitioned per signing key, client address and client network, keeps ids only while
-  their event verifies, answers a full partition with `429` + `Retry-After`, and at its global bound refuses new ids
-  and never evicts a live one. A flood from one address or one network refuses only that address or network (and so
-  its other users: see the residual risk in the upgrade note); refusing everyone's new credentials takes at least 32
-  addresses in at least 8 networks at their caps. An intermediate revision of this branch evicted a live id at the
-  global bound; an independent review showed that let a party outside the victim's address make the victim's
-  request replayable (37 addresses when 5 are in the victim's /24; 132 IPv6 /48s against a victim behind a large
-  NAT; one host on the entry points with no address), so it was withdrawn before release: tests
-  `crates/solid-pod-rs/tests/nip98_replay_r11_attacks.rs` and `nip98_replay_proxy_capacity.rs`. The design is the
-  coordinating agent's recommendation under the owner's general instruction of 2026-12-21, which the owner may
-  reverse; ADR-2002 and ADR-2006 carry notes. Tests: `crates/solid-pod-rs/tests/nip98_replay_partitions.rs`
-  (replacing the pinned `nip98_replay_owner_decision_pinned.rs`), `nip98_conformance_corpus.rs` (the forum's
-  17-vector corpus, vendored), and unit tests in each crate.
+- **NIP-98: the replay store is partitioned, and refusing every user's login now costs far more than one source at
+  82 events a second, except in two deployment shapes (SP-NIP98-REPLAY-FILL).** The replay store was one bounded
+  store shared by everyone and refused every new credential when full; about 82 valid signed events a second from
+  fresh keys (unauthenticated, from any address) kept the default store full. On the server, the forge and the git
+  bridge it is replaced by `Nip98ReplayGuard`: one implementation and one shared instance, called at three sites
+  (`nip98_verify_and_record` in the server, `auth::resolve_agent_guarded` in the forge, and
+  `BasicNostrExtractor::authorise_from` in the git bridge, which had no replay check). It is partitioned per signing
+  key, client address and client network, keeps ids only while their event can still be admitted, answers a full
+  partition with `429` + `Retry-After`, and at its global bound refuses new ids and never evicts a live one, so
+  replay protection is never worse than the old store's for anyone not sharing the victim's exact address. What is
+  true of availability depends on the deployment (the table in the upgrade note): directly exposed or behind a
+  correctly trusted proxy, one address or network refuses only itself and refusing everyone takes at least 32
+  addresses in at least 8 networks at about 542 events a second; behind an unconfigured local proxy, a named proxy
+  or on a private network at the defaults, one unauthenticated source can still refuse everyone, at about 542 a
+  second instead of 82; behind a proxy on a public or 100.64.0.0/10 address that is neither trusted nor named, or a
+  trusted proxy writing `unknown`/obfuscated forwarded entries, one source does it at 17 a second, **worse than the
+  old store** until the operator sets `--nip98-proxy-peers` or `--trust-proxy` (or fixes the proxy). An intermediate
+  revision of this branch evicted a live id at the global bound; independent review r11 showed that let a party
+  outside the victim's address make the victim's request replayable (37 addresses when 5 are in the victim's /24;
+  132 IPv6 /48s against a victim behind a large NAT; one host on the entry points with no address), so it was
+  withdrawn before release. Review r15 then found: the global bound could be raised without limit by raising a cap
+  (now never raised; caps are lowered to fit it, with a 1,048,576 ceiling); an unusable trusted forwarded entry
+  dodged the per-address limit (now the peer); internal hosts could reuse each other's git tokens (now bound to the
+  exact peer); proxies on 100.64.0.0/10 or public addresses had no remedy (now `--nip98-proxy-peers`) and private
+  networks no opt-out (now `--nip98-local-clients`); a clock step forward and back, or a step back after expiry,
+  reopened a live id (now judged against the latest time seen); a restart granted one more use (now refused for one
+  window); and the no-address entry points had a 2,048-id partition (now 10,000, deprecated). The design is the
+  coordinating agent's recommendation under the owner's general instruction of 2026-12-21 ("follow your own
+  recommendations and re-engineer around the design toward best utility"); the owner did not choose it in their own
+  words and may reverse it; ADR-2002 and ADR-2006 carry notes. Tests: `crates/solid-pod-rs/tests/nip98_replay_partitions.rs`
+  (replacing the pinned `nip98_replay_owner_decision_pinned.rs`), `nip98_replay_r11_attacks.rs`,
+  `nip98_replay_proxy_capacity.rs`, the `nip98_replay_r15_*.rs` files (memory bound, ceiling, session binding, proxy
+  peers, clock, restart, unaddressed, legacy warning), the server's `r15_f1_proxy_warning.rs` and
+  `r15_f5_forwarded_fallback.rs`, `nip98_conformance_corpus.rs` (the forum's 17-vector corpus, vendored), and unit
+  tests in each crate.
 - **IdP: dynamic client registration is bounded.** `register_client` held every registration for ever; a store now
-  holds at most 4,096, drops a never-used registration after an hour and a used one after 30 days idle, and, when
-  full, drops lapsed ones, then the oldest never-used one, then the least recently used. Boot-time clients
-  (`ClientStore::insert`) are never dropped. Known limit (independent review, 2026-12-21; open): a registration
-  counts as used on any lookup, and `Provider::authorize` looks it up before any login check, so 4,096 pairs of
-  (register, one unauthenticated authorize) displace every dynamic client idle longer than the flood; a displaced
-  client gets `invalid_client` at authorize and must register again. The server binary does not mount the IdP, so
-  this reaches library embedders only.
+  holds at most 4,096, drops a registration that has completed no login after an hour and one idle for 30 days, and,
+  when full, drops lapsed ones, then the oldest never-used one, then the least recently used. A registration counts
+  as used only when an authorization code issued to it is redeemed at the token endpoint (an intermediate revision
+  counted any lookup, and `Provider::authorize` looks the client up before any login check, so 4,096 pairs of
+  register plus one unauthenticated authorize displaced every idle legitimate client; independent reviews r11 and
+  r15). A flood now displaces only its own entries and registrations that have not completed a login yet; a
+  displaced client gets `invalid_client` ("unknown: <id>") at authorize and must register again. Boot-time clients
+  (`ClientStore::insert`) are never dropped. The server binary does not mount the IdP, so this reaches library
+  embedders only. Test: `provider::tests::r15_registration_flood_does_not_displace_a_client_that_logged_in`.
 - **Forge: relay publish is pinned to the approved address.** `publish_to_relay` checked the relay host with the SSRF
   policy and then let the socket resolve the name again (a DNS-rebinding window). It now connects to the address the
   check approved, keeping the host for TLS and `Host`, as the mirror's relay sessions do.

@@ -38,7 +38,7 @@
 //! of registrations, with or without unauthenticated `/authorize` calls,
 //! displaces its own entries and other registrations that have not yet
 //! completed a login, never a client that has. A displaced client gets
-//! `invalid_client` ("unknown: <id>") at `/authorize` and must register
+//! `invalid_client` (`unknown: <id>`) at `/authorize` and must register
 //! again. Clients inserted with [`ClientStore::insert`] (boot-time
 //! configuration) are never dropped.
 

@@ -341,26 +341,47 @@ Verification is hardened three ways (closeout 0.5.0-alpha.4):
 
 - **Single-use replay guard** — every accepted NIP-98 token id is recorded in
   one shared process-local `Nip98ReplayGuard` (the pod routes, the forge and
-  the git bridge use the same one) until the event stops verifying; a
-  re-presented token is treated as unauthenticated, so the WAC gate denies
-  with `401`. The accounting is partitioned per signing key, client address
-  and client network: a verified request whose partition is full, or that
-  arrives while the guard holds its global bound (65,536 live ids), is
-  answered `429` with `Retry-After`. A live id is never evicted, so no flood
-  makes an admitted request replayable. Partitioning has a stated cost:
-  clients sharing one public address, /24 or /48 can lock each other out
-  (17 and 68 future-dated events a second at the defaults). Behind a reverse
-  proxy set `--trust-proxy` and have the proxy write `X-Forwarded-For`; the
-  server warns at start-up when the configuration suggests a proxy without
-  it, and a loopback or private peer with no trusted forwarded address gets
-  only the key partitions and the global bound. Tunable via
-  `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES`, `SOLID_POD_NIP98_REPLAY_MAX_PER_KEY`,
-  `…_MAX_PER_ADDRESS`, `…_MAX_PER_NETWORK`, `…_SESSION_MAX_USES` and the
+  the git bridge use the same one) until its event can no longer be admitted;
+  a re-presented token is treated as unauthenticated, so the WAC gate denies
+  with `401`. A live id is never evicted, so no flood makes an admitted
+  request replayable. The accounting is partitioned per signing key (1,024
+  live ids), client address (2,048) and client network (8,192), with 65,536
+  in all: a verified request whose partition is full, or that arrives while
+  the guard holds its global bound, is answered `429` with `Retry-After`
+  (scope `key`, `address`, `network` or `global`). For one minute after start,
+  an event dated before the start is `429` with scope `restart` (sign a new
+  event), so a restart grants no extra use of a captured one.
+
+  Who can refuse everyone's logins, against the store this replaced (10,000
+  ids for 122 s: 82 future-dated events a second from one source, everywhere):
+
+  | Deployment | Now, defaults | With the new settings |
+  |---|---|---|
+  | Directly exposed, or behind a proxy with `--trust-proxy` and real `X-Forwarded-For` | 542/s, needing ≥ 32 addresses in ≥ 8 networks; neighbours on one address or /24 lock each other out at 17/s or 68/s | same |
+  | Loopback or private proxy, no `--trust-proxy` | 542/s from one source | `--nip98-proxy-peers` naming it: same; `--nip98-local-clients` alone: 17/s (worse) |
+  | **Proxy on a public or 100.64.0.0/10 address, not trusted or named** | **17/s from one source: worse than before** | `--nip98-proxy-peers`: 542/s; `--trust-proxy`: as directly exposed |
+  | **Trusted proxy writing `unknown` or obfuscated forwarded entries** | **17/s from one source: worse than before** | fix the proxy |
+  | Clients on a private network, no proxy | 542/s from one internal host | `--nip98-local-clients`: as directly exposed |
+
+  Behind a reverse proxy set `--trust-proxy` and have the proxy write
+  `X-Forwarded-For`; if it cannot, name it with `--nip98-proxy-peers`
+  (`JSS_NIP98_PROXY_PEERS`, addresses or prefixes). Set
+  `--nip98-local-clients` (`JSS_NIP98_LOCAL_CLIENTS`) only when clients reach
+  the pod from private addresses themselves. The server warns at start-up
+  when the configuration suggests a proxy and neither `--trust-proxy` nor
+  `--nip98-proxy-peers` is set. Tunable via
+  `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` (never raised; above 1,048,576 the
+  server refuses to start; the per-network cap is lowered to an eighth of it
+  and the per-address cap to at most the per-network cap),
+  `SOLID_POD_NIP98_REPLAY_MAX_PER_KEY`, `…_MAX_PER_ADDRESS`,
+  `…_MAX_PER_NETWORK`, `…_MAX_UNADDRESSED` (10,000, library callers with no
+  address), `…_SESSION_MAX_USES`, `…_REFUSE_BEFORE_START` (`true`) and the
   window (`SOLID_POD_NIP98_MAX_AGE_SECS`, `SOLID_POD_NIP98_MAX_FUTURE_SECS`,
   at most 60 each); `SOLID_POD_NIP98_REPLAY_MAX_SIZE` and `…_TTL_SECS` are
-  retired and ignored with a warning. See
-  `solid_pod_rs::auth::replay_guard`. Per-process (multi-replica deployments
-  share no state).
+  retired and ignored with a warning. Memory at the default bound: about 53
+  to 75 MiB under a flood. Per-process: every replica allows one use of a
+  captured event within its window. See `solid_pod_rs::auth::replay_guard`
+  and the CHANGELOG upgrade note for the residual risks.
 - **Fail-open compile guard** — the binary references a `const fn` that exists
   only when BIP-340 Schnorr verification is compiled in, so a build that ever
   dropped signature verification fails to compile rather than silently

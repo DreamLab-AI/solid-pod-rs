@@ -1,12 +1,22 @@
 //! Partitioned NIP-98 replay guard (SP-NIP98-REPLAY-FILL).
 //!
-//! # The rule every change is held to
+//! # The rules every change is held to
 //!
-//! **Replay protection must never be worse than the non-evicting store this
-//! guard replaced** ([`crate::auth::replay::Nip98ReplayCache`], ADR-2006:
-//! "an unexpired entry is never evicted") for any party that does not share
-//! the victim's exact client address. Availability improvements are welcome
-//! only within that. Where the two conflict, replay protection wins.
+//! 1. **Replay protection must never be worse than the non-evicting store
+//!    this guard replaced** ([`crate::auth::replay::Nip98ReplayCache`],
+//!    ADR-2006: "an unexpired entry is never evicted") for any party that does
+//!    not share the victim's exact client address. Availability improvements
+//!    are welcome only within that. Where the two conflict, replay protection
+//!    wins.
+//! 2. **Every statement about what the guard guarantees must be true of the
+//!    code in every deployment shape** tabulated under
+//!    [Availability](#availability-by-deployment-shape), and where a shape is
+//!    worse than the original store this documentation says so, with the
+//!    number.
+//!
+//! The design is the coordinating agent's, under the owner's general
+//! instruction of 2026-12-21; the owner did not choose it in their own words
+//! and may reverse it.
 //!
 //! # What the guard is for
 //!
@@ -15,9 +25,9 @@
 //! [`Nip98Window`](crate::auth::nip98::Nip98Window); it keeps no state, so a
 //! captured `Authorization` header could be presented again until it leaves
 //! the window. The guard remembers each accepted event id until the event can
-//! no longer verify, and refuses a second sighting. For a `GET` of a private
-//! resource a replay would hand the attacker the private body; for a write it
-//! would repeat the write.
+//! no longer be admitted, and refuses a second sighting. For a `GET` of a
+//! private resource a replay would hand the attacker the private body; for a
+//! write it would repeat the write.
 //!
 //! # Partitions
 //!
@@ -29,35 +39,37 @@
 //!
 //! * **per signing key** ([`Nip98GuardConfig::max_per_key`](crate::auth::replay_guard::Nip98GuardConfig::max_per_key)):
 //!   only the holder of a key can add ids under it, and a replay of someone
-//!   else's event is refused before it takes a slot;
+//!   else's event is refused before it takes a slot. Against a flood from
+//!   fresh keys it does nothing;
 //! * **per client address** ([`Nip98GuardConfig::max_per_address`](crate::auth::replay_guard::Nip98GuardConfig::max_per_address):
 //!   an IPv4 address or an IPv6 /64) and **per client network**
 //!   ([`Nip98GuardConfig::max_per_network`](crate::auth::replay_guard::Nip98GuardConfig::max_per_network):
 //!   an IPv4 /24 or an IPv6 /48).
 //!
-//! Where the client address comes from is a [`ClientOrigin`](crate::auth::replay_guard::ClientOrigin):
+//! Where the client address comes from is a [`ClientOrigin`](crate::auth::replay_guard::ClientOrigin),
+//! which a server derives with a [`PeerPolicy`](crate::auth::replay_guard::PeerPolicy):
 //!
 //! * [`ClientOrigin::Address`](crate::auth::replay_guard::ClientOrigin::Address):
 //!   an address the server trusts (the socket peer, or the last forwarded
 //!   entry behind a configured trusted proxy); all three partitions apply.
 //! * [`ClientOrigin::Unknown`](crate::auth::replay_guard::ClientOrigin::Unknown):
 //!   no address at all (library entry points that are given none). Every such
-//!   caller counts as **one address and one network with the normal caps**,
-//!   so a flood from them is refused `429` like any other address.
+//!   caller counts as one address and one network, capped together at
+//!   [`Nip98GuardConfig::max_unaddressed`](crate::auth::replay_guard::Nip98GuardConfig::max_unaddressed)
+//!   (10,000, the original store's capacity).
 //! * [`ClientOrigin::UnforwardedPeer`](crate::auth::replay_guard::ClientOrigin::UnforwardedPeer):
-//!   the socket peer is a loopback or private address and no trusted
-//!   forwarded address is available: almost always a reverse proxy the server
-//!   was not told to trust (`--trust-proxy`). Every client behind it would
-//!   share one address partition (2,048 ids: honest capacity about 34 on-time
-//!   requests a second, and 17 future-dated events a second lock everyone
-//!   out), which is worse than the store this replaced (about 82 a second
-//!   either way). So for such a peer the address and network partitions are
-//!   **not** applied; the key partitions and the global bound still are. The
-//!   guard logs this once, naming the setting.
+//!   the socket peer is a named proxy, or (by default) a loopback or private
+//!   address, and no forwarding header is present: almost always a reverse
+//!   proxy. Every client behind it would otherwise share one 2,048-id address
+//!   partition (17 future-dated events a second lock everyone out). So the
+//!   address and network partitions are **not** applied; the key partitions
+//!   and the global bound are, **so one source behind it can hold the global
+//!   bound alone**, at about 542 future-dated events a second.
 //!
 //! A full partition refuses only requests that fall in it, with
 //! [`ReplayError::RateLimited`](crate::auth::replay_store::ReplayError::RateLimited)
-//! (an HTTP server answers `429` with `Retry-After`).
+//! (an HTTP server answers `429` with `Retry-After`); the global bound refuses
+//! everyone.
 //!
 //! # How long an id is kept
 //!
@@ -81,22 +93,20 @@
 //! # The global bound: refuse, never evict
 //!
 //! [`Nip98GuardConfig::max_entries`](crate::auth::replay_guard::Nip98GuardConfig::max_entries)
-//! bounds memory whatever the number of keys and addresses. When it is
-//! reached the guard drops expired ids; if every id is still live it
-//! **refuses the new id** with `RateLimited { scope: Global, .. }` and evicts
-//! nothing, exactly as ADR-2006 requires of a replay store. A live id is
-//! never forgotten, so no flood of any size, from any number of addresses,
-//! can make an admitted event replayable.
-//!
-//! Who pays: while a multi-network flood holds the bound, **first-time and
-//! idle users** pay in availability (new credentials are refused `429`). That
-//! takes an attacker able to hold at least
-//! `max_entries / max_per_address` addresses (32 at the defaults) in at least
-//! `max_entries / max_per_network` networks (8), each at its cap, at about
-//! 542 future-dated events a second. It never creates a replay.
+//! bounds memory whatever the number of keys and addresses; configuration
+//! never raises it, and above
+//! [`MAX_ENTRIES_CEILING`](crate::auth::replay_guard::MAX_ENTRIES_CEILING) the
+//! server refuses to start. When it is reached the guard drops expired ids;
+//! if every id is still live it **refuses the new id** with
+//! `RateLimited { scope: Global, .. }` and evicts nothing, exactly as ADR-2006
+//! requires of a replay store. A live id is never forgotten, so no flood of
+//! any size, from any number of addresses, can make an admitted event
+//! replayable. Who pays: while a flood holds the bound, **first-time and idle
+//! users** pay in availability (new credentials are refused `429`), and how
+//! many sources that takes depends on the deployment (below).
 //!
 //! An earlier revision evicted a live id at the bound (the one nearest expiry
-//! in the fullest network). The independent review of 2026-12-21 showed that
+//! in the fullest network). Independent review r11 (2026-12-21) showed that
 //! made a victim's live id replayable with 37 addresses when 5 sit inside the
 //! victim's /24, with 132 IPv6 /48s against a victim behind a large NAT, and
 //! by one host on the entry points with no address. With eviction, **people
@@ -106,45 +116,78 @@
 //! fullest by every measure. The tests in `tests/nip98_replay_r11_attacks.rs`
 //! keep those attacks closed.
 //!
+//! # Availability by deployment shape
+//!
+//! Lockout cost: the rate of valid signed events (fresh keys, dated 60 s
+//! ahead, so each id lives 121 s) at which honest NIP-98 requests start being
+//! refused; an attacker sending its quota at the start of each second refuses
+//! about all of them at that rate. The original store held 10,000 ids for
+//! 122 s: **82 a second, one source, in every shape**. Figures at the default
+//! sizes, from reviews r11 and r15 and this crate's tests.
+//!
+//! | Deployment shape | Original | Now, defaults | Now, with the settings | Who can cause it now |
+//! |---|---|---|---|---|
+//! | Directly exposed | 82/s | 542/s, needing ≥ 32 addresses in ≥ 8 networks; 17/s locks out one address, 68/s one /24 or /48 | same | everyone: a multi-network attacker; one address or network: anyone sharing it |
+//! | Proxy with `--trust-proxy`, writing real addresses | 82/s | as directly exposed | same | as directly exposed |
+//! | **Trusted proxy writing `unknown` or obfuscated entries** | 82/s | **17/s, one source: WORSE** (each request is the proxy's address) | same until the proxy writes real addresses | any client |
+//! | Loopback or private proxy, untrusted | 82/s | 542/s, one source (honest capacity about 1,074/s) | named in `--nip98-proxy-peers`: same; `--nip98-local-clients` alone: **17/s, worse** | any client, unauthenticated |
+//! | **Proxy on a public or `100.64.0.0/10` address, untrusted, unnamed** | 82/s | **17/s, one source: WORSE** | named: 542/s, one source; `--trust-proxy`: as directly exposed | any client |
+//! | Clients on a private network, no proxy | 82/s | 542/s, one internal host, no isolation | `--nip98-local-clients`: as directly exposed | any internal host; with the setting, neighbours |
+//! | Library caller with no address (deprecated entry points) | 82/s (git: no check, no lockout) | 82/s (git: a new lockout at 82/s) | the `*_from` forms: as directly exposed | any caller of that entry point |
+//!
+//! So "one party cannot lock every user out" is true only directly exposed or
+//! behind a correctly trusted proxy. Elsewhere at the defaults one source can,
+//! at about 542 a second instead of 82; in the two shapes marked WORSE, at 17
+//! a second, until the operator acts.
+//!
 //! # Residual risks an operator accepts
 //!
-//! The partitions are a trade-off, not a free gain; at the defaults, with
-//! events dated 60 s ahead (each id lives 121 s):
-//!
-//! * anyone sharing a client's exact public address (CGNAT commonly puts tens
-//!   to hundreds of subscribers on one IPv4 address) can lock that client out
-//!   at **17 events a second**, and can replay that client's git session
-//!   tokens up to 31 times inside their window;
-//! * anyone in the same IPv4 /24 or IPv6 /48 (four addresses) can lock out the
-//!   whole network at **68 events a second**; on a CGNAT pool, a campus or an
-//!   office that can be thousands of people; a mobile carrier numbering /64s
-//!   out of shared /48s may let one subscriber do it (depends on the carrier);
-//! * an attacker holding 32 addresses in 8 networks at their caps can refuse
-//!   new credentials to everyone while it lasts (the global bound);
-//! * `Retry-After` reaches about 121 s while a partition is held full; the
-//!   only remedy is raising the caps;
-//! * state is per process: a restart or another replica reopens the replay
-//!   window for at most one window;
-//! * everything depends on the proxy honestly writing the last
+//! * Behind an unconfigured local proxy, a named proxy, or on a private
+//!   network at the defaults, one unauthenticated source can refuse every
+//!   NIP-98 request at about **542 events a second** for as long as it keeps
+//!   sending; there is no per-address isolation there.
+//! * Behind a proxy on a public or `100.64.0.0/10` address that is neither
+//!   trusted nor named, or a trusted proxy writing unusable forwarded entries,
+//!   one source does it at **17 a second**.
+//! * Elsewhere, 32 addresses in 8 networks (cheap where IPv6 /48s are handed
+//!   out freely) do it at about 542 a second; anyone sharing a client's exact
+//!   public address (CGNAT puts tens to hundreds of subscribers on one) locks
+//!   that client out at **17 a second** and can replay its git session tokens
+//!   up to 31 times inside their window; anyone in the same /24 or /48 locks
+//!   out the whole network at **68 a second** (on a mobile carrier numbering
+//!   /64s out of shared /48s, possibly one subscriber). `Retry-After` reaches
+//!   about 121 s while a partition is held full.
+//! * State is per process. For one window after start, events dated more
+//!   than a second before the start are refused
+//!   ([`Nip98GuardConfig::refuse_before_start`](crate::auth::replay_guard::Nip98GuardConfig::refuse_before_start),
+//!   scope `Restart`), so a restart grants no extra use of an event dated
+//!   before it; an event captured before a restart but dated after the
+//!   restart instant (a client clock running ahead) can still be used once
+//!   more, and **every replica allows one use** of a captured event within
+//!   its remaining window (at most 120 s).
+//! * Replay protection relies on the clock it is given: a step back makes
+//!   honest events fail until it catches up, never the reverse.
+//! * Everything depends on the proxy honestly writing the last
 //!   `X-Forwarded-For` entry when `--trust-proxy` is on.
+//! * Memory at the default bound: about 53 MiB for a fresh-key flood (about
+//!   850 bytes per id) to 75 MiB in the worst case (about 1.2 KiB per id),
+//!   against 1.4 MiB for the original store; released after a purge that
+//!   leaves the maps mostly empty. About 1.2 GiB at the ceiling.
 //!
 //! # Git session tokens
 //!
 //! Stock git clients reuse one credential across the requests of a single
 //! clone, fetch or push, so the git bridge signs method `*` and the
 //! repository URL (`MatchPolicy::GitLenient`).
-//! [`Nip98ReplayGuard::admit_session`](crate::auth::replay_guard::Nip98ReplayGuard::admit_session)
+//! [`Nip98ReplayGuard::admit_session_origin`](crate::auth::replay_guard::Nip98ReplayGuard::admit_session_origin)
 //! accepts such an event up to
 //! [`Nip98GuardConfig::session_max_uses`](crate::auth::replay_guard::Nip98GuardConfig::session_max_uses)
-//! times inside its window, and only from the client address of its first
-//! use; a presentation from any other address is a replay. Any event not
+//! times inside its window, and only from the origin of its first use: the
+//! same IPv4 address or IPv6 /64 for an `Address`, the exact same socket peer
+//! for an `UnforwardedPeer`, and only another caller with no address for
+//! `Unknown` (so on that deprecated path any other unaddressed caller can
+//! reuse it). A presentation from any other origin is a replay. Any event not
 //! signed for method `*` is single-use there too.
-//!
-//! # Tier limit
-//!
-//! Like its predecessor the guard is process-local: replicas share nothing,
-//! and a restart forgets every id (the replay window reopens for at most one
-//! window).
 
 #![cfg(feature = "nip98-replay")]
 
