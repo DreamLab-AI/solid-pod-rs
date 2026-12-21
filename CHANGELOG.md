@@ -115,6 +115,12 @@ API changes, which the pre-release line permits but which a caret requirement su
   is the socket peer. Proxies that append (nginx `$proxy_add_x_forwarded_for`) and that overwrite both work; one that
   sets only `Forwarded` must drop a client-sent `X-Forwarded-For`.
 
+- **Behaviour change: notification sockets are counted per client behind `--trust-proxy` (SP-NOTIFY-SOCKET-COST,
+  part).** `/.notifications` admitted sockets by the TCP peer, so behind a reverse proxy the per-peer cap of 16 was 16
+  sockets for every client together. With `--trust-proxy` the cap now counts the address the proxy recorded, as the
+  WebRTC relay does; without it, nothing changes. The per-delivery WAC re-check is unchanged (still one resolver walk
+  per matching socket per event, bounded by the socket and subscription caps).
+
 ### Changed
 
 - **Behaviour change: `/.well-known/solid` from the server names no `solid_oidc_issuer` (SP-WELLKNOWN-OIDC-ISSUER).**
