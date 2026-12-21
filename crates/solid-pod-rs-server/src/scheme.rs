@@ -157,14 +157,18 @@ pub fn client_ip(req: &HttpRequest) -> Option<std::net::IpAddr> {
 /// network partitions (`solid_pod_rs::auth::replay_guard::ClientOrigin`).
 ///
 /// With `trust_proxy` on and a forwarded address present, that address (as
-/// [`client_ip_with`]). Otherwise the socket peer; when the peer is a loopback
-/// or private address (`replay_guard::is_local_peer`) it is an
-/// `UnforwardedPeer`: almost always a reverse proxy the server was not told to
-/// trust, or one that sends no `X-Forwarded-For`. Every client behind it would
-/// otherwise share one 2,048-id address partition (about 34 on-time requests a
-/// second in all, and 17 future-dated events a second would lock everyone
-/// out), so the guard applies only its key partitions and global bound to it:
-/// no worse than the single store it replaced (about 82 a second).
+/// [`client_ip_with`]). With `trust_proxy` on and a forwarding header present
+/// whose nearest entry is not an address (`unknown`, an obfuscated RFC 7239
+/// node, junk, an empty value), the socket peer as an ordinary address, the
+/// fallback [`client_ip_with`] documents, so such a value cannot dodge the
+/// per-address limit. Otherwise (no forwarding header, or `trust_proxy` off)
+/// the socket peer; when the peer is a loopback or private address
+/// (`replay_guard::is_local_peer`) it is an `UnforwardedPeer`: almost always
+/// a reverse proxy the server was not told to trust, or one that sends no
+/// `X-Forwarded-For`. Every client behind it would otherwise share one
+/// 2,048-id address partition (about 34 on-time requests a second in all,
+/// and 17 future-dated events a second would lock everyone out), so the
+/// guard applies only its key partitions and global bound to it.
 ///
 /// ```
 /// use actix_web::test::TestRequest;
@@ -177,18 +181,27 @@ pub fn client_ip(req: &HttpRequest) -> Option<std::net::IpAddr> {
 ///     .to_http_request();
 /// assert_eq!(nip98_origin_with(&req, true), ClientOrigin::Address("203.0.113.7".parse().unwrap()));
 /// assert_eq!(nip98_origin_with(&req, false), ClientOrigin::UnforwardedPeer("127.0.0.1".parse().unwrap()));
+///
+/// let junk = TestRequest::get()
+///     .peer_addr("127.0.0.1:4000".parse().unwrap())
+///     .insert_header(("x-forwarded-for", "unknown"))
+///     .to_http_request();
+/// assert_eq!(nip98_origin_with(&junk, true), ClientOrigin::Address("127.0.0.1".parse().unwrap()));
 /// ```
 pub fn nip98_origin_with(
     req: &HttpRequest,
     trust_proxy: bool,
 ) -> solid_pod_rs::auth::replay_guard::ClientOrigin {
+    use solid_pod_rs::auth::replay_guard::ClientOrigin;
     let peer = req.peer_addr().map(|a| a.ip());
-    let forwarded = if trust_proxy {
-        nearest_forwarded_ip(req)
-    } else {
-        None
-    };
-    solid_pod_rs::auth::replay_guard::ClientOrigin::from_peer(peer, forwarded)
+    if !trust_proxy {
+        return ClientOrigin::from_peer(peer, None);
+    }
+    match nearest_forwarded(req) {
+        Forwarded::Address(client) => ClientOrigin::Address(client),
+        Forwarded::Unusable => ClientOrigin::from(peer),
+        Forwarded::Absent => ClientOrigin::from_peer(peer, None),
+    }
 }
 
 /// [`nip98_origin_with`] using the server's configured trusted-proxy flag.
@@ -247,9 +260,31 @@ pub fn proxy_suspected(
     local.then_some("the listener is bound to a loopback or private address")
 }
 
+/// What the forwarding headers say about the client's address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Forwarded {
+    /// Neither `X-Forwarded-For` nor `Forwarded` is present.
+    Absent,
+    /// A forwarding header is present but its nearest entry is not an
+    /// address (`unknown`, an RFC 7239 obfuscated node, junk, empty).
+    Unusable,
+    /// The address the nearest proxy recorded.
+    Address(std::net::IpAddr),
+}
+
 /// The address the nearest proxy recorded (see [`client_ip_with`]), or `None`
 /// when no forwarding header is present or its last entry is not an address.
 fn nearest_forwarded_ip(req: &HttpRequest) -> Option<std::net::IpAddr> {
+    match nearest_forwarded(req) {
+        Forwarded::Address(ip) => Some(ip),
+        Forwarded::Absent | Forwarded::Unusable => None,
+    }
+}
+
+/// The forwarding headers' nearest entry: the last `X-Forwarded-For` entry
+/// over every line of that header, or, when there is no `X-Forwarded-For`
+/// at all, the last `for=` of `Forwarded`.
+fn nearest_forwarded(req: &HttpRequest) -> Forwarded {
     let last_entry = |name: &str| {
         req.headers()
             .get_all(name)
@@ -258,17 +293,23 @@ fn nearest_forwarded_ip(req: &HttpRequest) -> Option<std::net::IpAddr> {
             .last()
             .map(str::to_owned)
     };
-    if let Some(xff) = last_entry("x-forwarded-for") {
-        return parse_forwarded_ip(&xff);
+    let parsed = |raw: Option<String>| raw.as_deref().and_then(parse_forwarded_ip);
+    if req.headers().contains_key("x-forwarded-for") {
+        return parsed(last_entry("x-forwarded-for"))
+            .map_or(Forwarded::Unusable, Forwarded::Address);
     }
-    let element = last_entry("forwarded")?;
-    let node = element.split(';').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        key.trim()
-            .eq_ignore_ascii_case("for")
-            .then(|| value.trim().trim_matches('"').to_string())
-    })?;
-    parse_forwarded_ip(&node)
+    if !req.headers().contains_key("forwarded") {
+        return Forwarded::Absent;
+    }
+    let node = last_entry("forwarded").and_then(|element| {
+        element.split(';').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            key.trim()
+                .eq_ignore_ascii_case("for")
+                .then(|| value.trim().trim_matches('"').to_string())
+        })
+    });
+    parsed(node).map_or(Forwarded::Unusable, Forwarded::Address)
 }
 
 /// Reduce a configured public base URL to its origin (`scheme://authority`,
