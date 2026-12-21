@@ -1077,6 +1077,10 @@ pub trait WebIdProfileSource: Send + Sync {
 /// [`crate::webid::extract_oidc_issuer`] surfaces is compared; a profile
 /// with no declared issuer is rejected, because otherwise any IdP could
 /// assert any WebID.
+#[deprecated(
+    since = "0.5.0-alpha.29",
+    note = "does not bind the WebID subject or the expanded predicate; use check_webid_profile_declares_issuer"
+)]
 pub fn check_profile_declares_issuer(profile: &[u8], iss: &str) -> Result<(), PodError> {
     let declared = crate::webid::extract_oidc_issuer(profile)
         .map_err(|e| PodError::Nip98(format!("WebID profile unreadable: {e}")))?
@@ -1090,8 +1094,40 @@ pub fn check_profile_declares_issuer(profile: &[u8], iss: &str) -> Result<(), Po
     }
 }
 
-/// Fetch the profile for `verified.webid` through `source` and require it
-/// to declare `verified.iss` as its OIDC issuer. Call after
+/// Check that the profile document `profile` of `webid` declares `iss` as
+/// one of that WebID's `solid:oidcIssuer` values (trailing slashes ignored).
+///
+/// The profile is read as RDF ([`crate::webid::extract_oidc_issuers_for_webid`]):
+/// only triples whose subject is exactly `webid` and whose predicate is the
+/// expanded `http://www.w3.org/ns/solid/terms#oidcIssuer` count, so a compact
+/// key under an unrelated subject or a rebound prefix is refused. A profile
+/// with no declared issuer is rejected, because otherwise any IdP could
+/// assert any WebID.
+pub fn check_webid_profile_declares_issuer(
+    profile: &[u8],
+    webid: &str,
+    iss: &str,
+) -> Result<(), PodError> {
+    let declared = crate::webid::extract_oidc_issuers_for_webid(profile, webid)
+        .map_err(|e| PodError::Nip98(format!("WebID profile unreadable: {e}")))?;
+    if declared.is_empty() {
+        return Err(PodError::Nip98(
+            "WebID profile declares no solid:oidcIssuer for the WebID".into(),
+        ));
+    }
+    let want = iss.trim_end_matches('/');
+    if declared.iter().any(|d| d.trim_end_matches('/') == want) {
+        Ok(())
+    } else {
+        Err(PodError::Nip98(format!(
+            "token issuer '{iss}' is not the WebID's declared solid:oidcIssuer"
+        )))
+    }
+}
+
+/// Fetch the profile for `verified.webid` through `source` and require that
+/// WebID to declare `verified.iss` as its OIDC issuer (see
+/// [`check_webid_profile_declares_issuer`]). Call after
 /// [`verify_access_token`] / [`verify_access_token_with_policy`]; without
 /// this a compromised or unrelated IdP can mint tokens for any WebID.
 pub async fn verify_webid_issuer_binding(
@@ -1099,7 +1135,7 @@ pub async fn verify_webid_issuer_binding(
     verified: &AccessTokenVerified,
 ) -> Result<(), PodError> {
     let profile = source.fetch_profile(&verified.webid).await?;
-    check_profile_declares_issuer(&profile, &verified.iss)
+    check_webid_profile_declares_issuer(&profile, &verified.webid, &verified.iss)
 }
 
 /// Backwards-compat shim — delegates to [`verify_access_token`] with
@@ -1606,6 +1642,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn issuer_binding_requires_declared_issuer() {
         let profile = html_profile(r#"{"solid:oidcIssuer":{"@id":"https://op/"}}"#);
         let profile = profile.as_slice();
@@ -1634,12 +1671,86 @@ mod tests {
             scope: None,
             exp: 0,
         };
-        let good = Fixed(html_profile(r#"{"solid:oidcIssuer":{"@id":"https://op"}}"#));
-        let bad = Fixed(html_profile(
-            r#"{"solid:oidcIssuer":{"@id":"https://other"}}"#,
-        ));
+        let card = |iss: &str| {
+            html_profile(&format!(
+                r#"{{{SOLID_NS_CTX},"@id":"https://me.example/profile#me","solid:oidcIssuer":{{"@id":"{iss}"}}}}"#
+            ))
+        };
+        let good = Fixed(card("https://op"));
+        let bad = Fixed(card("https://other"));
         assert!(verify_webid_issuer_binding(&good, &v).await.is_ok());
         assert!(verify_webid_issuer_binding(&bad, &v).await.is_err());
+    }
+
+    struct FixedProfile(Vec<u8>);
+    #[async_trait::async_trait]
+    impl WebIdProfileSource for FixedProfile {
+        async fn fetch_profile(&self, _w: &str) -> Result<Vec<u8>, PodError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn verified_for(webid: &str) -> AccessTokenVerified {
+        AccessTokenVerified {
+            webid: webid.into(),
+            client_id: None,
+            iss: "https://op".into(),
+            jkt: "t".into(),
+            scope: None,
+            exp: 0,
+        }
+    }
+
+    const SOLID_NS_CTX: &str = r#""@context":{"solid":"http://www.w3.org/ns/solid/terms#"}"#;
+
+    /// SP-OIDC-05: the issuer must be declared by the WebID subject, with the
+    /// expanded `solid:oidcIssuer` predicate.
+    #[tokio::test]
+    async fn issuer_binding_requires_subject_and_expanded_predicate() {
+        let me = "https://me.example/profile#me";
+        let v = verified_for(me);
+        // Accepted: right subject, prefix bound to the Solid namespace.
+        let ok =
+            format!(r#"{{{SOLID_NS_CTX},"@id":"{me}","solid:oidcIssuer":{{"@id":"https://op"}}}}"#);
+        assert!(
+            verify_webid_issuer_binding(&FixedProfile(html_profile(&ok)), &v)
+                .await
+                .is_ok()
+        );
+        // Refused: the issuer hangs off an unrelated subject.
+        let other = format!(
+            r#"{{{SOLID_NS_CTX},"@id":"https://stranger.example/#me","solid:oidcIssuer":{{"@id":"https://op"}}}}"#
+        );
+        assert!(
+            verify_webid_issuer_binding(&FixedProfile(html_profile(&other)), &v)
+                .await
+                .is_err()
+        );
+        // Refused: the context assigns the `solid` prefix elsewhere.
+        let rebound = format!(
+            r#"{{"@context":{{"solid":"https://evil.example/ns#"}},"@id":"{me}","solid:oidcIssuer":{{"@id":"https://op"}}}}"#
+        );
+        assert!(
+            verify_webid_issuer_binding(&FixedProfile(html_profile(&rebound)), &v)
+                .await
+                .is_err()
+        );
+        // Refused: a literal compact key with no context at all.
+        let bare = format!(r#"{{"@id":"{me}","solid:oidcIssuer":{{"@id":"https://op"}}}}"#);
+        assert!(
+            verify_webid_issuer_binding(&FixedProfile(html_profile(&bare)), &v)
+                .await
+                .is_err()
+        );
+        // Accepted: the full predicate IRI as the key, and several issuers.
+        let full = format!(
+            r#"{{"@id":"{me}","http://www.w3.org/ns/solid/terms#oidcIssuer":[{{"@id":"https://x"}},{{"@id":"https://op/"}}]}}"#
+        );
+        assert!(
+            verify_webid_issuer_binding(&FixedProfile(html_profile(&full)), &v)
+                .await
+                .is_ok()
+        );
     }
 
     #[test]

@@ -704,6 +704,58 @@ pub fn extract_oidc_issuer(data: &[u8]) -> Result<Option<String>, String> {
     }
 }
 
+/// Solid terms IRI of the `oidcIssuer` predicate.
+const SOLID_OIDC_ISSUER_IRI: &str = "http://www.w3.org/ns/solid/terms#oidcIssuer";
+
+/// The Solid-OIDC issuers that `webid` itself declares in its profile.
+///
+/// Unlike [`extract_oidc_issuer`], which reads the first compact-looking key
+/// of the JSON, this runs the profile (plain JSON-LD or an HTML island)
+/// through a JSON-LD processor and returns the IRI objects of triples whose
+/// subject is exactly `webid` and whose predicate is the expanded
+/// `http://www.w3.org/ns/solid/terms#oidcIssuer`. A compact key such as
+/// `solid:oidcIssuer` counts only if the document's own context binds the
+/// prefix to the Solid namespace, and an issuer attached to any other subject
+/// is ignored. Relative IRIs resolve against the document URL (the WebID
+/// without its fragment). Returns an empty list when nothing is declared, and
+/// an error when the profile cannot be read as JSON-LD.
+///
+/// ```
+/// use solid_pod_rs::webid::extract_oidc_issuers_for_webid;
+/// let card = br#"{"@context":{"solid":"http://www.w3.org/ns/solid/terms#"},
+///   "@id":"https://me.example/card#me","solid:oidcIssuer":{"@id":"https://op.example"}}"#;
+/// let issuers = extract_oidc_issuers_for_webid(card, "https://me.example/card#me").unwrap();
+/// assert_eq!(issuers, ["https://op.example"]);
+/// assert!(extract_oidc_issuers_for_webid(card, "https://other.example/#me").unwrap().is_empty());
+/// ```
+pub fn extract_oidc_issuers_for_webid(data: &[u8], webid: &str) -> Result<Vec<String>, String> {
+    let Some(value) = parse_json_ld(data)? else {
+        return Ok(Vec::new());
+    };
+    let doc_url = webid.split('#').next().unwrap_or(webid);
+    let parser = oxjsonld::JsonLdParser::new()
+        .with_base_iri(doc_url)
+        .map_err(|e| format!("WebID is not a usable base IRI: {e}"))?;
+    let body = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    let mut issuers = Vec::new();
+    for item in parser.for_slice(&body) {
+        let q = item.map_err(|e| format!("WebID JSON-LD error: {e}"))?;
+        if q.predicate.as_str() != SOLID_OIDC_ISSUER_IRI {
+            continue;
+        }
+        let oxrdf::Subject::NamedNode(subject) = &q.subject else {
+            continue;
+        };
+        if subject.as_str() != webid {
+            continue;
+        }
+        if let oxrdf::Term::NamedNode(object) = &q.object {
+            issuers.push(object.as_str().to_string());
+        }
+    }
+    Ok(issuers)
+}
+
 /// Follow-your-nose discovery — extract the bare `nostr:pubkey`
 /// triple from a WebID profile (plain JSON-LD or HTML island). Returns `Ok(None)` when the
 /// profile does not advertise a Nostr public key.
