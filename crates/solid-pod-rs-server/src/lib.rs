@@ -608,6 +608,12 @@ pub struct AppState {
     /// `X-Forwarded-Host` / `Forwarded` for the host.
     /// Off by default: only enable behind a proxy that overwrites them.
     pub trust_proxy: bool,
+    /// How the NIP-98 replay guard classifies a socket peer that brings no
+    /// usable forwarded address: the operator's named reverse proxies
+    /// (`--nip98-proxy-peers`) and whether loopback and private peers get the
+    /// normal per-address partitions (`--nip98-local-clients`). Default: no
+    /// named proxies; loopback and private peers exempt.
+    pub nip98_peers: solid_pod_rs::auth::replay_guard::PeerPolicy,
     /// Public base URL of this server (`JSS_PUBLIC_BASE_URL`). When set it
     /// is the origin used for NIP-98 URL matching and every generated
     /// absolute URL, whatever `Host` or forwarding headers say.
@@ -982,6 +988,7 @@ impl AppState {
             mempool_url: None,
             conneg_enabled: false,
             trust_proxy: false,
+            nip98_peers: solid_pod_rs::auth::replay_guard::PeerPolicy::default(),
             public_base_url: None,
             allowed_hosts: Vec::new(),
             cross_identity: None,

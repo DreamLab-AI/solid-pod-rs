@@ -192,25 +192,64 @@ pub fn nip98_origin_with(
     req: &HttpRequest,
     trust_proxy: bool,
 ) -> solid_pod_rs::auth::replay_guard::ClientOrigin {
+    nip98_origin_for(
+        req,
+        trust_proxy,
+        &solid_pod_rs::auth::replay_guard::PeerPolicy::default(),
+    )
+}
+
+/// [`nip98_origin_with`] under an explicit [`PeerPolicy`]: the operator's
+/// named proxies (`--nip98-proxy-peers`) and whether loopback and private
+/// peers get the normal partitions (`--nip98-local-clients`). A named proxy
+/// with no forwarding header is an `UnforwardedPeer` whatever its address; a
+/// forwarding header that is present but unusable is still the peer as an
+/// ordinary address (trust on), named or not.
+///
+/// [`PeerPolicy`]: solid_pod_rs::auth::replay_guard::PeerPolicy
+///
+/// ```
+/// use actix_web::test::TestRequest;
+/// use solid_pod_rs::auth::replay_guard::{ClientOrigin, PeerPolicy};
+/// use solid_pod_rs_server::scheme::nip98_origin_for;
+///
+/// let policy = PeerPolicy::default().with_proxy("100.64.0.0/10").unwrap();
+/// let req = TestRequest::get()
+///     .peer_addr("100.64.1.1:4000".parse().unwrap())
+///     .to_http_request();
+/// assert_eq!(
+///     nip98_origin_for(&req, false, &policy),
+///     ClientOrigin::UnforwardedPeer("100.64.1.1".parse().unwrap())
+/// );
+/// assert_eq!(
+///     nip98_origin_for(&req, false, &PeerPolicy::default()),
+///     ClientOrigin::Address("100.64.1.1".parse().unwrap())
+/// );
+/// ```
+pub fn nip98_origin_for(
+    req: &HttpRequest,
+    trust_proxy: bool,
+    policy: &solid_pod_rs::auth::replay_guard::PeerPolicy,
+) -> solid_pod_rs::auth::replay_guard::ClientOrigin {
     use solid_pod_rs::auth::replay_guard::ClientOrigin;
     let peer = req.peer_addr().map(|a| a.ip());
     if !trust_proxy {
-        return ClientOrigin::from_peer(peer, None);
+        return policy.origin(peer, None);
     }
     match nearest_forwarded(req) {
         Forwarded::Address(client) => ClientOrigin::Address(client),
         Forwarded::Unusable => ClientOrigin::from(peer),
-        Forwarded::Absent => ClientOrigin::from_peer(peer, None),
+        Forwarded::Absent => policy.origin(peer, None),
     }
 }
 
-/// [`nip98_origin_with`] using the server's configured trusted-proxy flag.
+/// [`nip98_origin_for`] using the server's configured trusted-proxy flag and
+/// peer policy (the defaults when the request carries no [`AppState`]).
 pub fn nip98_origin(req: &HttpRequest) -> solid_pod_rs::auth::replay_guard::ClientOrigin {
-    let trust = req
-        .app_data::<web::Data<AppState>>()
-        .map(|s| s.trust_proxy)
-        .unwrap_or(false);
-    nip98_origin_with(req, trust)
+    match req.app_data::<web::Data<AppState>>() {
+        Some(s) => nip98_origin_for(req, s.trust_proxy, &s.nip98_peers),
+        None => nip98_origin_with(req, false),
+    }
 }
 
 /// Why the start-up configuration suggests a reverse proxy in front of this
@@ -221,8 +260,11 @@ pub fn nip98_origin(req: &HttpRequest) -> solid_pod_rs::auth::replay_guard::Clie
 /// serves plain HTTP (TLS is terminated in front of it); or the listener is
 /// bound to a loopback or private address (`localhost`, `127.0.0.1`, `::1`,
 /// RFC 1918, IPv6 unique-local), so only a local process (in practice a
-/// proxy) can reach it. A listener on `0.0.0.0` or `::` is not a sign either
-/// way.
+/// proxy) can reach it; or it is bound to shared address space
+/// (`100.64.0.0/10`), as in Kubernetes pod networks and Tailscale, where the
+/// clients arrive through an ingress or proxy. A listener on `0.0.0.0` or `::`
+/// is not a sign either way, and a cloud load balancer on a public address is
+/// caught only by the first rule.
 ///
 /// ```
 /// use solid_pod_rs_server::scheme::proxy_suspected;
@@ -231,6 +273,7 @@ pub fn nip98_origin(req: &HttpRequest) -> solid_pod_rs::auth::replay_guard::Clie
 /// assert!(proxy_suspected(None, false, "127.0.0.1").is_some());
 /// assert!(proxy_suspected(Some("https://pod.example"), true, "0.0.0.0").is_none());
 /// assert!(proxy_suspected(None, false, "0.0.0.0").is_none());
+/// assert!(proxy_suspected(None, false, "100.64.1.1").is_some());
 /// ```
 #[must_use]
 pub fn proxy_suspected(
@@ -257,7 +300,15 @@ pub fn proxy_suspected(
                     }
                 }
         });
-    local.then_some("the listener is bound to a loopback or private address")
+    if local {
+        return Some("the listener is bound to a loopback or private address");
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(solid_pod_rs::auth::replay_guard::is_shared_address)
+        .then_some(
+            "the listener is bound to shared address space (100.64.0.0/10, as Kubernetes and \
+             Tailscale use)",
+        )
 }
 
 /// What the forwarding headers say about the client's address.

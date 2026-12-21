@@ -231,11 +231,13 @@ pub enum ClientOrigin {
     /// No address is known. All such callers count as one address and one
     /// network, with the normal caps.
     Unknown,
-    /// The socket peer is a loopback or private address
-    /// ([`is_local_peer`]) and no trusted forwarded address is available:
-    /// usually a reverse proxy that the server was not told to trust. The
-    /// address and network partitions are not applied; the key partitions
-    /// and the global bound are.
+    /// The socket peer is a proxy named by the operator
+    /// ([`PeerPolicy::with_proxy`]), or a loopback or private address
+    /// ([`is_local_peer`]) while that heuristic is on, and no trusted
+    /// forwarded address is available: usually a reverse proxy. The address
+    /// and network partitions are not applied; the key partitions and the
+    /// global bound are, so one source can hold the global bound alone. A git
+    /// session token first used from it is bound to this exact address.
     UnforwardedPeer(IpAddr),
 }
 
@@ -268,14 +270,145 @@ impl ClientOrigin {
     /// assert_eq!(ClientOrigin::from_peer(Some(client), None), ClientOrigin::Address(client));
     /// assert_eq!(ClientOrigin::from_peer(None, None), ClientOrigin::Unknown);
     /// ```
+    ///
+    /// This is [`PeerPolicy::origin`] with the default policy (no named
+    /// proxies; loopback and private peers exempt).
     #[must_use]
     pub fn from_peer(peer: Option<IpAddr>, forwarded: Option<IpAddr>) -> Self {
+        PeerPolicy::default().origin(peer, forwarded)
+    }
+}
+
+/// A [`PeerPolicy::with_proxy`] value that is neither an IP address nor an
+/// address prefix (`192.0.2.1`, `100.64.0.0/10`, `fd00::/8`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("not an IP address or address prefix: {0:?}")]
+pub struct InvalidProxyPeer(pub String);
+
+/// How a request's socket peer is classified when it brings no usable
+/// forwarded address (see [`ClientOrigin`]).
+///
+/// * **Named proxies** ([`Self::with_proxy`]): the operator's own reverse
+///   proxies, as addresses or prefixes. A peer in the list with no forwarded
+///   address is [`ClientOrigin::UnforwardedPeer`]: only the key partitions and
+///   the global bound apply, whatever its address. This covers proxies the
+///   private-range heuristic misses: on shared address space
+///   (`100.64.0.0/10`, used by Kubernetes pod networks and Tailscale) or on a
+///   public address (a cloud load balancer).
+/// * **The private-range heuristic** (on by default): any other loopback or
+///   private peer ([`is_local_peer`]) is treated the same way, because it is
+///   almost always a proxy the server was not told about.
+///   [`Self::partition_local_peers`] turns it off, so such peers get the
+///   normal per-address and per-network partitions: for deployments whose
+///   clients really connect from a private network (a LAN, VPC or campus).
+///   With it off, a proxy on a private address that is not named collapses
+///   every client behind it into one address partition again (2,048 ids:
+///   17 future-dated events a second lock everyone out).
+///
+/// ```
+/// use solid_pod_rs::auth::replay_guard::{ClientOrigin, PeerPolicy};
+///
+/// let policy = PeerPolicy::default()
+///     .with_proxy("100.64.0.0/10").unwrap()
+///     .partition_local_peers(true);
+/// let k8s = "100.64.3.4".parse().unwrap();
+/// let lan = "10.0.0.5".parse().unwrap();
+/// assert_eq!(policy.origin(Some(k8s), None), ClientOrigin::UnforwardedPeer(k8s));
+/// assert_eq!(policy.origin(Some(lan), None), ClientOrigin::Address(lan));
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerPolicy {
+    proxies: Vec<ipnet::IpNet>,
+    partition_local_peers: bool,
+}
+
+impl PeerPolicy {
+    /// Name one reverse proxy: an address (`10.0.0.1`, `::1`) or a prefix
+    /// (`100.64.0.0/10`). IPv4-mapped IPv6 peers are matched as IPv4.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidProxyPeer`] when `entry` is neither.
+    pub fn with_proxy(mut self, entry: &str) -> Result<Self, InvalidProxyPeer> {
+        let entry = entry.trim();
+        let net = entry
+            .parse::<ipnet::IpNet>()
+            .or_else(|_| entry.parse::<IpAddr>().map(ipnet::IpNet::from))
+            .map_err(|_| InvalidProxyPeer(entry.to_string()))?;
+        let net = match net {
+            ipnet::IpNet::V6(v6) => match v6.addr().to_ipv4_mapped() {
+                Some(v4) if v6.prefix_len() >= 96 => {
+                    ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96).map_or(net, ipnet::IpNet::V4)
+                }
+                _ => net,
+            },
+            ipnet::IpNet::V4(_) => net,
+        };
+        self.proxies.push(net.trunc());
+        Ok(self)
+    }
+
+    /// Apply the normal per-address and per-network partitions to loopback
+    /// and private peers that are not named proxies (default `false`: they
+    /// are exempt). See the type documentation for who should set it.
+    #[must_use]
+    pub fn partition_local_peers(mut self, on: bool) -> Self {
+        self.partition_local_peers = on;
+        self
+    }
+
+    /// `true` when the local-peer heuristic is off.
+    #[must_use]
+    pub fn partitions_local_peers(&self) -> bool {
+        self.partition_local_peers
+    }
+
+    /// `true` when at least one proxy is named.
+    #[must_use]
+    pub fn has_proxies(&self) -> bool {
+        !self.proxies.is_empty()
+    }
+
+    /// `true` when `peer` is a named proxy.
+    #[must_use]
+    pub fn names_proxy(&self, peer: IpAddr) -> bool {
+        let peer = peer.to_canonical();
+        self.proxies.iter().any(|n| n.contains(&peer))
+    }
+
+    /// The origin of a request whose socket peer is `peer` and whose trusted
+    /// forwarded address is `forwarded` (only when the server trusts its
+    /// proxy, and only an entry that is an address): the forwarded address
+    /// when there is one; otherwise the peer, as
+    /// [`ClientOrigin::UnforwardedPeer`] when it is a named proxy, or a
+    /// loopback or private address while the heuristic is on.
+    #[must_use]
+    pub fn origin(&self, peer: Option<IpAddr>, forwarded: Option<IpAddr>) -> ClientOrigin {
         match (forwarded, peer) {
-            (Some(f), _) => Self::Address(f),
-            (None, Some(p)) if is_local_peer(p) => Self::UnforwardedPeer(p),
-            (None, Some(p)) => Self::Address(p),
-            (None, None) => Self::Unknown,
+            (Some(f), _) => ClientOrigin::Address(f),
+            (None, Some(p)) if self.names_proxy(p) => ClientOrigin::UnforwardedPeer(p),
+            (None, Some(p)) if !self.partition_local_peers && is_local_peer(p) => {
+                ClientOrigin::UnforwardedPeer(p)
+            }
+            (None, Some(p)) => ClientOrigin::Address(p),
+            (None, None) => ClientOrigin::Unknown,
         }
+    }
+}
+
+/// `true` for an address in shared address space (`100.64.0.0/10`, RFC
+/// 6598): a carrier-grade NAT subscriber on the open internet, but also the
+/// pod network of many Kubernetes installations and Tailscale's addresses,
+/// where it is usually a proxy. Not exempted by [`is_local_peer`]; name such
+/// a proxy with [`PeerPolicy::with_proxy`].
+#[must_use]
+pub fn is_shared_address(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            o[0] == 100 && (o[1] & 0xc0) == 64
+        }
+        IpAddr::V6(_) => false,
     }
 }
 
@@ -640,8 +773,39 @@ struct Entry {
     /// ([`ClientOrigin::UnforwardedPeer`]).
     address: Option<Bucket>,
     network: Option<Bucket>,
-    /// `Some(uses)` for an id admitted as a git session token.
-    session_uses: Option<u32>,
+    /// `Some` for an id admitted as a git session token.
+    session: Option<Session>,
+}
+
+/// A git `*` session token's uses and the origin it is bound to.
+#[derive(Debug)]
+struct Session {
+    uses: u32,
+    bound_to: SessionBinding,
+}
+
+/// Where a git session token may be presented again: the origin of its first
+/// use. An unforwarded local peer is bound to its exact address, so another
+/// internal host cannot reuse a captured token; no address never matches an
+/// address, nor the reverse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionBinding {
+    /// An IPv4 address or IPv6 /64 the server trusts.
+    Address(Bucket),
+    /// The exact socket peer of an unforwarded local peer.
+    Peer(IpAddr),
+    /// No address.
+    Unaddressed,
+}
+
+impl SessionBinding {
+    fn of(origin: ClientOrigin) -> Self {
+        match origin {
+            ClientOrigin::Address(ip) => Self::Address(Bucket::address(ip)),
+            ClientOrigin::UnforwardedPeer(ip) => Self::Peer(ip.to_canonical()),
+            _ => Self::Unaddressed,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -934,10 +1098,12 @@ impl Nip98ReplayGuard {
     /// [`Self::admit_origin`] for the git bridge, where one event signed for
     /// method `*` serves the several requests of one git operation: such an
     /// event may be presented up to [`Nip98GuardConfig::session_max_uses`]
-    /// times inside its window, and only from the address of its first use
-    /// (an IPv4 address or IPv6 /64; the unaddressed callers count as one
-    /// address, and so do the unforwarded local peers). An event signed for
-    /// any other method is single-use.
+    /// times inside its window, and only from the origin of its first use:
+    /// the same IPv4 address or IPv6 /64 for [`ClientOrigin::Address`], the
+    /// exact same socket peer address for [`ClientOrigin::UnforwardedPeer`],
+    /// and only another caller with no address for [`ClientOrigin::Unknown`]
+    /// (no address never matches an address, nor the reverse). An event
+    /// signed for any other method is single-use.
     ///
     /// # Errors
     ///
@@ -975,19 +1141,25 @@ impl Nip98ReplayGuard {
                 s.warned_unforwarded = true;
                 tracing::warn!(
                     peer = %peer,
-                    "NIP-98 replay guard: requests arrive from a loopback or private peer with no \
-                     trusted forwarded address, so per-address and per-network limits are not \
-                     applied to them. Behind a reverse proxy, set --trust-proxy (JSS_TRUST_PROXY) \
-                     and have the proxy write X-Forwarded-For"
+                    "NIP-98 replay guard: requests arrive from a named proxy, or a loopback or \
+                     private peer, with no trusted forwarded address, so per-address and \
+                     per-network limits are not applied to them and one source can hold the \
+                     global bound alone (about 542 future-dated events a second at the \
+                     defaults). Behind a reverse proxy, set --trust-proxy (JSS_TRUST_PROXY) and \
+                     have the proxy write X-Forwarded-For. If clients connect from a private \
+                     network themselves, set --nip98-local-clients (JSS_NIP98_LOCAL_CLIENTS)"
                 );
             }
         }
 
         if let Some(e) = s.entries.get_mut(&verified.event_id) {
             let remaining = Duration::from_secs(e.at.0.saturating_sub(now).saturating_add(1));
-            if let Some(uses) = e.session_uses.as_mut() {
-                if session && e.address == address && *uses < cfg.session_max_uses {
-                    *uses += 1;
+            if let Some(sess) = e.session.as_mut() {
+                if session
+                    && sess.bound_to == SessionBinding::of(origin)
+                    && sess.uses < cfg.session_max_uses
+                {
+                    sess.uses += 1;
                     s.stats.admitted = s.stats.admitted.saturating_add(1);
                     return Ok(());
                 }
@@ -1037,14 +1209,16 @@ impl Nip98ReplayGuard {
                 );
             }
             if let (Warning::Address, ClientOrigin::Address(ip)) = (kind, origin) {
-                if is_local_peer(ip) && !s.warned_local_full {
+                if (is_local_peer(ip) || is_shared_address(ip)) && !s.warned_local_full {
                     s.warned_local_full = true;
                     tracing::warn!(
                         network = %Bucket::masked(origin),
-                        "NIP-98 replay guard: the address partition of a loopback or private \
-                         address is full. If this is a reverse proxy, every client behind it \
-                         shares that partition: set --trust-proxy (JSS_TRUST_PROXY) and have the \
-                         proxy write X-Forwarded-For"
+                        "NIP-98 replay guard: the address partition of a loopback, private or \
+                         shared-address-space (100.64.0.0/10) address is full. If this is a \
+                         reverse proxy, every client behind it shares that partition (17 \
+                         future-dated events a second lock them all out): set --trust-proxy \
+                         (JSS_TRUST_PROXY) and have the proxy write X-Forwarded-For, or name it \
+                         in --nip98-proxy-peers (JSS_NIP98_PROXY_PEERS)"
                     );
                 }
             }
@@ -1061,7 +1235,10 @@ impl Nip98ReplayGuard {
                 key,
                 address,
                 network,
-                session_uses: session.then_some(1),
+                session: session.then(|| Session {
+                    uses: 1,
+                    bound_to: SessionBinding::of(origin),
+                }),
             },
         );
         s.stats.admitted = s.stats.admitted.saturating_add(1);
