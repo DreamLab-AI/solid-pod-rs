@@ -3,7 +3,7 @@
 //! # What the guard is for
 //!
 //! A NIP-98 event authorises one HTTP request. The verifier proves the event
-//! is signed, for this URL and method, and inside the [`Nip98Window`]; it
+//! is signed, for this URL and method, and inside the [`Nip98Window`](crate::auth::nip98::Nip98Window); it
 //! keeps no state, so a captured `Authorization` header could be presented
 //! again until it leaves the window. The guard remembers each accepted event
 //! id until the event can no longer verify, and refuses a second sighting.
@@ -20,26 +20,26 @@
 //! accounting in partitions, so that one party's volume can only exhaust its
 //! own share:
 //!
-//! * **per signing key** ([`Nip98GuardConfig::max_per_key`]): only the holder
+//! * **per signing key** ([`Nip98GuardConfig::max_per_key`](crate::auth::replay_guard::Nip98GuardConfig::max_per_key)): only the holder
 //!   of a key can add ids under it, and a replay of someone else's event adds
 //!   nothing (it is refused before it takes a slot), so nobody can fill
 //!   another key's partition;
-//! * **per client address** ([`Nip98GuardConfig::max_per_address`]: an IPv4
+//! * **per client address** ([`Nip98GuardConfig::max_per_address`](crate::auth::replay_guard::Nip98GuardConfig::max_per_address): an IPv4
 //!   address or an IPv6 /64) and **per client network**
-//!   ([`Nip98GuardConfig::max_per_network`]: an IPv4 /24 or an IPv6 /48), so
+//!   ([`Nip98GuardConfig::max_per_network`](crate::auth::replay_guard::Nip98GuardConfig::max_per_network): an IPv4 /24 or an IPv6 /48), so
 //!   that a flood of fresh keys from one place fills only that place's share.
 //!   The address must be the one the server trusts (the socket peer, or the
 //!   last forwarded entry behind a configured trusted proxy); a guard given
 //!   no address applies the key partition only.
 //!
 //! A full partition refuses only requests that fall in it, with
-//! [`ReplayError::RateLimited`] (an HTTP server answers `429` with
+//! [`ReplayError::RateLimited`](crate::auth::replay_store::ReplayError::RateLimited) (an HTTP server answers `429` with
 //! `Retry-After`), never with a refusal for everyone.
 //!
 //! # How long an id is kept
 //!
 //! An event verifies while `now <= created_at + max_age_secs`
-//! ([`Nip98Window::valid_until`]), so its id is kept until then and no
+//! ([`Nip98Window::valid_until`](crate::auth::nip98::Nip98Window::valid_until)), so its id is kept until then and no
 //! longer: about 60 s for a client whose clock is right, at most
 //! `max_future_secs + max_age_secs` (120 s at the default ±60 s window) for
 //! an event dated ahead. Its predecessor kept every id for a fixed 122 s from
@@ -48,7 +48,7 @@
 //!
 //! # The global bound, and what an eviction costs
 //!
-//! [`Nip98GuardConfig::max_entries`] bounds memory whatever the number of keys
+//! [`Nip98GuardConfig::max_entries`](crate::auth::replay_guard::Nip98GuardConfig::max_entries) bounds memory whatever the number of keys
 //! and addresses. When it is reached the guard first drops expired ids; if
 //! every id is still live it **evicts one**, and it chooses which: the id
 //! nearest expiry within the **fullest client network** (the network
@@ -85,8 +85,8 @@
 //!
 //! Stock git clients reuse one credential across the requests of a single
 //! clone, fetch or push, so the git bridge signs method `*` and the
-//! repository URL (`MatchPolicy::GitLenient`). [`Nip98ReplayGuard::admit_session`]
-//! accepts such an event up to [`Nip98GuardConfig::session_max_uses`] times
+//! repository URL (`MatchPolicy::GitLenient`). [`Nip98ReplayGuard::admit_session`](crate::auth::replay_guard::Nip98ReplayGuard::admit_session)
+//! accepts such an event up to [`Nip98GuardConfig::session_max_uses`](crate::auth::replay_guard::Nip98GuardConfig::session_max_uses) times
 //! inside its window, and only from the client address of its first use; a
 //! presentation from any other address is a replay. Any event not signed for
 //! method `*` is single-use there too.
