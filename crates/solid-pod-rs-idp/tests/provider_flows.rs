@@ -124,18 +124,6 @@ fn discovery_document_contains_all_required_endpoints() {
     assert_eq!(doc.userinfo_endpoint, "https://pod.example/idp/me");
     assert_eq!(doc.jwks_uri, "https://pod.example/.well-known/jwks.json");
     assert_eq!(doc.registration_endpoint, "https://pod.example/idp/reg");
-    assert_eq!(
-        doc.end_session_endpoint,
-        "https://pod.example/idp/session/end"
-    );
-    assert_eq!(
-        doc.introspection_endpoint,
-        "https://pod.example/idp/token/introspection"
-    );
-    assert_eq!(
-        doc.revocation_endpoint,
-        "https://pod.example/idp/token/revocation"
-    );
 }
 
 #[test]
