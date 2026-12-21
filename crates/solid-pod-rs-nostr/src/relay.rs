@@ -241,6 +241,15 @@ pub fn is_parameterised_replaceable(kind: u64) -> bool {
 /// Event persistence abstraction — consumers may swap SQLite, Postgres,
 /// or FS adapters. The trait is sync and operates on a bounded ring
 /// buffer semantically; implementations are expected to cap growth.
+///
+/// # Contract
+///
+/// A store is a dumb container: it does **not** verify what it is given.
+/// [`Relay`] is the trust boundary and only calls [`put`](Self::put) and
+/// [`replace_where`](Self::replace_where) with events that have passed
+/// [`Event::verify`] (or that arrive as a `VerifiedEvent`). Code that holds an
+/// `Arc<dyn EventStore>` directly, rather than going through a `Relay`, must
+/// verify events itself before writing.
 pub trait EventStore: Send + Sync {
     /// Insert or replace an event (NIP-16 semantics applied by the caller).
     fn put(&self, event: Event);
@@ -355,6 +364,24 @@ impl RelayInfo {
 /// Relay aggregate root — owns the event store, a broadcast channel for
 /// live subscriptions, and the NIP-11 info document. Clone-cheap
 /// (internally `Arc`-shared).
+///
+/// # Writing events
+///
+/// Events enter the store only through [`Relay::ingest`] (which verifies the
+/// id and Schnorr signature) or `Relay::ingest_verified` (which takes a
+/// `VerifiedEvent`, a value that can only be produced by verification). The
+/// underlying store is not reachable from outside this crate, so an event
+/// whose signature has not been checked cannot be stored through a `Relay`:
+///
+/// ```compile_fail
+/// use solid_pod_rs_nostr::Relay;
+/// let relay = Relay::in_memory();
+/// // `store()` is crate-private: raw `put` is not on the public surface.
+/// let _ = relay.store();
+/// ```
+///
+/// Snapshots and history remain available through [`Relay::snapshot`] and
+/// [`Relay::history`].
 #[derive(Clone)]
 pub struct Relay {
     store: Arc<dyn EventStore>,
@@ -391,10 +418,11 @@ impl Relay {
 
     /// Access the underlying event store.
     ///
-    /// Exposed for the typestate `ingest_verified` path and custom
-    /// store implementations. Most consumers should use [`Self::ingest`] or
-    /// [`ingest_verified`](crate::typestate) instead.
-    pub fn store(&self) -> &dyn EventStore {
+    /// Crate-private on purpose: [`EventStore::put`] stores whatever it is
+    /// given, so handing the store out would let a caller bypass the
+    /// signature check. The typestate `ingest_verified` path, which holds a
+    /// `VerifiedEvent`, is the only other writer.
+    pub(crate) fn store(&self) -> &dyn EventStore {
         &*self.store
     }
 
@@ -591,6 +619,17 @@ mod tests {
         let mut ev = make_event(1, 1_700_000_000, vec![], "hello");
         ev.content = "tampered".into();
         assert!(matches!(ev.verify(), Err(RelayError::IdMismatch)));
+    }
+
+    #[test]
+    fn a_bad_signature_cannot_reach_the_store_through_the_relay() {
+        let relay = Relay::in_memory();
+        let mut ev = make_event(1, 1_700_000_000, vec![], "hello");
+        let mut bytes = hex::decode(&ev.sig).unwrap();
+        bytes[0] ^= 0x01;
+        ev.sig = hex::encode(bytes);
+        assert!(matches!(relay.ingest(ev), Err(RelayError::BadSignature(_))));
+        assert!(relay.snapshot().is_empty());
     }
 
     #[test]
