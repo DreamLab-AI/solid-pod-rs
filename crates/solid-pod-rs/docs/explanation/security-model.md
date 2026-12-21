@@ -94,7 +94,7 @@ Characteristics:
 | Binds body                      | Core verifier checks `payload = SHA-256(body)` when its caller supplies the body; the bundled server currently does not | Access-token handling; proof's `ath` if applicable |
 | Timestamp tolerance             | ±60 s                           | Configurable `skew` (default 60 s) |
 | Key-to-identity                 | pubkey → `did:nostr:{pubkey}`   | DPoP thumbprint bound via `cnf.jkt` |
-| Anti-replay                     | Main server adds an event-id cache; forge currently uses only the timestamp window | `jti` nonce cache (consumer-crate concern) |
+| Anti-replay                     | The server, the forge and the git bridge share one partitioned event-id replay guard (`auth::replay_guard`) | `jti` nonce cache (consumer-crate concern) |
 
 Both layers produce an `agent_uri` string that feeds the WAC evaluator.
 
@@ -146,9 +146,11 @@ AUD-010 and must be fixed before relying on NIP-98 for request integrity.
 
 ### Token replay in the future
 
-The main server supplements the 60-second window with a canonical event-id
-replay cache. The forge resolver calls the stateless verifier directly and
-does not use that cache (AUD-012). Clocks must be synchronised.
+The server supplements the 60-second window with a canonical event-id
+replay guard (`auth::replay_guard::Nip98ReplayGuard`), and the forge resolver
+and the git bridge admit through the same guard, so an event id accepted on
+any of the three routes is refused on all of them while it still verifies
+(AUD-012 is fixed). Clocks must be synchronised.
 
 ### Enlarged token to exhaust the server
 
