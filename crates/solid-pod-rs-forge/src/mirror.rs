@@ -7222,9 +7222,12 @@ mod tests {
             let held = commit_file(&up, home, "held.txt", HELD_BYTES, HELD_SUBJECT);
             git_ok(&up, home, &["checkout", "--quiet", "main"]);
             let served = served_of(&plugin, &owner);
-            assert_eq!(
-                git_ok(&served, home, &["rev-parse", "--show-ref-format"]),
-                "files",
+            // Control: a planted .lock only blocks the files ref backend.
+            // `git rev-parse --show-ref-format` needs git 2.45; the on-disk
+            // layout says the same on every version: the files backend keeps
+            // loose refs in a `refs/heads` directory, reftable does not.
+            assert!(
+                served.join("refs").join("heads").is_dir() && !served.join("reftable").exists(),
                 "control: a planted .lock only blocks the files ref backend"
             );
             plant_ref_lock(&served);
@@ -9119,7 +9122,14 @@ mod tests {
             let home = tmp.path();
             let plugin = home.join("plugin");
             let (owner, sk, served, up, approved) = legacy_record_store(&plugin, home, 126);
-            let obj = served.join("objects").join(&approved[..2]);
+            // The unreadable fan-out directory must be the first one the scan
+            // visits. The scan walks `objects/00..ff` in order and may return
+            // a genuine finding (the unreachable object) before it reaches a
+            // later unreadable directory, so blocking the approved commit's
+            // own directory only failed the scan when its prefix sorted below
+            // the unreachable object's. `00` is always visited first.
+            let obj = served.join("objects").join("00");
+            std::fs::create_dir_all(&obj).unwrap();
             std::fs::set_permissions(&obj, std::fs::Permissions::from_mode(0o000)).unwrap();
             let _restore = Restore(obj.clone());
             if std::fs::read_dir(&obj).is_ok() {
