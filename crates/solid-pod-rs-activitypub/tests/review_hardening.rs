@@ -762,3 +762,134 @@ async fn the_global_backstop_evicts_the_heaviest_sender_not_the_victim() {
         "the victim's row was evicted"
     );
 }
+
+/// Property (SP-AP-PER-ORIGIN-BOUNDS): the per-host follower cap counts the
+/// registrable domain, so minting wildcard subdomains does not get round it,
+/// while an unrelated domain is unaffected.
+#[tokio::test]
+async fn wildcard_subdomains_share_one_follower_cap() {
+    use solid_pod_rs_activitypub::{handle_inbox_with, InboxError, InboxLimits};
+    let (store, _dir) = file_store().await;
+    let limits = InboxLimits {
+        max_followers_per_host: 2,
+    };
+    let follow_from = |host: &str| {
+        let a = format!("https://{host}/actor");
+        let mut v = verified(&a);
+        v.inbox_url = Some(format!("{a}/inbox"));
+        let act = follow(&a, &format!("{a}/f"));
+        (v, act)
+    };
+    for n in 0..2 {
+        let (v, act) = follow_from(&format!("s{n}.evil.example"));
+        assert!(handle_inbox_with(&store, ME, &v, &act, &limits)
+            .await
+            .is_ok());
+    }
+    let (v, act) = follow_from("s2.evil.example");
+    assert!(matches!(
+        handle_inbox_with(&store, ME, &v, &act, &limits).await,
+        Err(InboxError::Limit(_))
+    ));
+    let (v, act) = follow_from("friend.example");
+    assert!(handle_inbox_with(&store, ME, &v, &act, &limits)
+        .await
+        .is_ok());
+}
+
+/// Property: registrable-domain folding keeps subdomains together, handles
+/// common two-level public suffixes and leaves IP literals whole.
+#[test]
+fn registrable_domain_folds_subdomains() {
+    use solid_pod_rs_activitypub::store::registrable_domain;
+    assert_eq!(registrable_domain("a.b.evil.example"), "evil.example");
+    assert_eq!(registrable_domain("evil.example"), "evil.example");
+    assert_eq!(registrable_domain("x.shop.co.uk"), "shop.co.uk");
+    assert_eq!(registrable_domain("localhost"), "localhost");
+    assert_eq!(registrable_domain("127.0.0.1"), "127.0.0.1");
+    assert_eq!(registrable_domain("::1"), "::1");
+    assert_eq!(registrable_domain(""), "");
+}
+
+/// Property: the inbox trim weighs senders by registrable domain, so an
+/// attacker spreading rows over many actors on one domain is evicted before a
+/// busier single legitimate sender.
+#[tokio::test]
+async fn inbox_trim_weighs_by_domain_not_by_actor() {
+    let (store, _dir) = file_store().await;
+    let legit = "https://friend.example/actor";
+    for n in 0..5 {
+        store
+            .record_inbox_from(
+                ME,
+                legit,
+                &serde_json::json!({"id": format!("urn:l:{n}"), "type": "Create"}),
+            )
+            .await
+            .unwrap();
+    }
+    for n in 0..30 {
+        let sender = format!("https://s{n}.evil.example/actor");
+        store
+            .record_inbox_from(
+                ME,
+                &sender,
+                &serde_json::json!({"id": format!("urn:e:{n}"), "type": "Create"}),
+            )
+            .await
+            .unwrap();
+    }
+    store.trim_inbox(20).await.unwrap();
+    assert_eq!(store.inbox_count().await.unwrap(), 20);
+    for n in 0..5 {
+        assert!(
+            store
+                .get_inbox(&format!("urn:l:{n}"))
+                .await
+                .unwrap()
+                .is_some(),
+            "legitimate row {n} was evicted"
+        );
+    }
+}
+
+/// Property: an owner post never grows the delivery queue past its cap.
+#[tokio::test]
+async fn owner_fan_out_respects_the_queue_cap() {
+    use solid_pod_rs_activitypub::inbox::MAX_DELIVERY_QUEUE;
+    use solid_pod_rs_activitypub::{handle_outbox, Store};
+    let (store, _dir): (Store, _) = file_store().await;
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?1) \
+         INSERT INTO delivery_queue (activity_id, inbox_url, attempts, next_retry, host) \
+         SELECT 'urn:fill:' || i, 'https://h.example/inbox', 0, CURRENT_TIMESTAMP, 'h.example' FROM n",
+    )
+    .bind(MAX_DELIVERY_QUEUE - 2)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let actor =
+        solid_pod_rs_activitypub::actor::render_actor("https://pod.example", "me", "Me", None, "P");
+    for n in 0..5 {
+        store
+            .add_follower(
+                &actor.id,
+                &format!("f{n}"),
+                Some(&format!("https://f{n}.example/i")),
+            )
+            .await
+            .unwrap();
+    }
+    let d = handle_outbox(
+        &store,
+        &actor,
+        serde_json::json!({"type": "Create", "object": {"type": "Note"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(d.queued_inboxes, 2, "only the free room is used");
+    assert_eq!(
+        store.delivery_queue_len().await.unwrap(),
+        MAX_DELIVERY_QUEUE
+    );
+}

@@ -395,19 +395,26 @@ impl DeliveryWorker {
     /// URLs. This is the fan-out entry point used by outbox POST and
     /// matches the JSS v0.0.67 `deliverToFollowers` pattern.
     ///
-    /// Returns the number of inboxes enqueued.
+    /// Returns the number of inboxes enqueued, which is fewer than `inboxes`
+    /// when the queue reaches [`crate::inbox::MAX_DELIVERY_QUEUE`].
     pub async fn enqueue_to_inboxes(
         &self,
         activity_id: &str,
         inboxes: &[String],
     ) -> Result<usize, crate::error::OutboxError> {
+        let mut queued = 0;
         for inbox in inboxes {
-            self.store
-                .enqueue_delivery(activity_id, inbox)
+            let row = self
+                .store
+                .try_enqueue_delivery(activity_id, inbox, crate::inbox::MAX_DELIVERY_QUEUE)
                 .await
                 .map_err(crate::error::OutboxError::Storage)?;
+            if row.is_none() {
+                break;
+            }
+            queued += 1;
         }
-        Ok(inboxes.len())
+        Ok(queued)
     }
 
     /// Long-running poller. Every `tick` (or as soon as an attempt finishes) it
