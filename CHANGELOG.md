@@ -132,6 +132,9 @@ API changes, which the pre-release line permits but which a caret requirement su
   `webrtc`); the first segment of a configured mount path is now refused too (case-insensitively) while that service
   is mounted.
 
+- The 5xx logger (`ErrorLoggingMiddleware`) is now the outermost middleware, as its comment always said (AW1-07). It
+  had been wrapped first, which in actix makes it the innermost; no response changes.
+
 ### Changed
 
 - **Behaviour change: `/.well-known/solid` from the server names no `solid_oidc_issuer` (SP-WELLKNOWN-OIDC-ISSUER).**

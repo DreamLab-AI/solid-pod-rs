@@ -78,12 +78,16 @@
 //!
 //! ## Middleware stack (applied in order)
 //!
-//! 1. `NormalizePath` -- collapse `//` and decode %-encoded segments.
-//! 2. `PathTraversalGuard` -- defence-in-depth `..` re-check.
-//! 3. `DotfileGuard` -- rejects `.env` etc unless on the allowlist.
-//! 4. `PayloadConfig` -- enforces `JSS_MAX_REQUEST_BODY` body cap.
-//! 5. `ErrorLoggingMiddleware` -- structured 5xx logging.
-//! 6. WAC-on-write -- PUT/POST/PATCH/DELETE require a write/append grant.
+//! Outermost first, as a request meets them:
+//!
+//! 1. `ErrorLoggingMiddleware` -- structured 5xx logging of every response.
+//! 2. `DotfileGuard` -- rejects `.env` etc unless on the allowlist, and
+//!    refuses a `Host` outside `allowed_hosts`.
+//! 3. `PathTraversalGuard` -- defence-in-depth `..` re-check.
+//! 4. `NormalizePath` -- collapse `//` (trailing slash kept).
+//! 5. `CorsHeaders` -- the JSS CORS envelope.
+//! 6. `PayloadConfig` -- enforces `JSS_MAX_REQUEST_BODY` body cap.
+//! 7. WAC -- every handler checks the grant its method needs.
 //!
 //! ## Security posture (closeout, 0.5.0-alpha.4)
 //!
@@ -6783,11 +6787,6 @@ pub fn build_app(
     let mut app = App::new()
         .app_data(web::Data::new(state.clone()))
         .app_data(web::PayloadConfig::new(body_cap))
-        // Sprint 11 (row 158): outermost layer so it observes every
-        // response — including those that short-circuited in inner
-        // guards. Wrapping first means `wrap()` applies it last in
-        // actix's stack order.
-        .wrap(ErrorLoggingMiddleware)
         .wrap(CorsHeaders { allowed_origins })
         // `MergeOnly` collapses duplicate slashes (//a → /a) without
         // stripping the trailing slash, which is the container/resource
@@ -6801,7 +6800,13 @@ pub fn build_app(
                     trust_proxy: state.trust_proxy,
                 })
                 .with_notifications_route(state.notifications.is_some()),
-        );
+        )
+        // Sprint 11 (row 158): the outermost layer, so it observes every
+        // response, including one a guard above short-circuited and an error
+        // an inner layer returned. In actix the LAST `wrap()` is the
+        // outermost (AW1-07: it was wrapped first, which made it the
+        // innermost, next to the routes).
+        .wrap(ErrorLoggingMiddleware);
 
     // CORS / rate-limit: middleware is driven by the library types from
     // S7-A. We register pass-through headers when the env-driven policy
@@ -7126,6 +7131,28 @@ pub fn build_app(
 // ---------------------------------------------------------------------------
 // Tests — sat-gating loop closure (PaymentCondition wired to real ledger)
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod pod_name_tests {
+    use super::*;
+
+    /// SP-REMOTESTORAGE-RESIDUALS: a custom `--nostr-path` or `--webrtc-path`
+    /// is reserved while mounted, as the defaults are always.
+    #[test]
+    fn a_custom_mount_path_is_a_reserved_pod_name() {
+        let storage: Arc<dyn Storage> = Arc::new(solid_pod_rs::storage::memory::MemoryBackend::new());
+        let mut st = AppState::new(storage);
+        assert!(pod_name_allowed(&st, "myrelay"));
+        assert!(pod_name_allowed(&st, "signal"));
+        st.nostr = Some(nostr_mount::NostrMount::new("/myrelay", 10).unwrap());
+        st.webrtc = Some(webrtc_mount::WebRtcMount::new("/Signal/ws").unwrap());
+        assert!(!pod_name_allowed(&st, "myrelay"));
+        assert!(!pod_name_allowed(&st, "MyRelay"));
+        assert!(!pod_name_allowed(&st, "signal"));
+        assert!(pod_name_allowed(&st, "alice"));
+        assert!(!pod_name_allowed(&st, "relay"), "a default stays reserved");
+    }
+}
 
 #[cfg(test)]
 mod payment_gating_tests {
