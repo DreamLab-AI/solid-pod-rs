@@ -147,10 +147,25 @@ use std::time::{Duration, Instant};
 use super::nip98::{Nip98Verified, Nip98Window};
 pub use super::replay_store::{ReplayError, ReplayScope};
 
-/// Default [`Nip98GuardConfig::max_entries`]: 65,536 live ids in all (a few
-/// tens of MB at most). On-time clients keep an id about 60 s, so this holds
-/// about 1,000 distinct NIP-98 requests a second before new ids are refused.
+/// Default [`Nip98GuardConfig::max_entries`]: 65,536 live ids in all. On-time
+/// clients keep an id about 60 s, so this holds about 1,000 distinct NIP-98
+/// requests a second before new ids are refused.
+///
+/// Memory at the bound, as measured by the independent review of 2026-12-21
+/// (r15) with a counting allocator: about 850 bytes per live id for a
+/// fresh-key flood from one source (53 MiB at 65,536), about 1.2 KiB per id
+/// in the worst case, a distinct IPv6 /64 per id (75 MiB). Hash-map capacity
+/// is released after a purge that leaves the guard mostly empty.
 pub const DEFAULT_MAX_ENTRIES: usize = 65_536;
+
+/// The largest [`Nip98GuardConfig::max_entries`] that
+/// [`Nip98GuardConfig::try_from_env`] accepts: 1,048,576 live ids, 16 times
+/// the default. At the review's worst-case 1,207 bytes per id that is about
+/// 1.2 GiB, the most a single-process guard should hold on a small host;
+/// a deployment that needs more is past what one process-local guard is for.
+/// Above it the server refuses to start, and [`Nip98GuardConfig::from_env`]
+/// holds the ceiling, with an error logged.
+pub const MAX_ENTRIES_CEILING: usize = 1_048_576;
 
 /// Default [`Nip98GuardConfig::max_per_key`]: 1,024 live ids per signing key,
 /// about 17 requests a second sustained from one on-time client.
@@ -169,11 +184,12 @@ pub const DEFAULT_MAX_PER_NETWORK: usize = 8_192;
 /// to 9).
 pub const DEFAULT_SESSION_MAX_USES: u32 = 32;
 
-/// The smallest global bound, as a multiple of
-/// [`Nip98GuardConfig::max_per_network`], that
-/// [`Nip98GuardConfig::from_env`] accepts: below it a few networks reach the
-/// bound and refuse everyone's new credentials. A smaller value is raised,
-/// with a warning.
+/// How many networks, each at its cap, it must take to reach the global
+/// bound: [`Nip98GuardConfig::from_env`] lowers
+/// [`Nip98GuardConfig::max_per_network`] to `max_entries / 8` when it is
+/// larger (and [`Nip98GuardConfig::max_per_address`] to at most the
+/// per-network cap), with a warning naming the old and new values. The bound
+/// itself is never raised, so it always bounds memory.
 pub const MIN_NETWORKS_AT_BOUND: usize = 8;
 
 /// Environment variable for [`Nip98GuardConfig::max_entries`].
@@ -340,15 +356,121 @@ impl Default for Nip98GuardConfig {
     }
 }
 
+/// A guard configuration the server must not start with
+/// ([`Nip98GuardConfig::try_from_env`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum GuardConfigError {
+    /// [`ENV_MAX_ENTRIES`] is above [`MAX_ENTRIES_CEILING`].
+    #[error(
+        "{ENV_MAX_ENTRIES}={configured} is above the NIP-98 replay guard's ceiling of \
+         {MAX_ENTRIES_CEILING} live ids (about 1.2 GiB at worst); set it to at most \
+         {MAX_ENTRIES_CEILING}"
+    )]
+    AboveCeiling {
+        /// The value configured.
+        configured: usize,
+    },
+}
+
+/// Warn once per process for each kind of configuration adjustment, however
+/// many times the configuration is read (the server, the forge and the git
+/// bridge each read it).
+fn warn_once(flag: &std::sync::atomic::AtomicBool) -> bool {
+    !flag.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+static WARNED_NETWORK_LOWERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WARNED_ADDRESS_LOWERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WARNED_CEILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Nip98GuardConfig {
+    /// [`Self::try_from_env`], except that a global bound above
+    /// [`MAX_ENTRIES_CEILING`] is held at the ceiling, with an error logged,
+    /// instead of being refused. For library embedders; the server calls
+    /// [`Self::try_from_env`] at start-up and refuses to start instead.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let mut cfg = Self::read_env();
+        if cfg.max_entries > MAX_ENTRIES_CEILING {
+            if warn_once(&WARNED_CEILING) {
+                tracing::error!(
+                    variable = ENV_MAX_ENTRIES,
+                    configured = cfg.max_entries,
+                    held_at = MAX_ENTRIES_CEILING,
+                    "NIP-98 replay guard: the global bound is above its ceiling; holding it at \
+                     the ceiling"
+                );
+            }
+            cfg.max_entries = MAX_ENTRIES_CEILING;
+        }
+        cfg.fit_caps_to_bound()
+    }
+
     /// The defaults, overridden by [`Nip98Window::from_env`] and the
     /// `ENV_*` variables of this module. An unparseable or zero value is
     /// ignored. The two retired variables ([`ENV_LEGACY_TTL_SECS`],
-    /// [`ENV_LEGACY_MAX_SIZE`]) are ignored with a warning. A global bound
-    /// below [`MIN_NETWORKS_AT_BOUND`] × `max_per_network`, or below
-    /// `max_per_address`, is raised to that floor with a warning.
-    #[must_use]
-    pub fn from_env() -> Self {
+    /// [`ENV_LEGACY_MAX_SIZE`]) are ignored with a warning.
+    ///
+    /// The global bound is what was set (or [`DEFAULT_MAX_ENTRIES`]) and is
+    /// never raised, so it always bounds memory. Instead, a per-network cap
+    /// above `max_entries / `[`MIN_NETWORKS_AT_BOUND`] is lowered to it, and
+    /// a per-address cap above the per-network cap is lowered to that, each
+    /// with a warning (once per process) naming the old and new values.
+    ///
+    /// # Errors
+    ///
+    /// [`GuardConfigError::AboveCeiling`] when [`ENV_MAX_ENTRIES`] is above
+    /// [`MAX_ENTRIES_CEILING`].
+    pub fn try_from_env() -> Result<Self, GuardConfigError> {
+        let cfg = Self::read_env();
+        if cfg.max_entries > MAX_ENTRIES_CEILING {
+            return Err(GuardConfigError::AboveCeiling {
+                configured: cfg.max_entries,
+            });
+        }
+        Ok(cfg.fit_caps_to_bound())
+    }
+
+    /// Lower the per-network cap to `max_entries / 8` and the per-address
+    /// cap to at most the per-network cap, warning once per process for
+    /// each. The global bound is left as it is.
+    fn fit_caps_to_bound(mut self) -> Self {
+        let network_cap = (self.max_entries / MIN_NETWORKS_AT_BOUND).max(1);
+        if self.max_per_network > network_cap {
+            if warn_once(&WARNED_NETWORK_LOWERED) {
+                tracing::warn!(
+                    variable = ENV_MAX_PER_NETWORK,
+                    configured = self.max_per_network,
+                    lowered_to = network_cap,
+                    max_entries = self.max_entries,
+                    "NIP-98 replay guard: per-network cap lowered to max_entries / \
+                     {MIN_NETWORKS_AT_BOUND}, so at least {MIN_NETWORKS_AT_BOUND} networks are \
+                     needed to reach the global bound; raise {ENV_MAX_ENTRIES} (memory: about \
+                     1.2 KiB per id at worst) to keep the larger cap"
+                );
+            }
+            self.max_per_network = network_cap;
+        }
+        if self.max_per_address > self.max_per_network {
+            if warn_once(&WARNED_ADDRESS_LOWERED) {
+                tracing::warn!(
+                    variable = ENV_MAX_PER_ADDRESS,
+                    configured = self.max_per_address,
+                    lowered_to = self.max_per_network,
+                    "NIP-98 replay guard: per-address cap lowered to the per-network cap"
+                );
+            }
+            self.max_per_address = self.max_per_network;
+        }
+        self
+    }
+
+    /// The configuration as the environment sets it, before any cap is
+    /// fitted to the bound.
+    fn read_env() -> Self {
         fn read<T: std::str::FromStr + PartialEq + Default>(name: &str, default: T) -> T {
             std::env::var(name)
                 .ok()
@@ -371,35 +493,14 @@ impl Nip98GuardConfig {
             );
         }
         let d = Self::default();
-        let mut cfg = Self {
+        Self {
             window: Nip98Window::from_env(),
             max_entries: read(ENV_MAX_ENTRIES, d.max_entries),
             max_per_key: read(ENV_MAX_PER_KEY, d.max_per_key),
             max_per_address: read(ENV_MAX_PER_ADDRESS, d.max_per_address),
             max_per_network: read(ENV_MAX_PER_NETWORK, d.max_per_network),
             session_max_uses: read(ENV_SESSION_MAX_USES, d.session_max_uses),
-        };
-        let floor = cfg.min_entries();
-        if cfg.max_entries < floor {
-            tracing::warn!(
-                variable = ENV_MAX_ENTRIES,
-                configured = cfg.max_entries,
-                raised_to = floor,
-                "NIP-98 replay guard: global bound below {MIN_NETWORKS_AT_BOUND} x the per-network \
-                 cap (or below the per-address cap); raised so a few networks cannot refuse \
-                 everyone's new credentials"
-            );
-            cfg.max_entries = floor;
         }
-        cfg
-    }
-
-    /// The smallest global bound [`Self::from_env`] accepts for these caps.
-    #[must_use]
-    pub fn min_entries(&self) -> usize {
-        self.max_per_network
-            .saturating_mul(MIN_NETWORKS_AT_BOUND)
-            .max(self.max_per_address)
     }
 
     fn normalised(mut self) -> Self {
@@ -511,6 +612,10 @@ impl Bucket {
         }
     }
 }
+
+/// Hash-map capacity (slots) below which the guard never bothers to shrink a
+/// map after a purge.
+const SHRINK_FLOOR: usize = 1_024;
 
 /// `p` when it holds `cap` or more live ids.
 fn full_partition(p: Option<&Partition>, cap: usize) -> Option<&Partition> {
@@ -638,7 +743,28 @@ impl State {
             self.remove(&id);
             removed += 1;
         }
+        if removed > 0 {
+            self.release_spare_capacity();
+        }
         removed
+    }
+
+    /// Give back hash-map capacity a flood left behind: a map never shrinks
+    /// on its own, so without this the memory of the largest flood is held
+    /// for the life of the process. A map is rebuilt at twice its length once
+    /// it is less than a quarter full (and above [`SHRINK_FLOOR`] slots), so
+    /// the cost is amortised over the removals that emptied it.
+    fn release_spare_capacity(&mut self) {
+        fn shrink<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, V>) {
+            let capacity = map.capacity();
+            if capacity > SHRINK_FLOOR && map.len() < capacity / 4 {
+                map.shrink_to(map.len().saturating_mul(2));
+            }
+        }
+        shrink(&mut self.entries);
+        shrink(&mut self.keys);
+        shrink(&mut self.addresses);
+        shrink(&mut self.networks);
     }
 
     /// Seconds until the oldest live id expires, so a global slot frees.
@@ -1246,6 +1372,35 @@ mod tests {
         g.admit_session(&strict, ip("192.0.2.1"), 100).unwrap();
         assert!(g.admit_session(&strict, ip("192.0.2.1"), 100).is_err());
         assert_eq!(g.len(), 3, "re-uses take no extra slot");
+    }
+
+    /// Review r15, finding 4: hash maps never shrink on their own, so a
+    /// flood's memory used to be held for the life of the process.
+    #[test]
+    fn r15_f4_a_purge_that_empties_the_guard_releases_map_capacity() {
+        let g = Nip98ReplayGuard::new(Nip98GuardConfig::default());
+        for i in 0..20_000u32 {
+            // A distinct /48 (and so /64) per id: the review's worst case.
+            let ip: IpAddr = std::net::Ipv6Addr::new(0x2001, 0xdb8, i as u16, 0, 0, 0, 0, 1).into();
+            g.admit(
+                &verified(&i.to_string(), &format!("k{i}"), 100, "GET"),
+                Some(ip),
+                100,
+            )
+            .unwrap();
+        }
+        let before = g.lock().entries.capacity();
+        assert!(before >= 20_000);
+        assert_eq!(g.purge_expired(1_000), 20_000);
+        let s = g.lock();
+        assert!(
+            s.entries.capacity() <= SHRINK_FLOOR,
+            "{}",
+            s.entries.capacity()
+        );
+        assert!(s.keys.capacity() <= SHRINK_FLOOR);
+        assert!(s.addresses.capacity() <= SHRINK_FLOOR);
+        assert!(s.networks.capacity() <= SHRINK_FLOOR);
     }
 
     #[test]

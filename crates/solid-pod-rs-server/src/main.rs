@@ -415,6 +415,14 @@ async fn main() -> anyhow::Result<()> {
     }
     cfg.validate().map_err(anyhow::Error::msg)?;
 
+    // The NIP-98 replay guard's global bound bounds memory; above its
+    // ceiling the server refuses to start rather than run with a bound the
+    // host cannot hold (review r15, finding 4).
+    if let Err(e) = solid_pod_rs::auth::replay_guard::Nip98GuardConfig::try_from_env() {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
+
     if cli.acl_layout_report {
         let StorageBackendConfig::Fs { root } = &cfg.storage else {
             anyhow::bail!("--acl-layout-report needs the filesystem storage backend");
