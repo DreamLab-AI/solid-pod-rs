@@ -120,7 +120,9 @@ pub(crate) async fn run_at(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> Result<Out, ForgeError> {
-    run_command(command(cwd, git_dir, args, envs, ""), args).await
+    // Boxed: the spawn-and-read future is large, and the merge and fork
+    // paths nest many of these; on the stack it overflowed a 2 MiB test thread.
+    Box::pin(run_command(command(cwd, git_dir, args, envs, ""), args)).await
 }
 
 /// [`run_at`] allowing the `file` transport and no other: for the fork's
@@ -130,7 +132,7 @@ pub(crate) async fn run_at_file(
     git_dir: Option<&Path>,
     args: &[&str],
 ) -> Result<Out, ForgeError> {
-    run_command(command(cwd, git_dir, args, &[], "file"), args).await
+    Box::pin(run_command(command(cwd, git_dir, args, &[], "file"), args)).await
 }
 
 /// The command [`run_at`] and [`run_at_file`] spawn, with `protocols` as the
