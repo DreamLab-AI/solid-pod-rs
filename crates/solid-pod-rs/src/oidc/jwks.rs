@@ -51,6 +51,11 @@ use crate::security::ssrf::SsrfPolicy;
 /// stay well below typical HTTP handler budgets.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Largest discovery document or JWKS body accepted, in bytes. Real
+/// documents are a few kilobytes; the cap stops a hostile OP from making
+/// the pod buffer an arbitrarily large response.
+const MAX_FETCH_BODY_BYTES: usize = 256 * 1024;
+
 /// Default cache TTL for both discovery docs and JWKS, matching JSS.
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(900);
 
@@ -218,6 +223,35 @@ fn pinned_client(
         .build()
 }
 
+/// Read a response body, refusing more than [`MAX_FETCH_BODY_BYTES`]. A
+/// declared `Content-Length` over the cap is refused before any read; the
+/// chunked read enforces the same cap when the length is absent or false.
+async fn read_capped(mut resp: reqwest::Response, what: &str) -> Result<Vec<u8>, PodError> {
+    let too_large = || {
+        PodError::Backend(format!(
+            "{what} body too large (over {MAX_FETCH_BODY_BYTES} bytes)"
+        ))
+    };
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_FETCH_BODY_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| PodError::Backend(format!("{what} read failed: {e}")))?
+    {
+        if body.len() + chunk.len() > MAX_FETCH_BODY_BYTES {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Fetch the OP's OIDC discovery document with SSRF enforcement and
 /// issuer-fixation validation. The returned doc is *not* cached — call
 /// [`CachedFetcher::config`] if you want caching.
@@ -272,9 +306,8 @@ pub async fn fetch_oidc_config(
             resp.status()
         )));
     }
-    let doc: OidcDiscoveryDoc = resp
-        .json()
-        .await
+    let bytes = read_capped(resp, "discovery").await?;
+    let doc: OidcDiscoveryDoc = serde_json::from_slice(&bytes)
         .map_err(|e| PodError::Backend(format!("discovery parse failed: {e}")))?;
 
     // Issuer-fixation defence (OIDC Core §3, RFC 8414 §3.3). A
@@ -339,9 +372,8 @@ pub async fn fetch_jwks(
             resp.status()
         )));
     }
-    let set: JwkSet = resp
-        .json()
-        .await
+    let bytes = read_capped(resp, "jwks").await?;
+    let set: JwkSet = serde_json::from_slice(&bytes)
         .map_err(|e| PodError::Backend(format!("jwks parse failed: {e}")))?;
 
     debug!(issuer = %canonical_issuer(issuer), keys = set.keys.len(), "fetched JWKS");

@@ -270,3 +270,52 @@ async fn oidc_jwks_issuer_fixation_check() {
         "expected issuer-fixation error, got: {msg}"
     );
 }
+
+// --- body size cap and discovery reuse (w9-oidc) -------------------------
+
+fn discovery_body(base: &str) -> serde_json::Value {
+    json!({
+        "issuer": base,
+        "jwks_uri": format!("{base}/jwks"),
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token")
+    })
+}
+
+/// A discovery document larger than the cap is refused rather than buffered.
+#[tokio::test]
+async fn oidc_discovery_refuses_oversized_body() {
+    let issuer = MockServer::start().await;
+    let mut doc = discovery_body(&issuer.uri());
+    doc["padding"] = json!("x".repeat(2 * 1024 * 1024));
+    Mock::given(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(doc))
+        .mount(&issuer)
+        .await;
+    let policy = SsrfPolicy::new().with_allowlist(vec!["127.0.0.1".into()]);
+    let err = fetch_oidc_config(&Url::parse(&issuer.uri()).unwrap(), &policy, &Client::new())
+        .await
+        .expect_err("oversized discovery body must be refused");
+    assert!(err.to_string().contains("too large"), "{err}");
+}
+
+/// A JWKS larger than the cap is refused rather than buffered.
+#[tokio::test]
+async fn oidc_jwks_refuses_oversized_body() {
+    let issuer = MockServer::start().await;
+    Mock::given(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(discovery_body(&issuer.uri())))
+        .mount(&issuer)
+        .await;
+    Mock::given(path("/jwks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "keys": [], "padding": "x".repeat(2 * 1024 * 1024)
+        })))
+        .mount(&issuer)
+        .await;
+    let policy = SsrfPolicy::new().with_allowlist(vec!["127.0.0.1".into()]);
+    let err = fetch_jwks(&Url::parse(&issuer.uri()).unwrap(), &policy, &Client::new())
+        .await
+        .expect_err("oversized JWKS body must be refused");
+    assert!(err.to_string().contains("too large"), "{err}");
+}
