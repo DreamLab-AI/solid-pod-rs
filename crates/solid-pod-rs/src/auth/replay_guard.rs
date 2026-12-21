@@ -71,28 +71,81 @@
 //! (an HTTP server answers `429` with `Retry-After`); the global bound refuses
 //! everyone.
 //!
-//! # How long an id is kept
+//! # How long an id is kept, and what a clock step costs
 //!
-//! An event verifies while `now <= created_at + max_age_secs`
-//! ([`Nip98Window::valid_until`](crate::auth::nip98::Nip98Window::valid_until)),
-//! so its id is kept until then and no longer: about 60 s for a client whose
-//! clock is right, at most `max_future_secs + max_age_secs` (120 s at the
-//! default ±60 s window) for an event dated ahead. Expiry is judged on the
-//! same Unix clock the verifier uses, but against the **latest** time the
-//! guard has been given, never a reading that stepped back below it; and an
-//! event whose window ended before that latest time is refused
+//! An event verifies while `created_at - max_future_secs <= now <= created_at
+//! + max_age_secs`; its window ends at `created_at + max_age_secs`
+//! ([`Nip98Window::valid_until`](crate::auth::nip98::Nip98Window::valid_until)).
+//! The guard keeps an id until the clock reading it is given passes that
+//! window end: about 60 s for a client whose clock is right, at most
+//! `max_future_secs + max_age_secs` (120 s at the default ±60 s window) for
+//! an event dated ahead. When it forgets an id it first records the id's
+//! window end in a set of **forgotten window ends** (whole seconds, held as
+//! at most 64 disjoint ranges). An event whose window end is in that set, or
+//! before the reading, is refused
 //! ([`ReplayError::WindowPassed`](crate::auth::replay_store::ReplayError::WindowPassed)).
-//! So an id is never forgotten while its event can still be admitted,
-//! whatever the clock does: a step forward and back, a step back after an id
-//! expired, or [`Nip98ReplayGuard::purge_expired`](crate::auth::replay_guard::Nip98ReplayGuard::purge_expired)
-//! given a later time. The cost: after the clock steps back by `D` seconds,
-//! events signed at the stepped-back clock are refused for about `D − 60`
-//! seconds (an event signed now is admitted once its window, `created_at +
-//! 60`, reaches the latest time seen). **Restart the server to recover**: a
-//! restart clears it, and the start rule is then harmless because the start
-//! is the corrected clock. Each such refusal is counted
+//!
+//! **Why an id is never accepted again after it was admitted, while its event
+//! still verifies, whatever the clock does.** An admitted id is either still
+//! held, and a second presentation is
+//! [`ReplayError::Replayed`](crate::auth::replay_store::ReplayError::Replayed),
+//! or it was forgotten, and its window end was put in the set before it was
+//! dropped. The set never shrinks: adjacent seconds join one range, and past
+//! 64 ranges the two closest are joined (a gap wholly behind the current
+//! reading first), which only ever adds seconds. The window end is fixed by
+//! the signed `created_at`, so a re-presented event has the same window end
+//! and is refused at every later reading. Nothing here assumes readings only
+//! go forward:
+//!
+//! * **forward, then back.** A reading `D` seconds ahead forgets every id
+//!   whose window ended before it, recording those window ends (at most
+//!   `T + 120` for ids admitted at true readings up to `T`). After the
+//!   correction those events verify again, and are refused because their
+//!   window ends are in the set. An id admitted during the forward period is
+//!   held until the corrected clock passes its window end, so it stays a
+//!   replay; if a later forward reading forgot it, its window end is in the
+//!   set too.
+//! * **back only.** Ids whose window had not ended at the earlier reading are
+//!   still held; ids forgotten before the step are in the set.
+//! * [`Nip98ReplayGuard::purge_expired`](crate::auth::replay_guard::Nip98ReplayGuard::purge_expired)
+//!   given a later time is a forward reading, as above.
+//!
+//! **What a correction costs.** A client whose clock lags by `L` seconds (`0
+//! <= L <= 60`) signing at reading `t` produces an event whose window ends at
+//! `t - L + 60`, never before `t`. Forgotten window ends at or after `t` have
+//! only two sources: ids admitted before the step (window ends at most `T +
+//! 120`, `T` being the last reading before it), and ids both admitted and
+//! forgotten during the forward period (window ends between its first and its
+//! last reading). Ids forgotten after the correction have window ends before
+//! the current reading. So, after a correction to a reading `t >= T`:
+//!
+//! * honest events are refused only while `t - L + 60 <= T + 120`: **at most
+//!   `60 + L` seconds, so at most 120 s, after the last reading before the
+//!   step, whatever its size**; at most `L` seconds when every event admitted
+//!   before the step was on time, and only for events whose window end falls
+//!   on a second where an id was forgotten. The rule this replaces refused
+//!   every event for about `D - 60` seconds (3,530 s after a one-hour step).
+//! * when the corrected clock reaches the forward period's readings again
+//!   (about `D` seconds later), an honest event whose window end falls on a
+//!   second where an id admitted in the forward period was forgotten is
+//!   refused: **at most the length of the forward period**, and not at all if
+//!   no such id was forgotten during it (a forward period shorter than the
+//!   lives of the ids admitted in it).
+//! * ids admitted during the forward period are held against their
+//!   partitions and the global bound until the corrected clock passes their
+//!   window ends (up to `D + 120` seconds); the replaced rule held them as
+//!   long.
+//! * the bound needs the 64 ranges to suffice: more than 63 separate ranges
+//!   of forgotten window ends lying ahead of the reading, each further apart
+//!   than the gap the step left, would make the guard join that gap and
+//!   refuse across it. That takes a forward period at least 64 times longer
+//!   than the step.
+//!
+//! A restart clears the set (and every held id; see the restart rule below).
+//! The refusals are counted
 //! ([`Nip98GuardStats::window_refusals`](crate::auth::replay_guard::Nip98GuardStats::window_refusals))
-//! and logged at most once per [`GUARD_WARNING_INTERVAL`](crate::auth::replay_guard::GUARD_WARNING_INTERVAL).
+//! and logged at most once per
+//! [`GUARD_WARNING_INTERVAL`](crate::auth::replay_guard::GUARD_WARNING_INTERVAL).
 //!
 //! # The global bound: refuse, never evict
 //!
@@ -169,8 +222,10 @@
 //!   restart instant (a client clock running ahead) can still be used once
 //!   more, and **every replica allows one use** of a captured event within
 //!   its remaining window (at most 120 s).
-//! * Replay protection relies on the clock it is given: a step back makes
-//!   honest events fail until it catches up, never the reverse.
+//! * Replay protection relies on the clock it is given: after a server clock
+//!   that ran ahead is corrected, honest events can be refused for up to
+//!   about 120 s, and again for at most the length of the forward period
+//!   when the clock reaches it (see above); never the reverse.
 //! * Everything depends on the proxy honestly writing the last
 //!   `X-Forwarded-For` entry when `--trust-proxy` is on.
 //! * Memory at the default bound: about 53 MiB for a fresh-key flood (about
@@ -917,6 +972,10 @@ impl Bucket {
 /// treated as dated before it ([`Nip98GuardConfig::refuse_before_start`]).
 const START_GRACE_SECS: u64 = 1;
 
+/// The most disjoint ranges of forgotten window ends the guard holds; past
+/// it the two closest ranges are joined (see the module documentation).
+const MAX_FORGOTTEN_RANGES: usize = 64;
+
 /// Hash-map capacity (slots) below which the guard never bothers to shrink a
 /// map after a purge.
 const SHRINK_FLOOR: usize = 1_024;
@@ -1012,10 +1071,15 @@ struct State {
     stats: Nip98GuardStats,
     last_warning: [Option<Instant>; 6],
     /// The latest Unix time this guard has been given (by an admission or
-    /// [`Nip98ReplayGuard::purge_expired`]). Ids are purged against it, and
-    /// an event whose window ended before it is refused, so a clock that
-    /// steps back cannot bring back an event whose id was forgotten.
-    high_water: u64,
+    /// [`Nip98ReplayGuard::purge_expired`]): for the backward-step warning
+    /// and the restart rule's first window. Ids are purged against the
+    /// reading given, not this.
+    latest: u64,
+    /// Forgotten window ends: disjoint, non-adjacent inclusive ranges of
+    /// Unix seconds, `start -> end`. Every purged id's window end is added
+    /// before the id is dropped and nothing is ever removed, so an event
+    /// whose window end is here may have had its id forgotten and is refused.
+    forgotten: BTreeMap<u64, u64>,
     /// Logged once: a loopback or private peer reached the guard with no
     /// trusted forwarded address.
     warned_unforwarded: bool,
@@ -1039,16 +1103,74 @@ impl State {
     /// more than a second behind it is a backward clock step, logged at most
     /// once per [`GUARD_WARNING_INTERVAL`].
     fn observe(&mut self, now: u64) -> u64 {
-        if now.saturating_add(1) < self.high_water && self.warn_due(Warning::Clock) {
+        if now.saturating_add(1) < self.latest && self.warn_due(Warning::Clock) {
             tracing::warn!(
-                behind_secs = self.high_water - now,
+                behind_secs = self.latest - now,
                 "NIP-98 replay guard: the clock is behind the latest time this guard has seen; \
-                 events whose window ended before that time are refused until the clock \
-                 catches up"
+                 ids admitted since are kept until it catches up, and events whose window ends \
+                 where ids were already forgotten are refused"
             );
         }
-        self.high_water = self.high_water.max(now);
-        self.high_water
+        self.latest = self.latest.max(now);
+        self.latest
+    }
+
+    /// Add the window end `at` of an id about to be forgotten to
+    /// [`State::forgotten`]. `now` is the reading, used only to choose which
+    /// ranges to join past [`MAX_FORGOTTEN_RANGES`].
+    fn forget(&mut self, at: u64, now: u64) {
+        if let Some((&start, &end)) = self.forgotten.range(..=at).next_back() {
+            if end >= at {
+                return;
+            }
+            if end + 1 == at {
+                let end = at
+                    .checked_add(1)
+                    .and_then(|next| self.forgotten.remove(&next))
+                    .unwrap_or(at);
+                self.forgotten.insert(start, end);
+                return;
+            }
+        }
+        let end = at
+            .checked_add(1)
+            .and_then(|next| self.forgotten.remove(&next))
+            .unwrap_or(at);
+        self.forgotten.insert(at, end);
+        if self.forgotten.len() > MAX_FORGOTTEN_RANGES {
+            self.join_closest_ranges(now);
+        }
+    }
+
+    /// Join two neighbouring forgotten ranges, filling the gap between them
+    /// (which only adds refused seconds): a gap wholly behind `now` first,
+    /// since no event that verifies now has its window end there; otherwise
+    /// the narrowest gap.
+    fn join_closest_ranges(&mut self, now: u64) {
+        let mut best: Option<(u64, u64, u64)> = None;
+        let mut previous: Option<(u64, u64)> = None;
+        for (&start, &end) in &self.forgotten {
+            if let Some((left, left_end)) = previous {
+                let cost = if start <= now { 0 } else { start - left_end };
+                if best.is_none_or(|(c, _, _)| cost < c) {
+                    best = Some((cost, left, start));
+                }
+            }
+            previous = Some((start, end));
+        }
+        if let Some((_, left, right)) = best {
+            if let Some(right_end) = self.forgotten.remove(&right) {
+                self.forgotten.insert(left, right_end);
+            }
+        }
+    }
+
+    /// The end of the forgotten range holding the window end `at`, if any.
+    fn forgotten_through(&self, at: u64) -> Option<u64> {
+        self.forgotten
+            .range(..=at)
+            .next_back()
+            .and_then(|(_, &end)| (end >= at).then_some(end))
     }
 
     fn insert(&mut self, id: String, entry: Entry) {
@@ -1090,7 +1212,8 @@ impl State {
         Some(entry)
     }
 
-    /// Drop every id whose event no longer verifies at `now`.
+    /// Drop every id whose event no longer verifies at `now`, recording its
+    /// window end in [`State::forgotten`] first.
     fn purge(&mut self, now: u64) -> usize {
         let mut removed = 0;
         while let Some((&at, id)) = self.order.first_key_value() {
@@ -1098,6 +1221,7 @@ impl State {
                 break;
             }
             let id = id.clone();
+            self.forget(at.0, now);
             self.remove(&id);
             removed += 1;
         }
@@ -1250,15 +1374,15 @@ impl Nip98ReplayGuard {
     /// returns how many. [`Self::admit`] does this itself; call it to release
     /// memory when idle.
     ///
-    /// `now` must be the verifier's own clock reading, the one passed to
-    /// [`Self::admit`]: the guard remembers the latest time it is given and
-    /// from then on refuses every event whose window ended before it
-    /// ([`ReplayError::WindowPassed`]), so a later time here than the
-    /// verifier's makes honest events fail until the clock catches up.
+    /// `now` should be the verifier's own clock reading, the one passed to
+    /// [`Self::admit`]. A later time forgets ids early; their window ends are
+    /// recorded, so those events are still refused
+    /// ([`ReplayError::WindowPassed`]), and so is an honest event whose
+    /// window end falls on one of those seconds until the clock passes it.
     pub fn purge_expired(&self, now: u64) -> usize {
         let mut s = self.lock();
-        let latest = s.observe(now);
-        s.purge(latest)
+        s.observe(now);
+        s.purge(now)
     }
 
     /// Record a verified event as used; [`Self::admit_origin`] with
@@ -1354,10 +1478,11 @@ impl Nip98ReplayGuard {
         let mut guard = self.lock();
         // Borrow the fields separately (an entry and the counters together).
         let s = &mut *guard;
-        // Expiry is judged against the latest time seen, never a reading
-        // that stepped back below it (review r15, finding 6).
+        // Ids are purged against the reading given; every forgotten window
+        // end is recorded, so a clock that steps back cannot bring back an
+        // event whose id was forgotten.
         let latest = s.observe(now);
-        s.purge(latest);
+        s.purge(now);
 
         if let ClientOrigin::UnforwardedPeer(peer) = origin {
             if !s.warned_unforwarded {
@@ -1391,11 +1516,17 @@ impl Nip98ReplayGuard {
             return Err(ReplayError::Replayed { ttl: remaining });
         }
 
-        // An event whose window ended before the latest time seen may have
-        // had its id purged already: refuse it rather than admit it again.
+        // An event whose window end is where ids were forgotten may be one
+        // of them: refuse it rather than admit it again. (So is one whose
+        // window ended before this reading, which no verifier passes.)
         let valid_until = cfg.window.valid_until(verified.created_at);
-        if valid_until < latest {
-            let behind = latest - valid_until;
+        let passed = if valid_until < now {
+            Some(now - valid_until)
+        } else {
+            s.forgotten_through(valid_until)
+                .map(|end| end - valid_until)
+        };
+        if let Some(behind) = passed {
             s.stats.window_refusals = s.stats.window_refusals.saturating_add(1);
             let total = s.stats.window_refusals;
             if s.warn_due(Warning::Window) {
@@ -1403,8 +1534,9 @@ impl Nip98ReplayGuard {
                     behind_secs = behind,
                     refusals_total = total,
                     "NIP-98 replay guard: refusing an event whose window has passed for this \
-                     guard (the server clock stepped); answered as unauthenticated. If the clock \
-                     ran ahead and was corrected, restart the server to recover"
+                     guard (its window ends where ids were forgotten: the server clock stepped \
+                     back); answered as unauthenticated. After a correction this lasts at most \
+                     about 120 s; a restart clears it at once"
                 );
             }
             return Err(ReplayError::WindowPassed {
@@ -1892,5 +2024,42 @@ mod tests {
         );
         assert_eq!(Bucket::masked(ClientOrigin::Unknown), "unaddressed");
         assert_eq!(short_key(&"ab".repeat(32)), "abababab…");
+    }
+
+    /// Forgotten window ends: adjacent seconds join one range, the set never
+    /// loses a second, and past the cap the gap joined is one wholly behind
+    /// the reading before any gap ahead of it.
+    #[test]
+    fn forgotten_window_ends_only_grow_and_stay_bounded() {
+        let mut s = State::default();
+        for at in [100, 101, 103, 102, 99] {
+            s.forget(at, 1_000);
+        }
+        assert_eq!(
+            s.forgotten
+                .iter()
+                .map(|(&a, &b)| (a, b))
+                .collect::<Vec<_>>(),
+            vec![(99, 103)]
+        );
+        // A distant range ahead of the reading (a forward clock period).
+        s.forget(50_000, 1_000);
+        // Many isolated seconds behind the reading.
+        let behind: Vec<u64> = (0..200).map(|k| 200 + 3 * k).collect();
+        for &at in &behind {
+            s.forget(at, 1_000);
+        }
+        assert!(s.forgotten.len() <= MAX_FORGOTTEN_RANGES);
+        for at in behind
+            .iter()
+            .copied()
+            .chain([99, 100, 101, 102, 103, 50_000])
+        {
+            assert!(s.forgotten_through(at).is_some(), "{at} was lost");
+        }
+        // The gap before the forward range is kept open.
+        assert_eq!(s.forgotten_through(1_200), None);
+        assert_eq!(s.forgotten_through(49_999), None);
+        assert_eq!(s.forgotten_through(50_001), None);
     }
 }

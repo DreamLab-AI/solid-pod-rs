@@ -94,18 +94,21 @@ pub enum ReplayError {
         retry_after: Duration,
     },
 
-    /// The event's verification window ended before the latest time the
-    /// partitioned guard has seen (`crate::auth::replay_guard`): the clock
-    /// it is given stepped back, or `purge_expired` was given a later time.
-    /// An id from such a window may already have been forgotten, so the
-    /// event is refused rather than risk admitting it a second time. Treat
-    /// it as unauthenticated, like an expired event; a newly signed event
-    /// is admitted once its window reaches past that time.
+    /// The event's verification window ends on a second where the
+    /// partitioned guard has already forgotten ids (`crate::auth::replay_guard`:
+    /// the clock it is given stepped back after a later reading, or
+    /// `purge_expired` was given a later time), or before the time given.
+    /// An id with that window end may have been forgotten, so the event is
+    /// refused rather than risk admitting it a second time. Treat it as
+    /// unauthenticated, like an expired event; a newly signed event is
+    /// admitted once its window ends past the forgotten ones (at most about
+    /// 120 s after a clock correction).
     #[error(
-        "NIP-98 event's window ended {behind:?} before the latest time the replay guard has seen"
+        "NIP-98 event's window ends where the replay guard has forgotten ids ({behind:?} before the end of that range)"
     )]
     WindowPassed {
-        /// How far the event's window ended before that time.
+        /// How far the event's window end lies before the end of the
+        /// forgotten range it falls in (or before the time given).
         behind: Duration,
     },
 }

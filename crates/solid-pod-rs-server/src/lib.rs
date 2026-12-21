@@ -1287,7 +1287,7 @@ pub(crate) async fn extract_pubkey_with_body(
 ///
 /// F3 replay guard: a re-presented token (same signature-bound event id while
 /// it still verifies) is refused (`Ok(None)`), as is an event whose window
-/// ended before the latest time the guard has seen. A token whose signing
+/// ends where the guard has already forgotten ids (after a clock step). A token whose signing
 /// key, client address or client network already holds its share of the
 /// guard is `Err(Nip98Throttled)` for that partition; while the guard holds
 /// its global bound every new token is `Err(Nip98Throttled)` with scope

@@ -61,12 +61,15 @@ only on a chain the pod configured.
 >   retry","reason":"nip98_event_predates_start","scope":"restart",…}`, so a restart does not grant one more use of
 >   an event captured before it. A client that signs a new event is admitted at once (one whose clock lags by L
 >   seconds waits up to L). Turn it off with `SOLID_POD_NIP98_REPLAY_REFUSE_BEFORE_START=false`.
-> - If the server's clock steps back, events whose window ended before the latest time the guard has seen are
->   unauthenticated until the clock catches up (about D − 60 s for a step of D s), so a forgotten id can never be
->   used again. A clock that ran ahead by D when any request succeeded therefore refuses every NIP-98 request for
->   about D − 60 s after it is corrected: **restart the server to recover** (the restart clears it, and the start
->   rule is then harmless because the start is the corrected clock). These refusals are counted
->   (`Nip98ReplayGuard::stats().window_refusals`) and logged at most once a minute with a running count.
+> - Server clock steps. The guard records the window end of every id it forgets and refuses an event whose window
+>   ends on one of those seconds (unauthenticated), so a forgotten id can never be used again whatever the clock
+>   does. After a server clock that ran ahead by D is corrected, honest events are refused for at most about 120 s
+>   (at most the client's clock lag when every event before the step was on time), whatever D is; and, when the
+>   corrected clock reaches the times of the forward period D seconds later, at most once more for no longer than
+>   that period lasted. Ids admitted while the clock was ahead are held until the corrected clock passes their window
+>   (up to D + 120 s). A restart clears it at once (the start rule is then harmless because the start is the
+>   corrected clock). These refusals are counted (`Nip98ReplayGuard::stats().window_refusals`) and logged at most
+>   once a minute with a running count.
 > - Nothing else changes for a client below those rates: the window is still ±60 s, every vector of the estate's
 >   NIP-98 conformance corpus passes, and a client that signs one event per request is far from its key's share.
 > - Git: an event signed for method `*` (the stock-client `Basic nostr:` credential) is accepted for up to 32
@@ -213,10 +216,10 @@ API changes, which the pre-release line permits but which a caret requirement su
 - Operators: `account delete` refuses (deleting nothing) when `pods/` or `.server/` under `--root` is a symbolic link.
 - Wire, NIP-98: a verified credential over its key's, address's or network's share, or arriving while the guard
   holds its global bound, or dated before the server started within its first minute (scope `restart`), is `429`
-  with `Retry-After` (see the upgrade note); after a backward clock step an event whose window ended before the
-  latest time seen is unauthenticated; git `*` credentials are now replay-checked. Operators: the server refuses to
+  with `Retry-After` (see the upgrade note); after a backward clock step an event whose window ends where the
+  guard has forgotten ids is unauthenticated (at most about 120 s after a correction); git `*` credentials are now replay-checked. Operators: the server refuses to
   start (exit 2) when `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` is above 1,048,576 or `--nip98-proxy-peers` has an entry
-  that is not an address or prefix. Forge: an announcement to a relay that the SSRF
+  that is not an address or prefix, or is a prefix shorter than /16 (IPv4) or /32 (IPv6). Forge: an announcement to a relay that the SSRF
   check approved by address is sent over a connection pinned to that address.
 
 ### Fixed
@@ -246,7 +249,7 @@ API changes, which the pre-release line permits but which a caret requirement su
   dodged the per-address limit (now the peer); internal hosts could reuse each other's git tokens (now bound to the
   exact peer); proxies on 100.64.0.0/10 or public addresses had no remedy (now `--nip98-proxy-peers`) and private
   networks no opt-out (now `--nip98-local-clients`); a clock step forward and back, or a step back after expiry,
-  reopened a live id (now judged against the latest time seen); a restart granted one more use (now refused for one
+  reopened a live id (now every forgotten window end is recorded and refused); a restart granted one more use (now refused for one
   window); and the no-address entry points had a 2,048-id partition (now 10,000, deprecated). The design is the
   coordinating agent's recommendation under the owner's general instruction of 2026-12-21 ("follow your own
   recommendations and re-engineer around the design toward best utility"); the owner did not choose it in their own

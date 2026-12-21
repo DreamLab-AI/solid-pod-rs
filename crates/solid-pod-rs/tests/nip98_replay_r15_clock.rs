@@ -2,10 +2,9 @@
 //! wall-clock `now`. A clock that stepped forward (one request at T0 + 3,600
 //! purged everything) and then back (to T0 + 10) let a live id be admitted
 //! again while its event still verified; so did `purge_expired` with a later
-//! time, and a purge followed by a backward step. Now the guard keeps the
-//! latest time it has seen, purges only ids whose window ended before it,
-//! and refuses any event whose window ended before it, so an id is never
-//! forgotten while its event can still be admitted.
+//! time, and a purge followed by a backward step. Now the guard records the
+//! window end of every id it forgets and refuses any event whose window ends
+//! on one of those seconds, so a forgotten id is never admitted again.
 
 #![cfg(feature = "nip98-replay")]
 
@@ -64,7 +63,7 @@ fn r15_f6_a_backward_step_after_expiry_does_not_reopen_an_id() {
     assert!(Nip98Window::DEFAULT.accepts(T0, T0 + 10));
     assert!(guard.admit_origin(&victim, client(), T0 + 10).is_err());
     // An honest event signed now (at the stepped-back clock) still works
-    // while its window reaches past the latest time seen.
+    // because its window end is not one the guard has forgotten.
     guard
         .admit_origin(&event("f", T0 + 10), client(), T0 + 10)
         .unwrap();
