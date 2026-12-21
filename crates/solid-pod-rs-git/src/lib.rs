@@ -65,7 +65,7 @@ pub use api::{
     git_status, git_unstage, resolve_commit, BranchInfo, ChangeType, CommitEntry, CommitResult,
     FileStatus, ResolvedCommit, StatusReport,
 };
-pub use auth::{AuthError, BasicNostrExtractor, GitAuth};
+pub use auth::{AuthError, BasicNostrExtractor, GitAuth, GitAuthRefusal};
 pub use config::{find_git_dir, GitDir};
 pub use error::GitError;
 pub use guard::{extract_repo_slug, path_safe};

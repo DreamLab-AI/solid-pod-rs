@@ -40,6 +40,38 @@ only on a chain the pod configured.
 > origin, so opt out only where every writer is trusted. Neither applies under `/remotestorage/`, and neither can be
 > set by a pod's content or ACL.
 
+> **Upgrade note: NIP-98 replay accounting is partitioned, and a full partition is `429` (SP-NIP98-REPLAY-FILL).**
+> The server, the forge and the git bridge now share one `Nip98ReplayGuard` instead of one `Nip98ReplayCache`. Each
+> accepted event id is counted against its signing key (default 1,024 live ids), its client address (an IPv4 address
+> or IPv6 /64, default 2,048) and its client network (an IPv4 /24 or IPv6 /48, default 8,192), and kept only until
+> the event stops verifying (`created_at` + 60 s: about 60 s for a client with a correct clock, instead of a fixed
+> 122 s). What a client sees:
+>
+> - A verified NIP-98 request whose key, address or network already holds its share is answered
+>   `429 Too Many Requests` with `Retry-After: <seconds>` and a JSON body
+>   `{"error":"too many NIP-98 requests","reason":"nip98_rate_limited","scope":"key|address|network",…}`, instead of
+>   being treated as unauthenticated. Other keys and addresses are unaffected. A replayed event is still
+>   unauthenticated (`401` where the resource needs authentication).
+> - Nothing else changes for a client below those rates: the window is still ±60 s, every vector of the estate's
+>   NIP-98 conformance corpus passes, and a client that signs one event per request is far from its key's share.
+> - Git: an event signed for method `*` (the stock-client `Basic nostr:` credential) is accepted for up to 32
+>   requests of one clone or fetch, inside its window, from the address of its first use; before, it was not checked
+>   for replay at all.
+>
+> What an operator sees and sets: behind a reverse proxy, enable `--trust-proxy` (as for the WebRTC and notification
+> limits), or every client shares the proxy's address and therefore one address partition. Settings (environment):
+> `SOLID_POD_NIP98_REPLAY_MAX_SIZE` (now the guard's global bound, default 65,536),
+> `SOLID_POD_NIP98_REPLAY_MAX_PER_KEY`, `SOLID_POD_NIP98_REPLAY_MAX_PER_ADDRESS`,
+> `SOLID_POD_NIP98_REPLAY_MAX_PER_NETWORK`, `SOLID_POD_NIP98_REPLAY_SESSION_MAX_USES`, and the window,
+> `SOLID_POD_NIP98_MAX_AGE_SECS` and `SOLID_POD_NIP98_MAX_FUTURE_SECS` (each 60 by default and at most 60; the
+> corpus needs the age side at 60). `SOLID_POD_NIP98_REPLAY_TTL_SECS` is ignored, with a warning. When the global
+> bound is reached the guard evicts the live id nearest expiry in the fullest network instead of refusing anyone;
+> the evicted id could be replayed for the rest of its window (at most 60 s for an on-time event). Logged at `warn`,
+> at most once a minute per kind, with keys cut to 8 hex digits and addresses to their /24 or /48: "partition
+> full" (with the scope and `Retry-After`) and "global bound reached" (with the evicted network and how long the
+> evicted id stays valid); counters in `Nip98ReplayGuard::stats`. Memory: the guard holds at most 65,536 ids (tens
+> of MB at most), against 10,000 before.
+
 Release preparation (not released): every crate of the workspace moves together, so this is `0.5.0-alpha.29` for all
 eight (`solid-pod-rs`, `-git`, `-nostr`, `-idp`, `-didkey`, `-activitypub`, `-forge`, `-server`). It carries breaking
 API changes, which the pre-release line permits but which a caret requirement such as `"0.5.0-alpha.28"` picks up on
@@ -57,6 +89,20 @@ API changes, which the pre-release line permits but which a caret requirement su
   `oidc::check_profile_declares_issuer` is deprecated.
 - `solid-pod-rs`: additions `auth::replay::Nip98ReplayCache::capacity_refusals` and
   `auth::replay::FULL_WARNING_INTERVAL`.
+- NIP-98 replay guard (SP-NIP98-REPLAY-FILL). `solid-pod-rs`: new module `auth::replay_guard` (feature
+  `nip98-replay`) with `Nip98ReplayGuard`, `Nip98GuardConfig`, `Nip98GuardStats`, the `DEFAULT_*`, `ENV_*` and
+  `GUARD_WARNING_INTERVAL` constants; `auth::nip98` gains `Nip98Window`, `MAX_WINDOW_SECS`, `ENV_MAX_AGE_SECS`,
+  `ENV_MAX_FUTURE_SECS` and `verify_at_with_window`; `auth::replay_store::ReplayError` gains `RateLimited { scope,
+  retry_after }` (the enum is `#[non_exhaustive]`, so no `match` breaks), with a new `ReplayScope` (also
+  re-exported from `auth::replay`). `Nip98ReplayCache` and the `ReplayStore` seam are unchanged and still exported.
+  `solid-pod-rs-forge`: additions `auth::resolve_agent_guarded`, `ForgeService::with_nip98_guard`,
+  `ForgeService::nip98_guard` and `ForgeService::resolve_agent_from`; `auth::resolve_agent` (store-based) is
+  deprecated; `ForgeService::resolve_agent` keeps its signature (it now uses the guard, without an address, and
+  resolves a full partition to anonymous). `solid-pod-rs-git`: depends on `solid-pod-rs` with `nip98-replay`;
+  additions `GitAuthRefusal`, `BasicNostrExtractor::with_replay_guard`, `replay_guard`, `authorise_from` and
+  `authorise_at`; `GitAuth::authorise` keeps its signature and now records each event in a process-wide guard (a
+  full partition is `AuthError::Verification`). `solid-pod-rs-server` (library): additions `Nip98Throttled`
+  (`ResponseError`, `429`) and `scheme::client_ip`.
 - `solid-pod-rs-nostr`: `Relay::store()` is no longer public. `solid-pod-rs-idp`: `DiscoveryDocument` loses
   `introspection_endpoint`, `revocation_endpoint` and `end_session_endpoint`; additions `ClientStore::with_ssrf_policy`,
   `CLIENT_FAILURE_CACHE_TTL`, `MAX_CLIENT_DOCUMENT_BYTES` and `MAX_CLIENT_CACHE_ENTRIES`, and `RegError` derives
@@ -71,8 +117,25 @@ API changes, which the pre-release line permits but which a caret requirement su
   Client Identifier Document over 256 KiB is refused and a failed one is not fetched again for 30 s; an
   operator-configured mirror clone URL that redirects no longer works.
 - Operators: `account delete` refuses (deleting nothing) when `pods/` or `.server/` under `--root` is a symbolic link.
+- Wire, NIP-98: a verified credential over its key's, address's or network's share is `429` with `Retry-After`
+  (see the upgrade note); git `*` credentials are now replay-checked.
 
 ### Fixed
+
+- **NIP-98: one party can no longer lock every user out of NIP-98 login (SP-NIP98-REPLAY-FILL).** The replay store
+  was one bounded store shared by everyone and refused every new credential when full; about 82 valid signed events a
+  second from fresh keys (unauthenticated, from any address) kept the default store full. On the server, the forge
+  and the git bridge it is replaced by `Nip98ReplayGuard`: one implementation and one shared instance, called at three
+  sites (`nip98_verify_and_record` in the server, `auth::resolve_agent_guarded` in the forge, and
+  `BasicNostrExtractor::authorise_from` in the git bridge, which had no replay check). It is partitioned per signing
+  key, client address and client network, keeps ids only while their event verifies, evicts from the fullest network
+  at its global bound instead of refusing, and answers a full partition with `429` + `Retry-After`. A flood from one
+  address now affects only that address, at any rate; reaching the global bound takes at least 32 addresses in at
+  least 8 networks, and even then refuses no one. The design is the coordinating agent's recommendation under the
+  owner's general instruction of 2026-12-21; ADR-2002 and ADR-2006 carry notes. Tests:
+  `crates/solid-pod-rs/tests/nip98_replay_partitions.rs` (replacing the pinned
+  `nip98_replay_owner_decision_pinned.rs`), `nip98_conformance_corpus.rs` (the forum's 17-vector corpus, vendored),
+  and unit tests in each crate.
 
 - **Behaviour change: `account delete` finds every pod an account owns, however it was created
   (SP-ACCOUNT-DELETE-MISSES-ADMIN-PODS).** Before, it found only pods `POST /.pods` made (`<root>/<name>/`), so a pod

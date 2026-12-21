@@ -24,5 +24,13 @@ pub mod replay_store;
 #[cfg(feature = "nip98-replay")]
 pub mod replay;
 
+/// The partitioned NIP-98 replay guard (SP-NIP98-REPLAY-FILL): per signing
+/// key, per client address and per client network, so one party's volume
+/// cannot refuse another's logins; ids kept only while their event verifies.
+/// What the server, the forge and the git bridge use. Gated behind
+/// `nip98-replay`.
+#[cfg(feature = "nip98-replay")]
+pub mod replay_guard;
+
 #[cfg(feature = "lws-cid")]
 pub mod lws_cid;

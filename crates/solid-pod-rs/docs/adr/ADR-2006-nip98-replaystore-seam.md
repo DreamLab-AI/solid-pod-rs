@@ -166,3 +166,11 @@ load) is not covered by these in-process tests.
 
 **Governed paths changed.** `crates/solid-pod-rs/src/auth/replay.rs`,
 `crates/solid-pod-rs/src/auth/replay_store.rs`. `verified_commit` unchanged.
+
+## 2026-12-21 note (estate audit wave 2, w24-solid-pod): the in-repo tiers move to a partitioned guard
+
+The open decision recorded in the 2026-11-21 note above (how insertions are bounded) is answered in ADR-2002, note of 2026-12-21 (w24-solid-pod). That answer is the coordinating agent's recommendation, applied under the owner's general instruction of 2026-12-21 ("keep pushing on, follow your own recommendations and re-engineer around the design toward best utility"); the owner did not choose it in their own words and may reverse it.
+
+What changes for this record: the server, the forge and the git bridge no longer drive `Nip98ReplayCache` through `ReplayStore`. They share one `auth::replay_guard::Nip98ReplayGuard`, which partitions per signing key, client address and client network, and which at its global bound **evicts** a live id (the one nearest expiry in the fullest network) instead of refusing. That deliberately departs, for these tiers, from this record's capacity rule ("never evict an unexpired entry"): the guard's partitions make the bound unreachable for any party below 32 addresses in 8 networks, and the eviction falls on the flooding network; the exposure is stated in ADR-2002. The `ReplayStore` trait, its contract (including the no-eviction rule for its implementors) and `Nip98ReplayCache` are unchanged and still published. `ReplayError` gains `RateLimited { scope, retry_after }` (the enum is `#[non_exhaustive]`). No header field changes.
+
+**Governed paths changed.** `crates/solid-pod-rs/src/auth/replay_store.rs` (new variant), new `crates/solid-pod-rs/src/auth/replay_guard.rs`. `verified_commit` unchanged.

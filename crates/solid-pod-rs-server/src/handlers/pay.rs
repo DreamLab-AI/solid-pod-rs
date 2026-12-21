@@ -453,7 +453,9 @@ async fn require_did_with_body(
     req: &HttpRequest,
     body: Option<&[u8]>,
 ) -> Result<String, HttpResponse> {
-    let pubkey = crate::extract_pubkey_with_body(req, body).await;
+    let pubkey = crate::extract_pubkey_with_body(req, body)
+        .await
+        .map_err(|throttled| actix_web::ResponseError::error_response(&throttled))?;
     match agent_uri(pubkey.as_ref()) {
         Some(did) => Ok(did),
         None => Err(HttpResponse::Unauthorized()

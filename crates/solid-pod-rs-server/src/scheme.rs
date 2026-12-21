@@ -143,6 +143,16 @@ pub fn client_ip_with(req: &HttpRequest, trust_proxy: bool) -> Option<std::net::
     nearest_forwarded_ip(req).or(peer)
 }
 
+/// [`client_ip_with`] using the server's configured trusted-proxy flag
+/// (`false`, so the socket peer, when the request carries no [`AppState`]).
+pub fn client_ip(req: &HttpRequest) -> Option<std::net::IpAddr> {
+    let trust = req
+        .app_data::<web::Data<AppState>>()
+        .map(|s| s.trust_proxy)
+        .unwrap_or(false);
+    client_ip_with(req, trust)
+}
+
 /// The address the nearest proxy recorded (see [`client_ip_with`]), or `None`
 /// when no forwarding header is present or its last entry is not an address.
 fn nearest_forwarded_ip(req: &HttpRequest) -> Option<std::net::IpAddr> {

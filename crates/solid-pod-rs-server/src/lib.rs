@@ -91,12 +91,15 @@
 //!
 //! ## Security posture (closeout, 0.5.0-alpha.4)
 //!
-//! - **NIP-98 single-use replay guard** — every request runs through a
-//!   shared process-local `Nip98ReplayCache`, so a captured token cannot be
-//!   replayed within the ±120s NIP-98 tolerance window (`extract_pubkey`
-//!   returns `None` on a replayed id → the WAC gate denies with 401). TTL /
-//!   size via `SOLID_POD_NIP98_REPLAY_TTL_SECS` / `SOLID_POD_NIP98_REPLAY_MAX_SIZE`.
-//!   The cache is per-process; multi-replica deployments share no state.
+//! - **NIP-98 single-use replay guard** — every request runs through one
+//!   shared process-local `Nip98ReplayGuard` (also given to the forge and the
+//!   git bridge), so a captured token cannot be replayed while it verifies
+//!   (a replay is unauthenticated, so the WAC gate answers 401). Its
+//!   accounting is partitioned per signing key, client address and client
+//!   network: a full partition answers `429` with `Retry-After` to that
+//!   partition only (SP-NIP98-REPLAY-FILL). Sizes and window via the
+//!   `SOLID_POD_NIP98_*` variables (`solid_pod_rs::auth::replay_guard`). The
+//!   guard is per-process; multi-replica deployments share no state.
 //! - **Fail-open compile guard** — this binary references
 //!   `solid_pod_rs::auth::nip98::assert_schnorr_verification_enabled` in const
 //!   context, so a build that ever dropped BIP-340 signature verification from
@@ -170,7 +173,7 @@ use solid_pod_rs::{
     // `ReplayStore` is the seam the process-local replay cache implements
     // (ADR-060 Decision 2); it must be in scope to call `check_and_record`
     // through the trait rather than an inherent method.
-    auth::{nip98, replay::ReplayStore},
+    auth::{nip98, replay_guard::Nip98ReplayGuard},
     config::sources::parse_size,
     interop,
     ldp::{self, cache_control_for_response, PatchCreateOutcome, ResponseAudience},
@@ -198,14 +201,54 @@ use solid_pod_rs::{
 // pubkey after structural checks alone.
 const _: () = solid_pod_rs::auth::nip98::assert_schnorr_verification_enabled();
 
-/// Process-local NIP-98 single-use replay guard (F3). Shared across every
-/// request in this server process; a captured token cannot be replayed
-/// within the ~120s NIP-98 tolerance window. TTL/size are overridable via
-/// `SOLID_POD_NIP98_REPLAY_TTL_SECS` / `SOLID_POD_NIP98_REPLAY_MAX_SIZE`.
-/// See `solid_pod_rs::auth::replay` for the tier persistence limit
-/// (process-local; multi-replica deployments share no state).
-static NIP98_REPLAY: std::sync::LazyLock<solid_pod_rs::auth::replay::Nip98ReplayCache> =
-    std::sync::LazyLock::new(solid_pod_rs::auth::replay::Nip98ReplayCache::from_env);
+/// Process-local NIP-98 replay guard (F3, SP-NIP98-REPLAY-FILL). One guard
+/// serves every NIP-98 route of this process: the pod routes, the forge
+/// ([`forge_service`]) and the git bridge ([`handle_git`]), so a token is
+/// single-use across all three and memory has one bound. Configured from the
+/// `SOLID_POD_NIP98_*` environment variables
+/// (`solid_pod_rs::auth::replay_guard`). Process-local: multi-replica
+/// deployments share no state.
+pub(crate) static NIP98_GUARD: std::sync::LazyLock<Nip98ReplayGuard> =
+    std::sync::LazyLock::new(Nip98ReplayGuard::from_env);
+
+/// A NIP-98 credential that verified but was not admitted because its
+/// partition of the replay guard (its signing key, or the client's address or
+/// network) is full. Answered `429 Too Many Requests` with `Retry-After`;
+/// other keys and addresses are unaffected (SP-NIP98-REPLAY-FILL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nip98Throttled {
+    /// Which partition was full.
+    pub scope: solid_pod_rs::auth::replay_store::ReplayScope,
+    /// Seconds until the partition's oldest id expires.
+    pub retry_after_secs: u64,
+}
+
+impl std::fmt::Display for Nip98Throttled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "too many NIP-98 requests from this {}; retry after {} s",
+            self.scope, self.retry_after_secs
+        )
+    }
+}
+
+impl actix_web::ResponseError for Nip98Throttled {
+    fn status_code(&self) -> StatusCode {
+        StatusCode::TOO_MANY_REQUESTS
+    }
+
+    fn error_response(&self) -> HttpResponse {
+        HttpResponse::TooManyRequests()
+            .insert_header((header::RETRY_AFTER, self.retry_after_secs.to_string()))
+            .json(serde_json::json!({
+                "error": "too many NIP-98 requests",
+                "reason": "nip98_rate_limited",
+                "scope": self.scope.as_str(),
+                "retry_after": self.retry_after_secs,
+            }))
+    }
+}
 
 /// Serialises every local payment-state transition in this process (the
 /// cross-process half is [`lock_payment_state`]). The
@@ -635,14 +678,14 @@ mod nip98_request_binding_tests {
             .uri("/private?include=true")
             .insert_header((header::AUTHORIZATION, format!("Nostr {token}")))
             .to_http_request();
-        assert!(extract_pubkey(&request).await.is_some());
+        assert!(extract_pubkey(&request).await.unwrap().is_some());
 
         let path_only = nip98::mint("http://localhost:8080/private", "GET", SECRET, now()).unwrap();
         let request = TestRequest::get()
             .uri("/private?include=true")
             .insert_header((header::AUTHORIZATION, format!("Nostr {path_only}")))
             .to_http_request();
-        assert!(extract_pubkey(&request).await.is_none());
+        assert!(extract_pubkey(&request).await.unwrap().is_none());
     }
 
     /// Re-sign `token` (base64 NIP-98 event) after `edit`, with `SECRET`:
@@ -719,23 +762,109 @@ mod nip98_request_binding_tests {
             ),
             ("other body", header.clone(), url, "PUT", b"tampered"),
         ];
+        let client = Some(std::net::IpAddr::from([192, 0, 2, 1]));
         for (what, h, u, m, b) in cases {
-            let store = solid_pod_rs::auth::replay::Nip98ReplayCache::default();
-            assert!(
-                nip98_verify_and_record(&store, &h, u, m, Some(b), t)
-                    .await
-                    .is_none(),
+            let guard = Nip98ReplayGuard::default();
+            assert_eq!(
+                nip98_verify_and_record(&guard, &h, u, m, Some(b), client, t),
+                Ok(None),
                 "{what} was accepted"
             );
-            assert!(store.is_empty().await, "{what} entered the replay store");
+            assert!(guard.is_empty(), "{what} entered the replay guard");
         }
-        let store = solid_pod_rs::auth::replay::Nip98ReplayCache::default();
+        let guard = Nip98ReplayGuard::default();
         assert!(
-            nip98_verify_and_record(&store, &header, url, "PUT", Some(body), t)
-                .await
+            nip98_verify_and_record(&guard, &header, url, "PUT", Some(body), client, t)
+                .unwrap()
                 .is_some()
         );
-        assert_eq!(store.len().await, 1);
+        assert_eq!(guard.len(), 1);
+    }
+
+    /// SP-NIP98-REPLAY-FILL: a verified credential whose partition is full is
+    /// answered 429 with `Retry-After`, a replay is unauthenticated, and
+    /// another key from another address still authenticates.
+    #[actix_web::test]
+    async fn a_full_partition_is_429_with_retry_after_for_that_partition_only() {
+        use actix_web::ResponseError as _;
+        use solid_pod_rs::auth::replay_guard::Nip98GuardConfig;
+        let url = "http://localhost:8080/resource";
+        let t = now();
+        let mut cfg = Nip98GuardConfig::default();
+        cfg.max_per_address = 2;
+        let guard = Nip98ReplayGuard::new(cfg);
+        let flooder = Some(std::net::IpAddr::from([192, 0, 2, 1]));
+        let key = |i: u8| hex::encode([i; 32]);
+        let auth = |i: u8| format!("Nostr {}", nip98::mint(url, "GET", &key(i), t).unwrap());
+        for i in 1..=2 {
+            assert!(
+                nip98_verify_and_record(&guard, &auth(i), url, "GET", None, flooder, t)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let throttled = nip98_verify_and_record(&guard, &auth(3), url, "GET", None, flooder, t)
+            .expect_err("the flooding address is full");
+        let response = throttled.error_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .expect("Retry-After in whole seconds");
+        assert!((1..=61).contains(&retry_after), "{retry_after}");
+        // A replay of an admitted token is unauthenticated (401 path), not 429.
+        assert_eq!(
+            nip98_verify_and_record(&guard, &auth(1), url, "GET", None, flooder, t),
+            Ok(None)
+        );
+        let honest = Some(std::net::IpAddr::from([198, 51, 100, 7]));
+        assert!(
+            nip98_verify_and_record(&guard, &auth(9), url, "GET", None, honest, t)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// SP-NIP98-REPLAY-FILL, the many-address case under the trusted-proxy
+    /// rule: a flooder cannot mint new address partitions by writing
+    /// `X-Forwarded-For`. Without `--trust-proxy` the header is ignored (the
+    /// socket peer counts); behind a trusted proxy only the entry the proxy
+    /// appended counts. Only real distinct addresses get distinct partitions.
+    #[actix_web::test]
+    async fn a_forged_forwarded_address_does_not_open_a_new_partition() {
+        use solid_pod_rs::auth::replay_guard::Nip98GuardConfig;
+        let url = "http://localhost:8080/resource";
+        let t = now();
+        let mut cfg = Nip98GuardConfig::default();
+        cfg.max_per_address = 3;
+        let guard = Nip98ReplayGuard::new(cfg);
+        let auth = |i: u8| {
+            format!(
+                "Nostr {}",
+                nip98::mint(url, "GET", &hex::encode([i; 32]), t).unwrap()
+            )
+        };
+        let request = |i: u8, trust: bool| {
+            let req = TestRequest::get()
+                .peer_addr("203.0.113.66:4000".parse().unwrap())
+                .insert_header(("x-forwarded-for", format!("198.18.0.{i}, 203.0.113.66")))
+                .to_http_request();
+            scheme::client_ip_with(&req, trust)
+        };
+        for trust in [false, true] {
+            let mut refused = 0;
+            for i in 1..=6u8 {
+                let k = if trust { i + 100 } else { i };
+                if nip98_verify_and_record(&guard, &auth(k), url, "GET", None, request(i, trust), t)
+                    .is_err()
+                {
+                    refused += 1;
+                }
+            }
+            assert_eq!(refused, if trust { 6 } else { 3 }, "trust_proxy={trust}");
+        }
     }
 
     #[actix_web::test]
@@ -757,10 +886,12 @@ mod nip98_request_binding_tests {
         assert!(
             extract_pubkey_with_body(&request, Some(br#"{"value":"tampered"}"#))
                 .await
+                .unwrap()
                 .is_none()
         );
         assert!(extract_pubkey_with_body(&request, Some(expected))
             .await
+            .unwrap()
             .is_some());
     }
 }
@@ -1028,12 +1159,13 @@ pub(crate) fn to_actix(e: PodError) -> ActixError {
 
 /// Attempt NIP-98 bearer verification; returns the pubkey on success.
 ///
-/// Runs the full structural + BIP-340 signature check and then a
+/// Runs the full structural + BIP-340 signature check and then the
 /// **single-use replay check** on the canonical event id: a token whose id
-/// was already seen within the replay window is rejected (returns `None`,
-/// i.e. treated as unauthenticated → the WAC gate denies with 401). This
-/// closes the ~120s replay window the stateless verifier leaves open.
-pub(crate) async fn extract_pubkey(req: &HttpRequest) -> Option<String> {
+/// was already seen while it still verifies is rejected (`Ok(None)`, i.e.
+/// unauthenticated, so the WAC gate denies with 401). A verified token whose
+/// partition of the guard is full is `Err(Nip98Throttled)`, which a handler
+/// returns with `?` as `429` + `Retry-After`.
+pub(crate) async fn extract_pubkey(req: &HttpRequest) -> Result<Option<String>, Nip98Throttled> {
     extract_pubkey_with_body(req, None).await
 }
 
@@ -1043,18 +1175,21 @@ pub(crate) async fn extract_pubkey(req: &HttpRequest) -> Option<String> {
 pub(crate) async fn extract_pubkey_with_body(
     req: &HttpRequest,
     body: Option<&[u8]>,
-) -> Option<String> {
-    let header_val = req
+) -> Result<Option<String>, Nip98Throttled> {
+    let Some(header_val) = req
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())?;
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Ok(None);
+    };
     if let Some(_token) = header_val.strip_prefix("Bearer ") {
         // The home-made HMAC bearer exists only in `dev-bearer` builds.
         // Production builds treat every `Bearer` header as unauthenticated.
         #[cfg(feature = "dev-bearer")]
-        return verify_dev_bearer(_token);
+        return Ok(verify_dev_bearer(_token));
         #[cfg(not(feature = "dev-bearer"))]
-        return None;
+        return Ok(None);
     }
     // Reconstruct the request URL the NIP-98 event was signed over. The
     // scheme must reflect the externally-visible scheme (honouring
@@ -1074,14 +1209,14 @@ pub(crate) async fn extract_pubkey_with_body(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     nip98_verify_and_record(
-        &*NIP98_REPLAY,
+        &NIP98_GUARD,
         header_val,
         &url,
         req.method().as_str(),
         body,
+        scheme::client_ip(req),
         now,
     )
-    .await
 }
 
 /// Verify a NIP-98 `Authorization` header and, only once it has verified,
@@ -1094,33 +1229,54 @@ pub(crate) async fn extract_pubkey_with_body(
 /// the store takes events signed for this server's URL inside the window
 /// (from any key; see ADR-2002, SP-NIP98-REPLAY-FILL).
 ///
-/// F3 replay guard: a re-presented token (same signature-bound event id inside
-/// the window) is refused. A store full of unexpired ids refuses every new
-/// credential (fail closed, ADR-2006); the store logs that, rate-limited, so it
-/// is not logged here per request.
-pub(crate) async fn nip98_verify_and_record(
-    store: &dyn ReplayStore,
+/// F3 replay guard: a re-presented token (same signature-bound event id while
+/// it still verifies) is refused (`Ok(None)`). A token whose signing key,
+/// client address or client network already holds its share of the guard is
+/// `Err(Nip98Throttled)`: that partition only, never every caller
+/// (SP-NIP98-REPLAY-FILL). The guard logs partition-full events and evictions
+/// itself, rate-limited and without full keys or addresses.
+pub(crate) fn nip98_verify_and_record(
+    guard: &Nip98ReplayGuard,
     header: &str,
     url: &str,
     method: &str,
     body: Option<&[u8]>,
+    client: Option<std::net::IpAddr>,
     now: u64,
-) -> Option<String> {
-    let verified = nip98::verify_at(header, url, method, body, now).ok()?;
-    match store.check_and_record(&verified.event_id).await {
-        Ok(()) => Some(verified.pubkey),
-        Err(solid_pod_rs::auth::replay::ReplayError::Replayed { .. }) => {
-            tracing::warn!(
-                pubkey = %verified.pubkey,
-                method = %method,
-                "NIP-98 replay rejected: token id already used within window"
-            );
-            None
+) -> Result<Option<String>, Nip98Throttled> {
+    let Ok(verified) = nip98::verify_at_with_window(
+        header,
+        url,
+        method,
+        body,
+        now,
+        nip98::MatchPolicy::Strict,
+        guard.window(),
+    ) else {
+        return Ok(None);
+    };
+    nip98_admission(guard.admit(&verified, client, now)).map(|ok| ok.then_some(verified.pubkey))
+}
+
+/// Map a guard's answer: admitted is `Ok(true)`, a replay (or any refusal that
+/// is not a full partition) `Ok(false)`, a full partition `Err`.
+pub(crate) fn nip98_admission(
+    result: Result<(), solid_pod_rs::auth::replay_store::ReplayError>,
+) -> Result<bool, Nip98Throttled> {
+    use solid_pod_rs::auth::replay_store::ReplayError;
+    match result {
+        Ok(()) => Ok(true),
+        Err(ReplayError::RateLimited { scope, retry_after }) => Err(Nip98Throttled {
+            scope,
+            retry_after_secs: retry_after.as_secs().max(1),
+        }),
+        Err(ReplayError::Replayed { .. }) => {
+            tracing::warn!("NIP-98 replay rejected: token id already used while it verifies");
+            Ok(false)
         }
-        Err(solid_pod_rs::auth::replay::ReplayError::CapacityExhausted { .. }) => None,
         Err(e) => {
-            tracing::warn!(error = %e, "NIP-98 replay store refused the credential");
-            None
+            tracing::warn!(error = %e, "NIP-98 replay guard refused the credential");
+            Ok(false)
         }
     }
 }
@@ -2207,7 +2363,7 @@ async fn handle_get_inner(
         return handle_glob_get(req, state).await;
     }
 
-    let auth_pk = extract_pubkey(&req).await;
+    let auth_pk = extract_pubkey(&req).await?;
     let agent = agent_uri(auth_pk.as_ref());
 
     // P0-1: enforce WAC `acl:Read` before serving any bytes. This guards
@@ -2442,7 +2598,7 @@ async fn handle_put(
 
     if ldp::is_container(&path) {
         if has_basic_container_link(&req) {
-            let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await;
+            let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await?;
             let agent = agent_uri(auth_pk.as_ref());
             enforce_write_ctx(
                 &state,
@@ -2468,7 +2624,7 @@ async fn handle_put(
         return Ok(HttpResponse::MethodNotAllowed().body("cannot PUT to a container"));
     }
 
-    let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await;
+    let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await?;
     let agent = agent_uri(auth_pk.as_ref());
     enforce_write_ctx(
         &state,
@@ -2563,7 +2719,7 @@ async fn handle_post(
     let path = req.uri().path().to_string();
     // POST route only matches container paths (trailing slash) via the
     // `POST /{tail:.*}/` registration.
-    let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await;
+    let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await?;
     let agent = agent_uri(auth_pk.as_ref());
     enforce_write_ctx(
         &state,
@@ -2687,7 +2843,7 @@ async fn handle_patch(
     if ldp::is_container(&path) {
         return Ok(HttpResponse::MethodNotAllowed().body("cannot PATCH a container"));
     }
-    let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await;
+    let auth_pk = extract_pubkey_with_body(&req, Some(&body)).await?;
     let agent = agent_uri(auth_pk.as_ref());
     // Parse before authorising, without answering yet: whether the patch
     // inspects the resource decides whether it also needs Read, and that
@@ -3445,7 +3601,7 @@ async fn handle_delete(
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ActixError> {
     let path = req.uri().path().to_string();
-    let auth_pk = extract_pubkey(&req).await;
+    let auth_pk = extract_pubkey(&req).await?;
     let agent = agent_uri(auth_pk.as_ref());
     enforce_write_ctx(
         &state,
@@ -3792,7 +3948,7 @@ async fn handle_export_all(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ActixError> {
-    let auth_pk = extract_pubkey(&req).await;
+    let auth_pk = extract_pubkey(&req).await?;
     let agent = agent_uri(auth_pk.as_ref());
 
     // Owner gate: require `acl:Control` on the pod root. `enforce_write_ctx`
@@ -4065,11 +4221,14 @@ async fn creation_request<T: serde::de::DeserializeOwned>(
         return Ok((parsed, None));
     }
     match extract_pubkey_with_body(req, Some(raw)).await {
-        Some(pk) => Ok((
+        Err(throttled) => Err(Box::new(actix_web::ResponseError::error_response(
+            &throttled,
+        ))),
+        Ok(Some(pk)) => Ok((
             parsed,
             Some(pk).filter(|pk| is_hex64(pk)).map(|pk| pk.to_ascii_lowercase()),
         )),
-        None => Err(Box::new(
+        Ok(None) => Err(Box::new(
             HttpResponse::Unauthorized()
                 .insert_header((header::WWW_AUTHENTICATE, "Nostr"))
                 .json(serde_json::json!({
@@ -4483,7 +4642,7 @@ async fn handle_copy(
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ActixError> {
     let dest = req.uri().path().to_string();
-    let auth_pk = extract_pubkey(&req).await;
+    let auth_pk = extract_pubkey(&req).await?;
     let agent = agent_uri(auth_pk.as_ref());
     enforce_write_ctx(
         &state,
@@ -4624,7 +4783,7 @@ async fn handle_glob_get(
     // P0-1: the glob handler merges every RDF child in `folder` — gate it
     // on `acl:Read` of the folder so `GET /private/*` cannot bypass the
     // read-authz check applied to plain container GETs.
-    let auth_pk = extract_pubkey(&req).await;
+    let auth_pk = extract_pubkey(&req).await?;
     let agent = agent_uri(auth_pk.as_ref());
     let origin = req_origin(&req);
     let audience = enforce_read_ctx(&state, &folder, agent.as_deref(), origin).await?;
@@ -4840,7 +4999,7 @@ async fn handle_proxy(
     query: web::Query<ProxyQuery>,
 ) -> Result<HttpResponse, ActixError> {
     // 1. WAC authentication — require an authenticated agent.
-    let auth_pk = extract_pubkey(&req).await;
+    let auth_pk = extract_pubkey(&req).await?;
     let agent = agent_uri(auth_pk.as_ref());
     if agent.is_none() {
         return Ok(HttpResponse::Unauthorized()
@@ -5744,22 +5903,34 @@ async fn git_mark_write(
     ProvenanceReceipt::skipped(resource_path, ProvenanceSkip::NotConfigured)
 }
 
+/// The pod owner's pubkey when the request's NIP-98 credential names it;
+/// otherwise the answer to send: `401` ("Authentication required"), or `429`
+/// when the credential's replay-guard partition is full.
 #[cfg(feature = "git")]
-pub(crate) async fn require_pod_owner(req: &HttpRequest, pod_pubkey: &str) -> Option<String> {
+// Returns the ready-to-send refusal, the usual actix early-return shape (as
+// `handlers::pay::require_did`); boxing it would only add a deref per caller.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn require_pod_owner(
+    req: &HttpRequest,
+    pod_pubkey: &str,
+) -> Result<String, HttpResponse> {
     require_pod_owner_with_body(req, pod_pubkey, None).await
 }
 
 #[cfg(feature = "git")]
+// Returns the ready-to-send refusal, the usual actix early-return shape (as
+// `handlers::pay::require_did`); boxing it would only add a deref per caller.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn require_pod_owner_with_body(
     req: &HttpRequest,
     pod_pubkey: &str,
     body: Option<&[u8]>,
-) -> Option<String> {
-    let caller = extract_pubkey_with_body(req, body).await?;
-    if caller != pod_pubkey {
-        return None;
+) -> Result<String, HttpResponse> {
+    match extract_pubkey_with_body(req, body).await {
+        Err(throttled) => Err(actix_web::ResponseError::error_response(&throttled)),
+        Ok(Some(caller)) if caller == pod_pubkey => Ok(caller),
+        Ok(_) => Err(git_json_err("Authentication required", 401)),
     }
-    Some(caller)
 }
 
 #[cfg(feature = "git")]
@@ -5808,8 +5979,8 @@ async fn handle_git_status(
     state: web::Data<AppState>,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5830,8 +6001,8 @@ async fn handle_git_log(
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5856,8 +6027,8 @@ async fn handle_git_diff(
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5881,8 +6052,8 @@ async fn handle_git_stage(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5909,8 +6080,8 @@ async fn handle_git_unstage(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5937,8 +6108,8 @@ async fn handle_git_commit(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5968,8 +6139,8 @@ async fn handle_git_branches(
     state: web::Data<AppState>,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -5990,8 +6161,8 @@ async fn handle_git_create_branch(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -6016,8 +6187,8 @@ async fn handle_git_discard(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if require_pod_owner(&req, &pubkey).await.is_none() {
-        return git_json_err("Authentication required", 401);
+    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+        return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
         return git_json_err("Git not available (no FS backend)", 501);
@@ -6394,7 +6565,7 @@ async fn handle_git(
     body: web::Bytes,
     state: web::Data<AppState>,
 ) -> HttpResponse {
-    use solid_pod_rs_git::auth::{BasicNostrExtractor, GitAuth};
+    use solid_pod_rs_git::auth::{BasicNostrExtractor, GitAuthRefusal};
     use solid_pod_rs_git::service::GitRequest;
 
     let path = req.uri().path().to_string();
@@ -6461,8 +6632,30 @@ async fn handle_git(
     // against the pod-root container ACL; push was refused above.
     // `enforce_read` grants public pods to anonymous callers and replies 401
     // on a private pod so the git client knows to retry with credentials.
-    let agent = match BasicNostrExtractor::new().authorise(&git_req).await {
+    // The replay guard is the one the pod routes and the forge use; a git `*`
+    // token serves the requests of one git operation from one address, and a
+    // full replay-guard partition is 429 (SP-NIP98-REPLAY-FILL).
+    let agent = match BasicNostrExtractor::new()
+        .with_replay_guard(NIP98_GUARD.clone())
+        .authorise_from(&git_req, scheme::client_ip(&req))
+    {
         Ok(pk) => Some(format!("did:nostr:{pk}")),
+        Err(GitAuthRefusal::RateLimited { scope, retry_after }) => {
+            let throttled = Nip98Throttled {
+                scope,
+                retry_after_secs: retry_after.as_secs().max(1),
+            };
+            let mut resp = actix_web::ResponseError::error_response(&throttled);
+            for (k, v) in solid_pod_rs_git::service::GIT_CORS_HEADERS {
+                if let (Ok(name), Ok(value)) = (
+                    actix_web::http::header::HeaderName::from_bytes(k.as_bytes()),
+                    actix_web::http::header::HeaderValue::from_str(v),
+                ) {
+                    resp.headers_mut().insert(name, value);
+                }
+            }
+            return resp;
+        }
         Err(_) => None,
     };
     let wac_path = format!("/{pod_name}/");
@@ -6780,8 +6973,10 @@ fn forge_service(
     );
     let loopback: Arc<dyn solid_pod_rs_forge::LoopbackFetch> =
         Arc::new(ServerLoopback { own_origin });
-    let svc =
-        solid_pod_rs_forge::ForgeService::new(cfg, plugin_dir.clone())?.with_loopback(loopback);
+    // One NIP-98 replay guard for the pod routes, the forge and git.
+    let svc = solid_pod_rs_forge::ForgeService::new(cfg, plugin_dir.clone())?
+        .with_loopback(loopback)
+        .with_nip98_guard(NIP98_GUARD.clone());
     #[cfg(feature = "forge-announce")]
     let svc = svc.with_announce_ssrf(relay_policy);
     let service = Arc::new(svc);
@@ -6910,7 +7105,18 @@ async fn handle_forge(
     // token (`Bearer f1.…`) and NIP-98 (`Nostr …`). An unresolved caller
     // is Anonymous and the service's guards decide, fail-closed. (A pod
     // session, when present, would be injected as a `Pod` agent instead.)
-    let agent = service.resolve_agent(&forge_req).await;
+    // A verified NIP-98 event whose replay-guard partition is full is 429.
+    let agent = match service.resolve_agent_from(&forge_req, scheme::client_ip(&req)) {
+        Ok(agent) => agent,
+        Err(e) => {
+            return match nip98_admission(Err(e)) {
+                Err(throttled) => actix_web::ResponseError::error_response(&throttled),
+                Ok(_) => HttpResponse::Unauthorized()
+                    .insert_header((header::WWW_AUTHENTICATE, "Nostr"))
+                    .finish(),
+            }
+        }
+    };
 
     // Kept for the optional Jev rerank (SP-08-S1-01); unused otherwise.
     #[cfg(feature = "jev")]

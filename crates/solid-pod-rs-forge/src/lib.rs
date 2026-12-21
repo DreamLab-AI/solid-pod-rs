@@ -257,8 +257,10 @@ pub struct ForgeService {
     hosted: Arc<HostedStore>,
     /// Forge instance HMAC key for push tokens (persisted `0600`).
     token_key: Arc<[u8; 32]>,
-    /// Per-service single-use guard for NIP-98 event ids.
-    nip98_replay: solid_pod_rs::auth::replay::Nip98ReplayCache,
+    /// Single-use guard for NIP-98 event ids, partitioned per signing key,
+    /// client address and client network. Built from the environment unless
+    /// the embedding server shares its own ([`Self::with_nip98_guard`]).
+    nip98_guard: solid_pod_rs::auth::replay_guard::Nip98ReplayGuard,
     /// NIP-34 identity, opted-in relays and publish policies.
     #[cfg(feature = "announce")]
     announcer: Arc<nip34::Announcer>,
@@ -350,7 +352,7 @@ impl ForgeService {
             loopback: None,
             hosted,
             token_key,
-            nip98_replay: solid_pod_rs::auth::replay::Nip98ReplayCache::from_env(),
+            nip98_guard: solid_pod_rs::auth::replay_guard::Nip98ReplayGuard::from_env(),
             #[cfg(feature = "announce")]
             announcer,
             #[cfg(feature = "anchoring")]
@@ -397,26 +399,73 @@ impl ForgeService {
         &self.token_key
     }
 
+    /// Share the embedding server's NIP-98 replay guard, so a NIP-98 event is
+    /// single-use across the server's routes and the forge and one memory
+    /// bound covers both.
+    #[must_use]
+    pub fn with_nip98_guard(
+        mut self,
+        guard: solid_pod_rs::auth::replay_guard::Nip98ReplayGuard,
+    ) -> Self {
+        self.nip98_guard = guard;
+        self
+    }
+
+    /// The NIP-98 replay guard in use.
+    #[must_use]
+    pub fn nip98_guard(&self) -> &solid_pod_rs::auth::replay_guard::Nip98ReplayGuard {
+        &self.nip98_guard
+    }
+
     /// Resolve the caller identity from `req`'s `Authorization` header
     /// (forge token or NIP-98). The server may instead pass a
     /// [`ForgeAgent::Pod`] directly to [`Self::handle`] when it has a pod
     /// session; this helper is for the token/NIP-98 schemes.
+    ///
+    /// Knows no client address, so the replay guard applies its per-key
+    /// partition only, and a full partition resolves to
+    /// [`ForgeAgent::Anonymous`]. An embedding server should call
+    /// [`Self::resolve_agent_from`] instead.
     pub async fn resolve_agent(&self, req: &ForgeRequest) -> ForgeAgent {
+        self.resolve_agent_from(req, None)
+            .unwrap_or(ForgeAgent::Anonymous)
+    }
+
+    /// [`Self::resolve_agent`] with the client address the embedding server
+    /// trusts for the request (the socket peer, or the last forwarded entry
+    /// behind a configured trusted proxy).
+    ///
+    /// # Errors
+    ///
+    /// [`solid_pod_rs::auth::replay_store::ReplayError::RateLimited`] when a
+    /// NIP-98 event verified but its partition of the replay guard (key,
+    /// address or network) is full: answer `429` with `Retry-After`.
+    pub fn resolve_agent_from(
+        &self,
+        req: &ForgeRequest,
+        client: Option<std::net::IpAddr>,
+    ) -> Result<ForgeAgent, solid_pod_rs::auth::replay_store::ReplayError> {
         // The URL a NIP-98 event is checked against comes from the configured
         // origin when there is one, never from a forged `host_url`.
         let pinned = self.pinned_host_url(req.host_url.as_deref());
         if pinned.as_deref() != req.host_url.as_deref() {
             let mut r = req.clone();
             r.host_url = pinned;
-            return auth::resolve_agent(
+            return auth::resolve_agent_guarded(
                 &r,
                 self.token_key.as_ref(),
-                &self.nip98_replay,
+                &self.nip98_guard,
+                client,
                 now_secs(),
-            )
-            .await;
+            );
         }
-        auth::resolve_agent(req, self.token_key.as_ref(), &self.nip98_replay, now_secs()).await
+        auth::resolve_agent_guarded(
+            req,
+            self.token_key.as_ref(),
+            &self.nip98_guard,
+            client,
+            now_secs(),
+        )
     }
 
     /// The request origin the forge trusts: the origin of the configured

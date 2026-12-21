@@ -78,6 +78,52 @@ pub enum ReplayError {
     /// was recorded. The request must be refused; uncertainty is not absence.
     #[error("replay store unavailable: {detail}")]
     Unavailable { detail: String },
+
+    /// One partition of a partitioned guard is full: the signing key, or the
+    /// client address or network the request came from, already holds as many
+    /// live event ids as it may (`crate::auth::replay_guard`). Only that
+    /// partition is refused; other keys and addresses are unaffected. An HTTP
+    /// server answers `429 Too Many Requests` with `Retry-After:
+    /// retry_after` (whole seconds, rounded up), not `401`.
+    #[error("NIP-98 {scope} partition full; retry after {retry_after:?}")]
+    RateLimited {
+        /// Which partition was full.
+        scope: ReplayScope,
+        /// When the partition's oldest live id expires, so a slot frees.
+        retry_after: Duration,
+    },
+}
+
+/// The partition of a partitioned replay guard that refused a credential
+/// ([`ReplayError::RateLimited`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ReplayScope {
+    /// The signing key's own live ids.
+    Key,
+    /// The client address (an IPv4 address, or an IPv6 /64).
+    Address,
+    /// The client network (an IPv4 /24, or an IPv6 /48).
+    Network,
+}
+
+impl ReplayScope {
+    /// A stable lower-case name (`key`, `address`, `network`) for logs and
+    /// response bodies.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::Address => "address",
+            Self::Network => "network",
+        }
+    }
+}
+
+impl std::fmt::Display for ReplayScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Single-use nonce store for one-shot credentials.

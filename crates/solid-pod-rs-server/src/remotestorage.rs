@@ -1134,7 +1134,7 @@ async fn require_owner(
     state: &AppState,
     body: Option<&[u8]>,
 ) -> Result<(), actix_web::Error> {
-    let agent = crate::agent_uri(crate::extract_pubkey_with_body(req, body).await.as_ref());
+    let agent = crate::agent_uri(crate::extract_pubkey_with_body(req, body).await?.as_ref());
     crate::enforce_write_ctx(
         state,
         "/",

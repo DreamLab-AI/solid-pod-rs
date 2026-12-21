@@ -136,13 +136,15 @@ isolation, atomicity, and point-in-time restore procedure.
 
 ## Rotating the NIP-98 clock tolerance
 
-`verify_at` uses a 60 s window. If your clients drift further than
-that, either:
-
-1. Sync clocks with NTP (preferred).
-2. Fork the verifier with an adjusted `TIMESTAMP_TOLERANCE` constant.
-   Do not accept windows longer than 5 minutes — the whole point is
-   to bound replay.
+The verifier accepts an event up to 60 s old and up to 60 s ahead of the
+server's clock (`Nip98Window`). The server reads
+`SOLID_POD_NIP98_MAX_AGE_SECS` and `SOLID_POD_NIP98_MAX_FUTURE_SECS` to
+shorten either side; neither can exceed 60 s, which is what NIP-98 suggests
+and what every peer verifier in the estate accepts (the conformance corpus
+needs the age side at exactly 60 s). If your clients drift further, sync
+their clocks with NTP. The replay guard keeps each event id only until the
+event stops verifying, so shortening the window also shortens what it
+remembers.
 
 ## Hardening checklist
 

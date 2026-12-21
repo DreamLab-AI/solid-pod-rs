@@ -68,7 +68,7 @@ use tokio::sync::Mutex;
 // module so an out-of-repo tier can depend on them without pulling `lru` /
 // tokio (ADR-060 Decision 2). Re-exported here so the historical
 // `auth::replay::ReplayError` path keeps resolving.
-pub use super::replay_store::{ReplayError, ReplayStore};
+pub use super::replay_store::{ReplayError, ReplayScope, ReplayStore};
 
 use super::nip98::TIMESTAMP_TOLERANCE;
 

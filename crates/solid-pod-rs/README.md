@@ -119,7 +119,7 @@ a small WAC Turtle serializer quirk is tracked in
 | `oidc`                  | off     | Solid-OIDC 0.1 + DPoP.                        |
 | `dpop-replay-cache`     | off     | DPoP `jti` replay cache (pulls `oidc`).       |
 | `nip98-schnorr`         | off     | BIP-340 Schnorr signature verification for NIP-98 via `verify_raw()` (raw 32-byte message, no tagged pre-hash). Verification is unconditional and fail-closed — without this feature the verifier returns `PodError::Unsupported` rather than accepting a forged pubkey. |
-| `nip98-replay`          | off     | NIP-98 single-use replay guard (`auth::replay::Nip98ReplayCache`) — bounded process-local LRU on the canonical event id; closes the ±120s replay window. |
+| `nip98-replay`          | off     | NIP-98 single-use replay guards: `auth::replay_guard::Nip98ReplayGuard` (partitioned per key, address and network; what the server uses) and the `ReplayStore` reference `auth::replay::Nip98ReplayCache`. |
 | `acl-origin`            | off     | WAC `acl:origin` enforcement (request `Origin` threaded into the evaluator by `solid-pod-rs-server`). |
 | `security-primitives`   | off     | SSRF guard + dotfile allowlist.               |
 | `legacy-notifications`  | off     | `solid-0.1` WebSocket adapter (SolidOS).      |
@@ -207,9 +207,11 @@ flowchart TD
   compile error.
 - **NIP-98 single-use replay guard** (`nip98-replay`) — the verifier
   returns a signature-bound canonical event id, and
-  `auth::replay::Nip98ReplayCache` (a bounded process-local LRU) rejects a
-  re-presented token, closing the ±120s window the stateless verifier
-  leaves open. Wired into every request by `solid-pod-rs-server`.
+  `auth::replay_guard::Nip98ReplayGuard` rejects a re-presented token while
+  its event still verifies. Its accounting is partitioned per signing key,
+  client address and client network, so one party's volume cannot refuse
+  another's logins (a full partition is `RateLimited`, `429` in the server).
+  Wired into every NIP-98 route by `solid-pod-rs-server`.
 - **WAC `acl:origin` enforcement** (`acl-origin`) — the request `Origin`
   header is threaded into the evaluator by `solid-pod-rs-server`, so an
   ACL bearing `acl:origin` triples gates cross-origin reads and writes.

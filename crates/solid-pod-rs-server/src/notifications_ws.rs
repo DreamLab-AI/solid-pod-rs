@@ -323,7 +323,7 @@ pub(crate) async fn handle_notifications(
     let Ok(origin) = url::Url::parse(&scheme::request_origin(&req)).map(|u| u.origin()) else {
         return Ok(HttpResponse::BadRequest().body("bad origin"));
     };
-    let agent = agent_uri(extract_pubkey(&req).await.as_ref());
+    let agent = agent_uri(extract_pubkey(&req).await?.as_ref());
     let events = hub.tx.subscribe();
     let origin_text = origin.ascii_serialization();
     let (queries, query_rx) = mpsc::unbounded_channel();

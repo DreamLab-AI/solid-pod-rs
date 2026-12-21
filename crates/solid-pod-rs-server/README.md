@@ -340,11 +340,19 @@ authenticated caller returns `403`; a missing credential returns `401`.
 Verification is hardened three ways (closeout 0.5.0-alpha.4):
 
 - **Single-use replay guard** — every accepted NIP-98 token id is recorded in
-  a shared process-local `Nip98ReplayCache`; a re-presented token is treated as
-  unauthenticated (`extract_pubkey` returns `None`) so the WAC gate denies with
-  `401`, closing the ±120s replay window the stateless verifier leaves open.
-  Tunable via `SOLID_POD_NIP98_REPLAY_TTL_SECS` / `SOLID_POD_NIP98_REPLAY_MAX_SIZE`;
-  per-process (multi-replica deployments share no state).
+  one shared process-local `Nip98ReplayGuard` (the pod routes, the forge and
+  the git bridge use the same one) until the event stops verifying; a
+  re-presented token is treated as unauthenticated, so the WAC gate denies
+  with `401`. The accounting is partitioned per signing key, client address
+  and client network, so one party's volume cannot refuse anyone else: a
+  verified request whose partition is full is answered `429` with
+  `Retry-After`. Behind a reverse proxy set `--trust-proxy`, or every client
+  shares one address partition. Tunable via `SOLID_POD_NIP98_REPLAY_MAX_SIZE`,
+  `SOLID_POD_NIP98_REPLAY_MAX_PER_KEY`, `…_MAX_PER_ADDRESS`,
+  `…_MAX_PER_NETWORK`, `…_SESSION_MAX_USES` and the window
+  (`SOLID_POD_NIP98_MAX_AGE_SECS`, `SOLID_POD_NIP98_MAX_FUTURE_SECS`, at most
+  60 each); see `solid_pod_rs::auth::replay_guard`. Per-process
+  (multi-replica deployments share no state).
 - **Fail-open compile guard** — the binary references a `const fn` that exists
   only when BIP-340 Schnorr verification is compiled in, so a build that ever
   dropped signature verification fails to compile rather than silently
