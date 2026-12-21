@@ -172,6 +172,23 @@ API changes, which the pre-release line permits but which a caret requirement su
   hard link, so concurrent starts agree on one key and no reader sees a partly written one
   (SP-FORGE-TOKEN-KEY-RACE). It now needs a filesystem with hard links.
 
+- **Behaviour change (ActivityPub): per-origin bounds count the registrable domain (SP-AP-PER-ORIGIN-BOUNDS, part).**
+  The per-host follower cap (50) and the inbox trim's sender weight counted exact hostnames and single actors, so
+  wildcard subdomains got round the cap and many minted actors out-weighed a busy sender. Both now count the
+  registrable domain (`store::registrable_domain`, new: the last two DNS labels, or three under a two-letter country
+  code with a common second level such as `co.uk`; no public-suffix list, so hosts under a shared suffix such as
+  `github.io` count as one domain). Owner fan-out (`handle_outbox`, `enqueue_to_inboxes`) stops at the delivery-queue
+  cap instead of queuing every inbox; `OutboundDelivery::queued_inboxes` counts what was queued. New:
+  `Store::follower_count_for_domain`. Unchanged: inbox bodies are read before the concurrency slot.
+- **Breaking (nostr): `Relay::store()` is crate-private (AW1-04).** It handed out the `EventStore`, whose `put` stores
+  an event unverified; events now enter only through `Relay::ingest` or the typestate `ingest_verified`.
+- **Behaviour change (IdP): discovery advertises only what the IdP implements (AW1-06).** `introspection_endpoint`,
+  `revocation_endpoint` and `end_session_endpoint` are gone (breaking: the three `DiscoveryDocument` fields are
+  removed), as are the `refresh_token` and `client_credentials` grants and the `offline_access` scope.
+  `Provider::token` serves `authorization_code` only. Client registration metadata still lists `refresh_token`.
+- IdP documentation corrected: `Nip07SchnorrSso` verifies BIP-340 with `k256` directly, not through the core crate's
+  verifier; the DPoP and SSRF function names are current (SP-ID-04).
+
 ### Changed
 
 - **Behaviour change: `/.well-known/solid` from the server names no `solid_oidc_issuer` (SP-WELLKNOWN-OIDC-ISSUER).**
