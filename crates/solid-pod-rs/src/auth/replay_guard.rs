@@ -135,11 +135,19 @@
 //!   partitions and the global bound until the corrected clock passes their
 //!   window ends (up to `D + 120` seconds); the replaced rule held them as
 //!   long.
-//! * the bound needs the 64 ranges to suffice: more than 63 separate ranges
-//!   of forgotten window ends lying ahead of the reading, each further apart
-//!   than the gap the step left, would make the guard join that gap and
-//!   refuse across it. That takes a forward period at least 64 times longer
-//!   than the step.
+//! * the bound needs the 64 ranges to suffice. When more are needed the guard
+//!   joins two: first any pair whose gap lies more than a day behind the
+//!   reading, otherwise the pair with the narrowest gap. The gap a step of
+//!   `D` leaves is therefore filled (and the refusal then lasts about `D`,
+//!   as under the replaced rule) only if 63 other gaps within the last day
+//!   are each wider than `D`, which needs forgotten window ends spread over
+//!   more than `63 * D`; or if the step itself is longer than a day. Short
+//!   of that, requests sent while the clock is ahead, by anyone, cannot
+//!   bring the long refusal back.
+//! * an attacker who sends requests while the clock is ahead plants
+//!   forgotten window ends in the forward period; when the corrected clock
+//!   reaches those times an honest event whose window end falls on one is
+//!   refused and a retry a second later succeeds.
 //!
 //! A restart clears the set (and every held id; see the restart rule below).
 //! The refusals are counted
@@ -983,6 +991,12 @@ const START_GRACE_SECS: u64 = 1;
 /// it the two closest ranges are joined (see the module documentation).
 const MAX_FORGOTTEN_RANGES: usize = 64;
 
+/// How far behind the current reading a gap between two forgotten ranges
+/// must lie before the guard fills it at no cost when it is over
+/// [`MAX_FORGOTTEN_RANGES`]. A day: a clock error of less than a day leaves a
+/// gap nearer than that, which is then joined only if it is the narrowest.
+const JOIN_FREE_BEHIND_SECS: u64 = 86_400;
+
 /// Hash-map capacity (slots) below which the guard never bothers to shrink a
 /// map after a purge.
 const SHRINK_FLOOR: usize = 1_024;
@@ -1151,15 +1165,26 @@ impl State {
     }
 
     /// Join two neighbouring forgotten ranges, filling the gap between them
-    /// (which only adds refused seconds): a gap wholly behind `now` first,
-    /// since no event that verifies now has its window end there; otherwise
-    /// the narrowest gap.
+    /// (which only adds refused seconds): a gap lying more than
+    /// [`JOIN_FREE_BEHIND_SECS`] behind `now` first, since no event that
+    /// verifies near now has its window end there; otherwise the narrowest
+    /// gap.
+    ///
+    /// "Behind `now`" alone is not enough to make a gap free to fill. While
+    /// the clock runs ahead, the gap the step left lies behind the reading
+    /// too, and filling it refuses every honest event from the correction
+    /// until the clock passes the forward period: the outage this rule exists
+    /// to bound. About 64 requests during a forward period used to do that.
     fn join_closest_ranges(&mut self, now: u64) {
         let mut best: Option<(u64, u64, u64)> = None;
         let mut previous: Option<(u64, u64)> = None;
         for (&start, &end) in &self.forgotten {
             if let Some((left, left_end)) = previous {
-                let cost = if start <= now { 0 } else { start - left_end };
+                let cost = if start.saturating_add(JOIN_FREE_BEHIND_SECS) <= now {
+                    0
+                } else {
+                    start - left_end
+                };
                 if best.is_none_or(|(c, _, _)| cost < c) {
                     best = Some((cost, left, start));
                 }

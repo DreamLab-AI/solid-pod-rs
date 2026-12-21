@@ -64,7 +64,8 @@ only on a chain the pod configured.
 > - Server clock steps. The guard records the window end of every id it forgets and refuses an event whose window
 >   ends on one of those seconds (unauthenticated), so a forgotten id can never be used again whatever the clock
 >   does. After a server clock that ran ahead by D is corrected, honest events are refused for at most about 120 s
->   (at most the client's clock lag when every event before the step was on time), whatever D is; and, when the
+>   (at most the client's clock lag when every event before the step was on time) for any step shorter than a day,
+>   and requests sent while the clock is ahead cannot lengthen that; and, when the
 >   corrected clock reaches the times of the forward period D seconds later, at most once more for no longer than
 >   that period lasted. Ids admitted while the clock was ahead are held until the corrected clock passes their window
 >   (up to D + 120 s). A restart clears it at once (the start rule is then harmless because the start is the

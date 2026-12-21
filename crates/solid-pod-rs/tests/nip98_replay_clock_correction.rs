@@ -117,3 +117,76 @@ fn an_event_admitted_before_the_step_is_never_admitted_again_at_any_later_readin
         "both events were presented across their windows"
     );
 }
+
+/// Seconds from the correction until an honest on-time client, signing one
+/// event a second, is first admitted.
+fn outage_after_correction(guard: &Nip98ReplayGuard, corrected: u64, horizon: u64) -> u64 {
+    (0..horizon)
+        .map(|k| corrected + k)
+        .find(|&t| {
+            guard
+                .admit_origin(&event(&format!("h{t}"), t), client(9), t)
+                .is_ok()
+        })
+        .map_or(horizon, |t| t - corrected)
+}
+
+/// An independent review found that about 64 requests sent while the clock
+/// ran ahead brought the long refusal back: each left an isolated forgotten
+/// window end, the 65th range forced a join, and the join filled the gap the
+/// step had left because that gap lay behind the (wrong) reading. The first
+/// honest event was then admitted 3,591 s after the correction.
+#[test]
+fn requests_sent_while_the_clock_is_ahead_cannot_bring_the_long_refusal_back() {
+    for (step, forward_events) in [(STEP, 64_u64), (STEP, 70), (STEP, 150), (86_400, 70)] {
+        let guard = Nip98ReplayGuard::default();
+        // Steady honest traffic before the step.
+        for t in T0 - 600..=T0 {
+            guard
+                .admit_origin(&event(&format!("p{t}"), t), client(1), t)
+                .unwrap();
+        }
+        // The clock jumps ahead; requests dated at the reading, two seconds
+        // apart, each leave a separate forgotten window end once purged.
+        let ahead = T0 + step;
+        for k in 0..forward_events {
+            let t = ahead + 2 * k;
+            guard
+                .admit_origin(&event(&format!("f{step}-{k}"), t), client(3), t)
+                .unwrap();
+        }
+        guard.purge_expired(ahead + 2 * forward_events + 61);
+        let outage = outage_after_correction(&guard, T0 + 10, step + 600);
+        assert!(
+            outage <= 120,
+            "a {step} s step with {forward_events} requests during it: refused for {outage} s after the correction"
+        );
+    }
+}
+
+/// The same without any attacker: a quiet pod (one request every five
+/// seconds) whose clock ran ahead for 400 s or 600 s was refused for about
+/// the size of the step after the correction.
+#[test]
+fn sparse_honest_traffic_during_a_forward_period_does_not_bring_it_back_either() {
+    for forward_period in [400_u64, 600] {
+        let guard = Nip98ReplayGuard::default();
+        for t in (T0 - 3_600..=T0).step_by(5) {
+            guard
+                .admit_origin(&event(&format!("p{t}"), t), client(1), t)
+                .unwrap();
+        }
+        let ahead = T0 + STEP;
+        for t in (ahead..=ahead + forward_period).step_by(5) {
+            guard
+                .admit_origin(&event(&format!("q{forward_period}-{t}"), t), client(1), t)
+                .unwrap();
+        }
+        guard.purge_expired(ahead + forward_period + 61);
+        let outage = outage_after_correction(&guard, T0 + 10, STEP + 1_200);
+        assert!(
+            outage <= 120,
+            "a forward period of {forward_period} s: refused for {outage} s after the correction"
+        );
+    }
+}
