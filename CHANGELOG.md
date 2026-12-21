@@ -127,6 +127,11 @@ API changes, which the pre-release line permits but which a caret requirement su
   Skill discovery no longer offers a dot-named container under `/public/apps/` or `/private/bots/` as a skill. The
   `/.well-known` listing rule itself (a named list of server-state paths) is unchanged.
 
+- **Behaviour change: a pod may not be named after a custom `--nostr-path` or `--webrtc-path`
+  (SP-REMOTESTORAGE-RESIDUALS, part).** The reserved pod names covered only the default mount paths (`relay`,
+  `webrtc`); the first segment of a configured mount path is now refused too (case-insensitively) while that service
+  is mounted.
+
 ### Changed
 
 - **Behaviour change: `/.well-known/solid` from the server names no `solid_oidc_issuer` (SP-WELLKNOWN-OIDC-ISSUER).**

@@ -3676,8 +3676,9 @@ async fn handle_pod_check(state: web::Data<AppState>, path: web::Path<String>) -
 /// character set. Names with no route today (`idp`, `ap`, `nostr`,
 /// `notifications`) are held back for the surfaces that use them.
 ///
-/// A custom `--nostr-path` or `--webrtc-path` is not in this list; the
-/// defaults (`relay`, `webrtc`) are.
+/// The defaults of `--nostr-path` and `--webrtc-path` (`relay`, `webrtc`) are
+/// in this list; a custom one is reserved by [`pod_name_allowed`] while it is
+/// mounted.
 const RESERVED_POD_NAMES: &[&str] = &[
     "_admin",
     "_git",
@@ -3711,6 +3712,24 @@ pub(crate) fn valid_pod_name(name: &str) -> bool {
         && !RESERVED_POD_NAMES
             .iter()
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// [`valid_pod_name`], and not the first segment of a route this server has
+/// mounted at a configurable path (`--nostr-path`, `--webrtc-path`), so a pod
+/// cannot take a name a mounted service answers on
+/// (SP-REMOTESTORAGE-RESIDUALS).
+pub(crate) fn pod_name_allowed(state: &AppState, name: &str) -> bool {
+    let mounted = [
+        state.nostr.as_ref().map(|m| m.path()),
+        state.webrtc.as_ref().map(|m| m.path()),
+    ];
+    valid_pod_name(name)
+        && !mounted.into_iter().flatten().any(|path| {
+            path.trim_start_matches('/')
+                .split('/')
+                .next()
+                .is_some_and(|first| first.eq_ignore_ascii_case(name))
+        })
 }
 
 fn request_ip(req: &HttpRequest) -> IpAddr {
@@ -3921,7 +3940,7 @@ async fn provisioning_gate(
     name: &str,
     proved_key: Option<&str>,
 ) -> Option<HttpResponse> {
-    if !valid_pod_name(name) {
+    if !pod_name_allowed(state, name) {
         return Some(HttpResponse::BadRequest().json(serde_json::json!({
             "error": "Invalid pod name. Use alphanumeric, dash, or underscore only; names the server uses itself are reserved."
         })));
