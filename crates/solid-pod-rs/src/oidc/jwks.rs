@@ -56,6 +56,33 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// the pod buffer an arbitrarily large response.
 const MAX_FETCH_BODY_BYTES: usize = 256 * 1024;
 
+/// Most issuers each cache holds. Insertion drops expired entries first and
+/// then the oldest, so an attacker presenting many distinct issuers cannot
+/// grow either map without bound.
+const MAX_CACHE_ENTRIES: usize = 1024;
+
+/// Insert into a TTL map within [`MAX_CACHE_ENTRIES`]: expired entries are
+/// dropped, and if the map is still full the oldest entry makes room.
+fn insert_bounded<V>(
+    map: &mut HashMap<String, V>,
+    key: String,
+    value: V,
+    ttl: Duration,
+    fetched: impl Fn(&V) -> Instant,
+) {
+    map.retain(|_, v| fetched(v).elapsed() <= ttl);
+    if !map.contains_key(&key) && map.len() >= MAX_CACHE_ENTRIES {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, v)| fetched(v))
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, value);
+}
+
 /// Default cache TTL for both discovery docs and JWKS, matching JSS.
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(900);
 
@@ -128,12 +155,15 @@ impl OidcConfigCache {
 
     fn put(&self, issuer: String, doc: OidcDiscoveryDoc) {
         if let Ok(mut guard) = self.inner.write() {
-            guard.insert(
+            insert_bounded(
+                &mut guard,
                 issuer,
                 CachedConfig {
                     fetched: Instant::now(),
                     doc,
                 },
+                self.ttl,
+                |c| c.fetched,
             );
         }
     }
@@ -172,12 +202,15 @@ impl JwksCache {
 
     fn put(&self, issuer: String, set: JwkSet) {
         if let Ok(mut guard) = self.inner.write() {
-            guard.insert(
+            insert_bounded(
+                &mut guard,
                 issuer,
                 CachedJwks {
                     fetched: Instant::now(),
                     set,
                 },
+                self.ttl,
+                |c| c.fetched,
             );
         }
     }
@@ -611,6 +644,58 @@ mod tests {
         c.put("https://op.example".into(), set);
         std::thread::sleep(Duration::from_millis(5));
         assert!(c.get("https://op.example").is_none());
+    }
+
+    fn doc_for(i: usize) -> OidcDiscoveryDoc {
+        OidcDiscoveryDoc {
+            issuer: format!("https://op{i}.example"),
+            jwks_uri: format!("https://op{i}.example/jwks"),
+            authorization_endpoint: String::new(),
+            token_endpoint: String::new(),
+            registration_endpoint: None,
+            scopes_supported: None,
+            extra: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn config_cache_is_bounded_and_evicts_oldest() {
+        let c = OidcConfigCache::new(Duration::from_secs(60));
+        for i in 0..MAX_CACHE_ENTRIES + 10 {
+            c.put(format!("https://op{i}.example"), doc_for(i));
+        }
+        assert_eq!(c.inner.read().unwrap().len(), MAX_CACHE_ENTRIES);
+        assert!(c.get("https://op0.example").is_none(), "oldest evicted");
+        let newest = format!("https://op{}.example", MAX_CACHE_ENTRIES + 9);
+        assert!(c.get(&newest).is_some());
+    }
+
+    #[test]
+    fn config_cache_drops_expired_entries_on_insert() {
+        let c = OidcConfigCache::new(Duration::from_nanos(1));
+        for i in 0..50 {
+            c.put(format!("https://op{i}.example"), doc_for(i));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        c.put("https://fresh.example".into(), doc_for(99));
+        assert_eq!(c.inner.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn jwks_cache_is_bounded_and_drops_expired() {
+        let c = JwksCache::new(Duration::from_secs(60));
+        for i in 0..MAX_CACHE_ENTRIES + 10 {
+            c.put(format!("https://op{i}.example"), JwkSet { keys: vec![] });
+        }
+        assert_eq!(c.inner.read().unwrap().len(), MAX_CACHE_ENTRIES);
+        assert!(c.get("https://op0.example").is_none());
+        let c = JwksCache::new(Duration::from_nanos(1));
+        for i in 0..50 {
+            c.put(format!("https://op{i}.example"), JwkSet { keys: vec![] });
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        c.put("https://fresh.example".into(), JwkSet { keys: vec![] });
+        assert_eq!(c.inner.read().unwrap().len(), 1);
     }
 
     #[test]
