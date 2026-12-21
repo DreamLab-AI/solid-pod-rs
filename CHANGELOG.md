@@ -21,8 +21,17 @@ API changes, which the pre-release line permits but which a caret requirement su
   `WebhookDelivery` gains `Refused`, and neither enum is `#[non_exhaustive]`, so an exhaustive `match` stops compiling.
   `SsrfPolicy::approve`, `approve_url`, `check_resolved`, `ApprovedTarget` and the `ssrf-client` feature
   (`pinned_client_builder`) are additions; no existing signature changed.
-- `solid-pod-rs-server` (library): `cli::run_account_delete` returns `AccountDeleteOutcome`.
-- Wire: `/.well-known/solid` no longer carries `solid_oidc_issuer`; `/_admin/provision` answers 409 for a deleted key;
+- `solid-pod-rs-server` (library): `cli::run_account_delete` returns `AccountDeleteOutcome`; `AppState` gains the
+  public field `serve_active_content` (a struct literal must name it).
+- `solid-pod-rs`: additions `oidc::check_webid_profile_declares_issuer`, `webid::extract_oidc_issuers_for_webid`;
+  `oidc::check_profile_declares_issuer` is deprecated.
+- `solid-pod-rs-nostr`: `Relay::store()` is no longer public. `solid-pod-rs-idp`: `DiscoveryDocument` loses
+  `introspection_endpoint`, `revocation_endpoint` and `end_session_endpoint`. `solid-pod-rs-git`: `GitError` gains
+  `public_message`. `solid-pod-rs-activitypub`: `store::registrable_domain` and `Store::follower_count_for_domain`
+  are additions.
+- Wire: stored documents over LDP are sandboxed by default (`--serve-active-content` opts out); git error bodies are
+  generic; IdP discovery lists fewer endpoints and grants; a lock timeout on a paid resource is 503;
+  `/.well-known/solid` no longer carries `solid_oidc_issuer`; `/_admin/provision` answers 409 for a deleted key;
   `/pay/.deposit` answers 409 for an unconfirmed trail and 400 for an unconfigured chain.
 
 ### Fixed
