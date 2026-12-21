@@ -6321,7 +6321,10 @@ async fn handle_git(
             for (k, v) in solid_pod_rs_git::service::GIT_CORS_HEADERS {
                 builder.insert_header((k, v));
             }
-            builder.json(serde_json::json!({"error": e.to_string()}))
+            // The detail (backend stderr, absolute paths) goes to the log
+            // only; the client gets a fixed message per error class.
+            tracing::warn!(status, error = %e, "git request failed");
+            builder.json(serde_json::json!({"error": e.public_message()}))
         }
     }
 }
