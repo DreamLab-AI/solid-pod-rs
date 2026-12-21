@@ -29,7 +29,9 @@ API changes, which the pre-release line permits but which a caret requirement su
   `introspection_endpoint`, `revocation_endpoint` and `end_session_endpoint`; additions `ClientStore::with_ssrf_policy`,
   `CLIENT_FAILURE_CACHE_TTL`, `MAX_CLIENT_DOCUMENT_BYTES`, `MAX_CLIENT_CACHE_ENTRIES`, and `RegError` derives
   `Clone`. `solid-pod-rs-git`: `GitError` gains
-  `public_message`. `solid-pod-rs-activitypub`: `store::registrable_domain` and `Store::follower_count_for_domain`
+  `public_message`; additions `hardened_git_transport`, `hardened_git_transport_async`, `hardened::NETWORK_CONFIG`,
+  `NETWORK_ENV`, `NETWORK_ENV_REMOVED`, and `hardened_git()` now allows no transport (a behaviour change for a
+  library caller that cloned or fetched with it). `solid-pod-rs-activitypub`: `store::registrable_domain` and `Store::follower_count_for_domain`
   are additions.
 - Wire: stored documents over LDP are sandboxed by default (`--serve-active-content` opts out); git error bodies are
   generic; IdP discovery lists fewer endpoints and grants; a lock timeout on a paid resource is 503;
@@ -209,6 +211,22 @@ API changes, which the pre-release line permits but which a caret requirement su
   `SsrfPolicy::approve` (strict by default; `ClientStore::with_ssrf_policy`, new, takes the deployment's policy, so
   its allowlist, denylist and toggles apply) and pinned to every address it approved, where before it used the
   strict host-only `resolve_and_check` and pinned the first address. `RegError` is now `Clone`.
+- **Behaviour change (git, forge, server): every `git` subprocess runs under one network policy
+  (SP-FORGE-GIT-LAUNCHER).** A mirror fetch from an operator-configured clone URL (`[[mirror]]` `clone`) skipped the
+  settings remote fetches had, so it followed HTTP redirects (git's default, `initial`) and used `http_proxy`,
+  `https_proxy` or `all_proxy` from the server's environment. The launcher in `solid-pod-rs-git`
+  (`hardened_git`, `hardened_git_async`), which every forge, git-crate and pod `git init` spawn goes through, now
+  sets `http.followRedirects=false`, an empty `http.proxy` (no proxy from the environment) and an empty
+  `credential.helper`, removes the proxy, askpass, ssh-program and `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT`
+  variables, and allows **no transport** (`GIT_ALLOW_PROTOCOL` empty); the new `hardened_git_transport(protocols)`
+  and `hardened_git_transport_async` name the ones a command needs. The forge allows `http:https` for remote mirror
+  fetches, `http:https:file` for operator ones, and `file` only for the publication and migration pushes, the fork
+  `clone --local` and the compare fetch of a head path. The `git-http-backend` CGI environment also gets
+  `GIT_ALLOW_PROTOCOL` empty. An operator clone URL that redirects (for example `http://` to `https://`) now fails:
+  configure the final URL. Library callers of `hardened_git()` that clone, fetch or push must switch to
+  `hardened_git_transport`. The `install` CLI keeps its own constructor (it must use ssh, and is run by the operator
+  in their own shell, so environment proxies stay honoured) but now refuses redirects (its push carries an
+  `Authorization` header), clears credential helpers and allows only `http:https:ssh:file`.
 
 ### Changed
 

@@ -69,7 +69,10 @@ pub use auth::{AuthError, BasicNostrExtractor, GitAuth};
 pub use config::{find_git_dir, GitDir};
 pub use error::GitError;
 pub use guard::{extract_repo_slug, path_safe};
-pub use hardened::{hardened_cgi_env, hardened_git, hardened_git_async};
+pub use hardened::{
+    hardened_cgi_env, hardened_git, hardened_git_async, hardened_git_transport,
+    hardened_git_transport_async,
+};
 pub use identity::{write_agent_identity, AgentIdentityWritten, AGENT_DID_FILE, NOSTR_PRIVKEY_KEY};
 pub use init::GitAutoInit;
 pub use mark::ShellGitMarker;

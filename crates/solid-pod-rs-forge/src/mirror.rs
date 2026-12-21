@@ -190,13 +190,6 @@ fn is_remote_clone(s: &str) -> bool {
         && clean_url_chars(s)
 }
 
-/// git configuration for every fetch from an untrusted (non-operator) remote:
-/// no redirects, and no proxy. An empty `http.proxy` makes libcurl ignore
-/// `http_proxy`, `https_proxy` and `all_proxy` as well; a proxy would resolve
-/// and connect itself, so the pinned address (and the SSRF check that approved
-/// it) would not be the one used.
-const REMOTE_FETCH_CONFIG: [&str; 4] = ["-c", "http.followRedirects=false", "-c", "http.proxy="];
-
 /// A remote clone URL in the form git is given: `http`/`https` only, no
 /// userinfo, no backslash or non-ASCII (the `url` crate and libcurl can read
 /// those differently), a host present. Returns the *normalised* URL together
@@ -216,6 +209,54 @@ fn normalise_remote_clone(s: &str) -> Option<(String, String, u16)> {
     let host = u.host_str()?.to_string();
     let port = u.port_or_known_default()?;
     Some((u.as_str().to_string(), host, port))
+}
+
+/// The arguments of a mirror fetch of `clone` into a candidate store, and the
+/// transports it may use (`GIT_ALLOW_PROTOCOL`): `http`/`https`, plus `file`
+/// for an operator-configured clone. `pin`, when set, makes git connect to the
+/// address the SSRF policy approved instead of resolving the name again
+/// (`http.curloptResolve`, git 2.37+, ignored by older git).
+///
+/// The network policy (no redirects, no proxy from the environment, no
+/// credential helper) is not here: the launcher every git spawn goes through
+/// ([`solid_pod_rs_git::hardened_git_transport_async`], via
+/// `migrate::git_command`) applies it to operator and remote fetches alike.
+fn fetch_args(clone: &str, operator: bool, pin: Option<&ClonePin>) -> (Vec<String>, &'static str) {
+    let mut args: Vec<String> = [
+        "-c",
+        "transfer.fsckObjects=true",
+        "-c",
+        "fetch.unpackLimit=1",
+    ]
+    .map(String::from)
+    .into();
+    if let Some(p) = pin {
+        args.push("-c".into());
+        args.push(format!(
+            "http.curloptResolve={}:{}:{}",
+            p.host, p.port, p.ip
+        ));
+    }
+    args.extend(
+        [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            // Branches deleted upstream must not pin objects for ever.
+            "--prune",
+            "--",
+            clone,
+            "+refs/heads/*:refs/mirror/*",
+        ]
+        .map(String::from),
+    );
+    let allow = if operator {
+        "http:https:file"
+    } else {
+        "http:https"
+    };
+    (args, allow)
 }
 
 /// The floor between fetches after `failures` consecutive failures: the
@@ -1192,11 +1233,12 @@ fn push_failure(reason: String) -> PublishError {
 /// repository below it, so a candidate or staging store there could be
 /// cloned anonymously. A mirrored repository browses like any pushed one.
 ///
-/// Every spawn goes through [`solid_pod_rs_git::hardened_git_async`] (no
-/// hooks, no ambient config, no prompts) with an argv; the clone URL is
+/// Every spawn goes through [`solid_pod_rs_git::hardened_git_transport_async`]
+/// (no hooks, no ambient config, no prompts, no HTTP redirects, no proxy from
+/// the environment, no credential helper) with an argv; the clone URL is
 /// passed after `--`, and `GIT_ALLOW_PROTOCOL` restricts transports to
 /// `http`/`https` (plus `file` only for an operator-configured clone and
-/// the local publication push). Remote clones also refuse HTTP redirects.
+/// the local publication push), and to none for every other command.
 #[derive(Debug, Clone)]
 pub struct GitCli {
     repo_root: PathBuf,
@@ -1816,38 +1858,8 @@ impl GitCli {
         }
         // Into the private candidate only: served is untouched until publish.
         let dir = self.ensure_candidate(owner, name).await?;
-        let mut args: Vec<&str> = vec![
-            "-c",
-            "transfer.fsckObjects=true",
-            "-c",
-            "fetch.unpackLimit=1",
-        ];
-        if !operator {
-            args.extend(REMOTE_FETCH_CONFIG);
-        }
-        let resolve;
-        if let Some(p) = pin {
-            // Connect to the address the SSRF policy approved; do not resolve
-            // the name again (git 2.37+, ignored by older git).
-            resolve = format!("http.curloptResolve={}:{}:{}", p.host, p.port, p.ip);
-            args.extend(["-c", &resolve]);
-        }
-        args.extend([
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-recurse-submodules",
-            // Branches deleted upstream must not pin objects for ever.
-            "--prune",
-            "--",
-            clone,
-            "+refs/heads/*:refs/mirror/*",
-        ]);
-        let allow = if operator {
-            "http:https:file"
-        } else {
-            "http:https"
-        };
+        let (args, allow) = fetch_args(clone, operator, pin);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let ran = self
             .run_capped(
                 &dir,
@@ -3388,13 +3400,75 @@ impl MirrorHandle {
 
 #[cfg(test)]
 mod tests {
-    /// Property: a fetch from an untrusted remote disables git's proxy (the
-    /// pinned address must be the one connected to) and redirects.
+    /// Property: every mirror fetch, from an operator-configured clone URL as
+    /// much as from a remote one, runs with redirects off, no proxy from the
+    /// environment, no credential helper and only its listed transports.
     #[test]
-    fn remote_fetches_disable_the_proxy_and_redirects() {
-        let pairs: Vec<_> = REMOTE_FETCH_CONFIG.chunks(2).collect();
-        assert!(pairs.contains(&["-c", "http.proxy="].as_slice()));
-        assert!(pairs.contains(&["-c", "http.followRedirects=false"].as_slice()));
+    fn every_mirror_fetch_runs_under_the_pinned_network_policy() {
+        let dir = std::path::Path::new("/nonexistent-candidate.git");
+        for (operator, clone) in [
+            (true, "https://operator.example/x.git"),
+            (false, "https://remote.example/x.git"),
+        ] {
+            let (args, allow) = fetch_args(clone, operator, None);
+            assert_eq!(
+                allow,
+                if operator {
+                    "http:https:file"
+                } else {
+                    "http:https"
+                }
+            );
+            let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+            let cmd = crate::migrate::git_command(dir, dir, &argv, Some(allow));
+            assert_network_policy(cmd.as_std(), allow);
+        }
+    }
+
+    /// Asserts that `cmd` carries the shared launcher's network policy with
+    /// exactly `allow` as its transports.
+    fn assert_network_policy(cmd: &std::process::Command, allow: &str) {
+        let got: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for want in [
+            "http.followRedirects=false",
+            "http.proxy=",
+            "credential.helper=",
+            "core.hooksPath=/dev/null",
+        ] {
+            assert!(got.iter().any(|a| a == want), "{want} missing from {got:?}");
+        }
+        let env: std::collections::HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            env.get("GIT_ALLOW_PROTOCOL"),
+            Some(&Some(allow.to_string())),
+            "{env:?}"
+        );
+        for gone in ["https_proxy", "HTTPS_PROXY", "all_proxy", "GIT_ASKPASS"] {
+            assert_eq!(env.get(gone), Some(&None), "{gone} not removed: {env:?}");
+        }
+    }
+
+    /// Every other mirror and migration command runs with no transport: the
+    /// candidate and served stores are read and written locally only, apart
+    /// from the publication push, which may use `file` alone.
+    #[test]
+    fn local_mirror_commands_allow_no_transport_and_the_publication_push_only_file() {
+        let dir = std::path::Path::new("/nonexistent-store.git");
+        let local = crate::migrate::git_command(dir, dir, &["for-each-ref"], None);
+        assert_network_policy(local.as_std(), "");
+        let push = crate::migrate::git_command(dir, dir, &["push", "--", "/x.git"], Some("file"));
+        assert_network_policy(push.as_std(), "file");
     }
 
     use super::*;

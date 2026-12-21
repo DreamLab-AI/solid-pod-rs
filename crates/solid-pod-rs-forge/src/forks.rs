@@ -430,11 +430,10 @@ pub(crate) async fn build_fork_at(
     name: &str,
 ) -> Result<(), ForgeError> {
     let (s, t) = (src.to_string_lossy(), tmp.to_string_lossy());
-    let c = prgit::run_at(
+    let c = prgit::run_at_file(
         repo_root,
         None,
         &["clone", "--local", "--bare", "--quiet", "--", &s, &t],
-        &[],
     )
     .await?;
     if !c.ok() {

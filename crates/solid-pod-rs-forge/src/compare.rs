@@ -580,7 +580,8 @@ impl ForgeService {
             head_path.as_str(),
             refspec.as_str(),
         ];
-        let fetch = prgit::run(&dir, &args);
+        // A local path: the `file` transport and no other.
+        let fetch = prgit::run_at_file(&dir, Some(&dir), &args);
         let fetched = crate::sizecap::guard_growth(&dir, MAX_HEAD_FETCH_BYTES, fetch).await?;
         if !fetched.ok() {
             return Ok(None);

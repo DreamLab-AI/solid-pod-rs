@@ -273,14 +273,21 @@ pub(crate) async fn run_in(
 
 /// The hardened `git` command every runner here spawns: an explicit
 /// `--git-dir` (git never searches upward),
-/// [`solid_pod_rs_git::hardened_git_async`] (no hooks, no ambient config, no
-/// prompts), an argv, `HOME` and `XDG_CONFIG_HOME` removed, stdin closed,
-/// stdout and stderr piped, killed on drop, and (on Unix) its own process
-/// group so a timeout can take down the helpers it spawned.
-fn git_command(git_dir: &Path, cwd: &Path, args: &[&str]) -> tokio::process::Command {
+/// [`solid_pod_rs_git::hardened_git_transport_async`] (no hooks, no ambient
+/// config, no prompts; no redirects, no proxy from the environment, no
+/// credential helper, and only the transports in `allow`, none when `None`),
+/// an argv, `HOME` and `XDG_CONFIG_HOME` removed, stdin closed, stdout and
+/// stderr piped, killed on drop, and (on Unix) its own process group so a
+/// timeout can take down the helpers it spawned.
+pub(crate) fn git_command(
+    git_dir: &Path,
+    cwd: &Path,
+    args: &[&str],
+    allow: Option<&str>,
+) -> tokio::process::Command {
     let mut explicit = std::ffi::OsString::from("--git-dir=");
     explicit.push(git_dir);
-    let mut cmd = solid_pod_rs_git::hardened_git_async();
+    let mut cmd = solid_pod_rs_git::hardened_git_transport_async(allow.unwrap_or(""));
     cmd.arg(explicit)
         .args(args)
         .current_dir(cwd)
@@ -300,10 +307,10 @@ fn git_command(git_dir: &Path, cwd: &Path, args: &[&str]) -> tokio::process::Com
 /// git could not be run to completion (it could not start, it timed out, the
 /// cap killed it).
 ///
-/// Every spawn goes through [`solid_pod_rs_git::hardened_git_async`] (no
-/// hooks, no ambient config, no prompts) with an argv, in its own process
-/// group, with `HOME` and `XDG_CONFIG_HOME` removed. `allow`, when set,
-/// becomes `GIT_ALLOW_PROTOCOL`.
+/// Every spawn goes through [`git_command`] (the shared hardened launcher)
+/// with an argv, in its own process group, with `HOME` and `XDG_CONFIG_HOME`
+/// removed. `allow`, when set, is the `GIT_ALLOW_PROTOCOL` list; `None`
+/// allows no transport.
 pub(crate) async fn run_output(
     git_dir: &Path,
     watch: &Path,
@@ -328,12 +335,9 @@ async fn run_output_env(
     poll: SizePoll,
     env: &[(&str, &str)],
 ) -> Result<std::process::Output, String> {
-    let mut cmd = git_command(git_dir, watch, args);
+    let mut cmd = git_command(git_dir, watch, args, allow);
     for (k, v) in env {
         cmd.env(k, v);
-    }
-    if let Some(a) = allow {
-        cmd.env("GIT_ALLOW_PROTOCOL", a);
     }
     let child = cmd
         .spawn()
@@ -395,7 +399,7 @@ pub(crate) async fn first_line(
     pick: impl Fn(&str) -> bool,
 ) -> Result<Option<String>, String> {
     use tokio::io::AsyncBufReadExt;
-    let mut cmd = git_command(git_dir, git_dir, args);
+    let mut cmd = git_command(git_dir, git_dir, args, None);
     cmd.stderr(std::process::Stdio::null());
     let mut child = cmd
         .spawn()
@@ -2787,7 +2791,7 @@ pub(crate) async fn write_marker(dir: &Path) -> Result<(), String> {
 /// follow a legacy `info/grafts`, so the closures the filter and the
 /// verification compute would not be the store's history.
 fn migration_command(git_dir: &Path, args: &[&str]) -> tokio::process::Command {
-    let mut cmd = git_command(git_dir, git_dir, args);
+    let mut cmd = git_command(git_dir, git_dir, args, None);
     for (k, v) in MIGRATION_ENV {
         cmd.env(k, v);
     }
