@@ -1,4 +1,4 @@
-//! Review r15 (2026-12-21), finding 6: the guard purged by the caller's
+//! Second independent review (2026-12-21), finding 6: the guard purged by the caller's
 //! wall-clock `now`. A clock that stepped forward (one request at T0 + 3,600
 //! purged everything) and then back (to T0 + 10) let a live id be admitted
 //! again while its event still verified; so did `purge_expired` with a later
@@ -29,7 +29,7 @@ fn client() -> ClientOrigin {
 }
 
 #[test]
-fn r15_f6_a_clock_step_forward_and_back_does_not_make_a_live_id_replayable() {
+fn a_clock_step_forward_and_back_does_not_make_a_live_id_replayable() {
     let guard = Nip98ReplayGuard::default();
     let victim = event("a", T0);
     guard.admit_origin(&victim, client(), T0).unwrap();
@@ -42,7 +42,7 @@ fn r15_f6_a_clock_step_forward_and_back_does_not_make_a_live_id_replayable() {
 }
 
 #[test]
-fn r15_f6_purge_expired_with_a_later_time_does_not_reopen_an_id() {
+fn purge_expired_with_a_later_time_does_not_reopen_an_id() {
     let guard = Nip98ReplayGuard::default();
     let victim = event("c", T0);
     guard.admit_origin(&victim, client(), T0).unwrap();
@@ -52,7 +52,7 @@ fn r15_f6_purge_expired_with_a_later_time_does_not_reopen_an_id() {
 }
 
 #[test]
-fn r15_f6_a_backward_step_after_expiry_does_not_reopen_an_id() {
+fn a_backward_step_after_expiry_does_not_reopen_an_id() {
     let guard = Nip98ReplayGuard::default();
     let victim = event("d", T0);
     guard.admit_origin(&victim, client(), T0).unwrap();

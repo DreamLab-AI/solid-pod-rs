@@ -1,4 +1,4 @@
-//! Review r15 (2026-12-21), finding 3: the library entry points that know no
+//! Second independent review (2026-12-21), finding 3: the library entry points that know no
 //! client address (`ForgeService::resolve_agent`, `GitAuth::authorise`)
 //! shared one 2,048-id partition at `8302324`: 17 future-dated events a
 //! second locked every such caller out, against 82 for the original store
@@ -43,7 +43,7 @@ fn refusals(rate: u64) -> u64 {
 }
 
 #[test]
-fn r15_f3_the_unaddressed_partition_is_as_large_as_the_original_store() {
+fn the_unaddressed_partition_is_as_large_as_the_original_store() {
     let guard = Nip98ReplayGuard::default();
     for id in 0..10_000 {
         guard.admit(&record(id, T0), None, T0).unwrap();

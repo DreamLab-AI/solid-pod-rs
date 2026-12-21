@@ -1,4 +1,4 @@
-//! Review r15 (2026-12-21), finding 4: at `8302324`, `Nip98GuardConfig::from_env`
+//! Second independent review (2026-12-21), finding 4: at `8302324`, `Nip98GuardConfig::from_env`
 //! raised the global bound (`max_entries`) to 8 × the per-network cap and to
 //! at least the per-address cap, so raising a cap silently raised the memory
 //! bound, or removed it:
@@ -21,7 +21,7 @@ use solid_pod_rs::auth::replay_guard::{
 };
 
 #[test]
-fn r15_f4_raising_a_cap_never_raises_the_memory_bound() {
+fn raising_a_cap_never_raises_the_memory_bound() {
     // The reviewer's first configuration.
     std::env::set_var(ENV_MAX_PER_NETWORK, "1000000");
     let cfg = Nip98GuardConfig::from_env();

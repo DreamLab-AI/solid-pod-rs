@@ -271,7 +271,7 @@ async fn oidc_jwks_issuer_fixation_check() {
     );
 }
 
-// --- body size cap and discovery reuse (w9-oidc) -------------------------
+// --- body size cap and discovery reuse ----------------------------------
 
 fn discovery_body(base: &str) -> serde_json::Value {
     json!({

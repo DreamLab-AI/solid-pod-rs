@@ -1,4 +1,4 @@
-//! Review r15 (2026-12-21), item 5 (r11 finding 8): the warning for a
+//! Second independent review (2026-12-21), item 5 (the first review's finding 8): the warning for a
 //! retired variable (`SOLID_POD_NIP98_REPLAY_MAX_SIZE`, `…_TTL_SECS`) was
 //! logged every time the configuration was read; the server, the forge and
 //! the git bridge each read it, so the reviewer saw two "ignored" lines at
@@ -26,7 +26,7 @@ impl Write for Capture {
 }
 
 #[test]
-fn r15_the_retired_variable_warning_is_logged_once_per_process() {
+fn the_retired_variable_warning_is_logged_once_per_process() {
     let capture = Capture::default();
     let writer = capture.clone();
     let subscriber = tracing_subscriber::fmt()

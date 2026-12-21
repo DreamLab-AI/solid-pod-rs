@@ -799,7 +799,7 @@ mod tests {
         assert!(matches!(err, ProviderError::InvalidDpop(_)));
     }
 
-    /// Review r11 finding 6, re-run by r15: a registration was marked "used"
+    /// First independent review, finding 6, re-run by the second: a registration was marked "used"
     /// on any lookup, and `authorize` looks the client up before any login
     /// check, so 4,096 pairs of (register, one unauthenticated authorize)
     /// displaced every idle legitimate client (it then got `invalid_client`
@@ -807,7 +807,7 @@ mod tests {
     /// client marks it used, so such a flood displaces only registrations
     /// that never completed a login.
     #[tokio::test]
-    async fn r15_registration_flood_does_not_displace_a_client_that_logged_in() {
+    async fn registration_flood_does_not_displace_a_client_that_logged_in() {
         let (p, _, legit, verifier) = seed_provider().await;
         let auth = p
             .authorize(AuthorizeRequest {

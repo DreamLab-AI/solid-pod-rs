@@ -4,9 +4,9 @@
 //! the lockout pending a decision. The design was chosen on 2026-12-21 by the
 //! coordinating agent of the estate audit, applying the owner's general
 //! instruction of that day ("keep pushing on, follow your own
-//! recommendations"); see ADR-2002, notes of 2026-12-21 (w24-solid-pod, and
-//! w28-solid-pod after the independent review: the global bound now refuses
-//! and never evicts).
+//! recommendations"); see ADR-2002, the decision note of 2026-12-21 and the
+//! note on the independent review that followed it (the global bound now
+//! refuses and never evicts).
 //!
 //! Each test drives the sequence the server, the forge and the git bridge
 //! run: `nip98::verify_at_with_window` with the guard's window, then

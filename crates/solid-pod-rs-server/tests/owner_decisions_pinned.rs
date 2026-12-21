@@ -1,7 +1,7 @@
 //! Characterisation of three behaviours the estate audit register holds as
 //! OWNER DECISIONS (SP-PATCH-WRITE-REBASE, SP-APPEND-UNBOUNDED,
 //! SP-ACL-LAYOUT-RESIDUALS; options recorded in ADR-2002, note
-//! "2026-12-20 options note (estate audit wave 2, w6-solid-pod)").
+//! "2026-12-20 options note (estate audit wave 2)").
 //!
 //! Every test here asserts what the server does TODAY. None of them says the
 //! behaviour is right. Whichever way the owner rules, the matching test is the

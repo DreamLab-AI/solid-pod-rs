@@ -1,7 +1,6 @@
 //! Characterisation of an OWNER DECISION in the estate audit register:
 //! SP-WEBID-SCHEME-ONLY, the residual of the WebID issuer binding (options in
-//! ADR-2002, note "2026-12-21 options note (estate audit wave 2,
-//! w11-solid-pod)").
+//! ADR-2002, note "2026-12-21 options note (estate audit wave 2)").
 //!
 //! The test asserts what the library does TODAY; it does not say that is
 //! right. Its name ends `_pinned_pending_owner_decision` and its doc comment

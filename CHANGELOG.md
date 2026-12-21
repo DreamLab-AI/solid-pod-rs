@@ -81,7 +81,7 @@ only on a chain the pod configured.
 > (fresh keys, dated 60 s ahead, so each id lives 121 s) at which honest NIP-98 requests start being refused; an
 > attacker who sends its quota at the start of each second refuses about all of them at that rate. The original
 > store held 10,000 ids for 122 s: 82 a second from one source, in every deployment. Figures from the independent
-> reviews r11 and r15 and this release's tests.
+> reviews of 21 December 2026 and this release's tests.
 >
 > | Deployment shape | Original store | Now, defaults | Now, with the new settings | Who can cause it now |
 > |---|---|---|---|---|
@@ -243,10 +243,10 @@ API changes, which the pre-release line permits but which a caret requirement su
   second instead of 82; behind a proxy on a public or 100.64.0.0/10 address that is neither trusted nor named, or a
   trusted proxy writing `unknown`/obfuscated forwarded entries, one source does it at 17 a second, **worse than the
   old store** until the operator sets `--nip98-proxy-peers` or `--trust-proxy` (or fixes the proxy). An intermediate
-  revision of this branch evicted a live id at the global bound; independent review r11 showed that let a party
+  revision of this branch evicted a live id at the global bound; the first independent review showed that let a party
   outside the victim's address make the victim's request replayable (37 addresses when 5 are in the victim's /24;
   132 IPv6 /48s against a victim behind a large NAT; one host on the entry points with no address), so it was
-  withdrawn before release. Review r15 then found: the global bound could be raised without limit by raising a cap
+  withdrawn before release. The second independent review then found: the global bound could be raised without limit by raising a cap
   (now never raised; caps are lowered to fit it, with a 1,048,576 ceiling); an unusable trusted forwarded entry
   dodged the per-address limit (now the peer); internal hosts could reuse each other's git tokens (now bound to the
   exact peer); proxies on 100.64.0.0/10 or public addresses had no remedy (now `--nip98-proxy-peers`) and private
@@ -256,21 +256,21 @@ API changes, which the pre-release line permits but which a caret requirement su
   coordinating agent's recommendation under the owner's general instruction of 2026-12-21 ("follow your own
   recommendations and re-engineer around the design toward best utility"); the owner did not choose it in their own
   words and may reverse it; ADR-2002 and ADR-2006 carry notes. Tests: `crates/solid-pod-rs/tests/nip98_replay_partitions.rs`
-  (replacing the pinned `nip98_replay_owner_decision_pinned.rs`), `nip98_replay_r11_attacks.rs`,
-  `nip98_replay_proxy_capacity.rs`, the `nip98_replay_r15_*.rs` files (memory bound, ceiling, session binding, proxy
-  peers, clock, restart, unaddressed, legacy warning), the server's `r15_f1_proxy_warning.rs` and
-  `r15_f5_forwarded_fallback.rs`, `nip98_conformance_corpus.rs` (the forum's 17-vector corpus, vendored), and unit
+  (replacing the pinned `nip98_replay_owner_decision_pinned.rs`), `nip98_replay_eviction_attacks.rs`,
+  `nip98_replay_proxy_capacity.rs`, `nip98_replay_{memory_bound,ceiling,session_binding,proxy_peers,proxy_prefix_bound,
+  clock,clock_correction,restart,refusal_logging,unaddressed,legacy_warning_once}.rs`, the server's
+  `nip98_proxy_warning.rs`, `nip98_forwarded_fallback.rs` and `nip98_proxy_peers_startup.rs`, `nip98_conformance_corpus.rs` (the forum's 17-vector corpus, vendored), and unit
   tests in each crate.
 - **IdP: dynamic client registration is bounded.** `register_client` held every registration for ever; a store now
   holds at most 4,096, drops a registration that has completed no login after an hour and one idle for 30 days, and,
   when full, drops lapsed ones, then the oldest never-used one, then the least recently used. A registration counts
   as used only when an authorization code issued to it is redeemed at the token endpoint (an intermediate revision
   counted any lookup, and `Provider::authorize` looks the client up before any login check, so 4,096 pairs of
-  register plus one unauthenticated authorize displaced every idle legitimate client; independent reviews r11 and
-  r15). A flood now displaces only its own entries and registrations that have not completed a login yet; a
+  register plus one unauthenticated authorize displaced every idle legitimate client; both independent
+  reviews). A flood now displaces only its own entries and registrations that have not completed a login yet; a
   displaced client gets `invalid_client` ("unknown: <id>") at authorize and must register again. Boot-time clients
   (`ClientStore::insert`) are never dropped. The server binary does not mount the IdP, so this reaches library
-  embedders only. Test: `provider::tests::r15_registration_flood_does_not_displace_a_client_that_logged_in`.
+  embedders only. Test: `provider::tests::registration_flood_does_not_displace_a_client_that_logged_in`.
 - **Forge: relay publish is pinned to the approved address.** `publish_to_relay` checked the relay host with the SSRF
   policy and then let the socket resolve the name again (a DNS-rebinding window). It now connects to the address the
   check approved, keeping the host for TLS and `Host`, as the mirror's relay sessions do.

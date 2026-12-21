@@ -1,4 +1,4 @@
-//! Review r15 (2026-12-21), findings 1 and 3: the local-peer exemption is a
+//! Second independent review (2026-12-21), findings 1 and 3: the local-peer exemption is a
 //! heuristic (loopback and private socket peers). It misses proxies on
 //! shared address space (`100.64.0.0/10`: Kubernetes pod networks,
 //! Tailscale) and on public addresses (cloud load balancers): there every
@@ -48,7 +48,7 @@ fn refusals(origin: ClientOrigin, rate: u64) -> u64 {
 }
 
 #[test]
-fn r15_f1b_a_proxy_on_100_64_named_in_the_list_is_exempt_and_unnamed_is_one_partition() {
+fn a_proxy_on_100_64_named_in_the_list_is_exempt_and_unnamed_is_one_partition() {
     let proxy: IpAddr = "100.64.1.1".parse().unwrap();
 
     let named = PeerPolicy::default().with_proxy("100.64.0.0/16").unwrap();
@@ -76,7 +76,7 @@ fn r15_f1b_a_proxy_on_100_64_named_in_the_list_is_exempt_and_unnamed_is_one_part
 }
 
 #[test]
-fn r15_f1a_local_clients_can_be_given_the_normal_partitions() {
+fn local_clients_can_be_given_the_normal_partitions() {
     let lan: IpAddr = "10.0.0.5".parse().unwrap();
     let default = PeerPolicy::default();
     assert_eq!(

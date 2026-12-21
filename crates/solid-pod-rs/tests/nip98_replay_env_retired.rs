@@ -1,7 +1,7 @@
-//! Review r11 (2026-12-21), finding 4: `SOLID_POD_NIP98_REPLAY_MAX_SIZE` sized
+//! First independent review (2026-12-21), finding 4: `SOLID_POD_NIP98_REPLAY_MAX_SIZE` sized
 //! the old store, which refused when full; on `06666fd` it silently became
 //! the guard's global bound. It is retired (ignored, with a warning) and the
-//! bound has a new name. Review r15, finding 4: the bound is never raised to
+//! bound has a new name. Second independent review, finding 4: the bound is never raised to
 //! fit the caps (that made it unbounded by configuration); the caps are
 //! lowered to fit the bound instead. One test, in its own binary, because it
 //! sets process environment variables.
@@ -14,7 +14,7 @@ use solid_pod_rs::auth::replay_guard::{
 };
 
 #[test]
-fn r11_f4_the_old_capacity_variable_is_ignored_and_the_caps_fit_the_bound() {
+fn the_old_capacity_variable_is_ignored_and_the_caps_fit_the_bound() {
     std::env::set_var(ENV_LEGACY_MAX_SIZE, "1000");
     assert_eq!(
         Nip98GuardConfig::from_env().max_entries,

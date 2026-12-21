@@ -1,4 +1,4 @@
-//! Review r15 (2026-12-21), finding 7: state is per process, so after a
+//! Second independent review (2026-12-21), finding 7: state is per process, so after a
 //! restart a captured event could be presented once more until
 //! `created_at + 60` (up to 120 s for an event dated 60 s ahead), and each
 //! restart inside the window gave one more use. Now, for one window after a
@@ -27,7 +27,7 @@ fn event(id: &str, created_at: u64) -> Nip98Verified {
 }
 
 #[test]
-fn r15_f7_a_restart_grants_no_extra_use_of_a_captured_event() {
+fn a_restart_grants_no_extra_use_of_a_captured_event() {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

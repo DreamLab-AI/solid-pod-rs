@@ -163,14 +163,14 @@
 //! many sources that takes depends on the deployment (below).
 //!
 //! An earlier revision evicted a live id at the bound (the one nearest expiry
-//! in the fullest network). Independent review r11 (2026-12-21) showed that
+//! in the fullest network). The first independent review (2026-12-21) showed that
 //! made a victim's live id replayable with 37 addresses when 5 sit inside the
 //! victim's /24, with 132 IPv6 /48s against a victim behind a large NAT, and
 //! by one host on the entry points with no address. With eviction, **people
 //! whose requests were captured** (logs, TLS-terminating middleboxes, shared
 //! machines) pay in confidentiality. No eviction order closes the NAT case,
 //! because every id at the victim's address is honest and that address is the
-//! fullest by every measure. The tests in `tests/nip98_replay_r11_attacks.rs`
+//! fullest by every measure. The tests in `tests/nip98_replay_eviction_attacks.rs`
 //! keep those attacks closed.
 //!
 //! # Availability by deployment shape
@@ -180,7 +180,7 @@
 //! refused; an attacker sending its quota at the start of each second refuses
 //! about all of them at that rate. The original store held 10,000 ids for
 //! 122 s: **82 a second, one source, in every shape**. Figures at the default
-//! sizes, from reviews r11 and r15 and this crate's tests.
+//! sizes, from the two independent reviews and this crate's tests.
 //!
 //! | Deployment shape | Original | Now, defaults | Now, with the settings | Who can cause it now |
 //! |---|---|---|---|---|
@@ -266,8 +266,8 @@ pub use super::replay_store::{ReplayError, ReplayScope};
 /// clients keep an id about 60 s, so this holds about 1,000 distinct NIP-98
 /// requests a second before new ids are refused.
 ///
-/// Memory at the bound, as measured by the independent review of 2026-12-21
-/// (r15) with a counting allocator: about 850 bytes per live id for a
+/// Memory at the bound, as measured by the second independent review of
+/// 2026-12-21 with a counting allocator: about 850 bytes per live id for a
 /// fresh-key flood from one source (53 MiB at 65,536), about 1.2 KiB per id
 /// in the worst case, a distinct IPv6 /64 per id (75 MiB). Hash-map capacity
 /// is released after a purge that leaves the guard mostly empty.
@@ -1553,7 +1553,7 @@ impl Nip98ReplayGuard {
         }
 
         // A restart must not grant one more use of an event captured before
-        // it (review r15, finding 7). Only inside the first window (later an
+        // it (second independent review, finding 7). Only inside the first window (later an
         // event dated before the start no longer verifies anyway), and only
         // once the clock has reached the start. One second of grace covers
         // the rounding of both times to whole seconds.
@@ -1972,11 +1972,11 @@ mod tests {
         assert_eq!(g.len(), 3, "re-uses take no extra slot");
     }
 
-    /// Review r15, finding 7: inside the first window after the start, an
+    /// Second independent review, finding 7: inside the first window after the start, an
     /// event dated before it is refused (retryable); outside it, with the
     /// setting off, or while the clock has not reached the start, it is not.
     #[test]
-    fn r15_f7_events_dated_before_the_start_are_refused_for_one_window() {
+    fn events_dated_before_the_start_are_refused_for_one_window() {
         let start = 10_000;
         let g = Nip98ReplayGuard::with_start(Nip98GuardConfig::default(), start);
         match g.admit(&verified("old", "k", start - 30, "GET"), None, start + 5) {
@@ -2006,10 +2006,10 @@ mod tests {
         t.admit(&verified("x", "k", 100, "GET"), None, 100).unwrap();
     }
 
-    /// Review r15, finding 4: hash maps never shrink on their own, so a
+    /// Second independent review, finding 4: hash maps never shrink on their own, so a
     /// flood's memory used to be held for the life of the process.
     #[test]
-    fn r15_f4_a_purge_that_empties_the_guard_releases_map_capacity() {
+    fn a_purge_that_empties_the_guard_releases_map_capacity() {
         let g = Nip98ReplayGuard::new(Nip98GuardConfig::default());
         for i in 0..20_000u32 {
             // A distinct /48 (and so /64) per id: the review's worst case.

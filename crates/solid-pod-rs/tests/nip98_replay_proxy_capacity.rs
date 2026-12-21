@@ -1,4 +1,4 @@
-//! Review r11 (2026-12-21), finding 2 and its test A4: behind a reverse proxy
+//! First independent review (2026-12-21), finding 2 and its test A4: behind a reverse proxy
 //! that the server is not told to trust (`--trust-proxy` off), every client
 //! arrives from the proxy's loopback or private address. On `06666fd` the
 //! guard put all of them in that one address's 2,048-id partition: honest
@@ -67,7 +67,7 @@ fn simulate(origin: ClientOrigin, rate: u64, ahead: u64) -> (Option<u64>, u64, u
 /// refusal, and neither does the old store's whole capacity (82 a second,
 /// on time or dated ahead).
 #[test]
-fn r11_a4_an_unconfigured_proxy_is_not_below_the_old_stores_capacity() {
+fn a4_an_unconfigured_proxy_is_not_below_the_old_stores_capacity() {
     let proxy: IpAddr = "127.0.0.1".parse().unwrap();
     let origin = ClientOrigin::UnforwardedPeer(proxy);
     for (rate, ahead) in [
@@ -98,7 +98,7 @@ fn r11_a4_an_unconfigured_proxy_is_not_below_the_old_stores_capacity() {
 /// This is the stated residual risk, not a regression against the old store
 /// for any party outside that address.
 #[test]
-fn r11_a4_a_trusted_single_address_keeps_its_share_as_measured() {
+fn a4_a_trusted_single_address_keeps_its_share_as_measured() {
     let origin = ClientOrigin::Address("203.0.113.7".parse().unwrap());
     assert_eq!(simulate(origin, 34, 0), (Some(60), 234, 20_400));
     assert_eq!(simulate(origin, 40, 0), (Some(51), 3_528, 24_000));

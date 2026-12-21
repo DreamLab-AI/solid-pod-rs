@@ -1,4 +1,4 @@
-//! Review r15 (2026-12-21), finding 1(c): a git `*` session token first used
+//! Second independent review (2026-12-21), finding 1(c): a git `*` session token first used
 //! by a loopback or private peer with no forwarded address
 //! (`ClientOrigin::UnforwardedPeer`) was bound to "no address", so any other
 //! internal host could reuse a captured token up to 31 times inside its
@@ -30,7 +30,7 @@ fn peer(s: &str) -> ClientOrigin {
 }
 
 #[test]
-fn r15_f1c_an_internal_hosts_git_token_cannot_be_reused_by_another_internal_host() {
+fn an_internal_hosts_git_token_cannot_be_reused_by_another_internal_host() {
     let guard = Nip98ReplayGuard::default();
     let token = session("internal");
     guard

@@ -43,7 +43,7 @@ fn nip98(body: &[u8]) -> String {
         .unwrap()
         // Dated now, never before the server started: for one window after
         // start the replay guard refuses an event dated before it (scope
-        // `restart`, review r15 finding 7).
+        // `restart`, second independent review, finding 7).
         .as_secs();
     let token = solid_pod_rs::auth::nip98::mint_with_payload(
         "http://localhost:8080/mcp",

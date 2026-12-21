@@ -1,11 +1,10 @@
-//! The independent review of the partitioned NIP-98 replay guard (r11,
-//! 2026-12-21, `/workspace/estate-audit-2026-12-20/r11-review-2026-12-21.md`)
-//! reproduced attacks in which a party that does NOT share the victim's exact
+//! The first independent review of the partitioned NIP-98 replay guard (an
+//! independent review on 21 December 2026) reproduced attacks in which a party that does NOT share the victim's exact
 //! client address made a victim's live event id replayable. These are those
 //! attacks, kept as permanent tests. Each failed on `06666fd` (the guard then
 //! evicted a live id at its global bound) and passes since the guard refuses
 //! at the global bound instead of evicting (ADR-2006's rule, restored as the
-//! default; ADR-2002 note of 2026-12-21, w28-solid-pod).
+//! default; ADR-2002, note of 2026-12-21 on the independent review).
 //!
 //! The principle they hold the guard to: replay protection must never be worse
 //! than the non-evicting store the guard replaced, for any party that does not
@@ -68,7 +67,7 @@ fn flood(guard: &Nip98ReplayGuard, id: &mut u64, client: Option<IpAddr>, n: usiz
 /// again from another address. Now the bound refuses them and nothing is
 /// evicted.
 #[test]
-fn r11_a1_attacker_inside_the_victims_24_cannot_evict_and_replay_its_id() {
+fn a1_attacker_inside_the_victims_24_cannot_evict_and_replay_its_id() {
     let guard = Nip98ReplayGuard::default();
     let victim = ip("198.51.100.7");
     let victim_ids: Vec<Nip98Verified> = (0..3).map(|i| record(u64::MAX - i, NOW)).collect();
@@ -132,7 +131,7 @@ fn r11_a1_attacker_inside_the_victims_24_cannot_evict_and_replay_its_id() {
 /// honest, and that address is the fullest by every measure. The guard now
 /// refuses at the bound.
 #[test]
-fn r11_a2_many_ipv6_48s_cannot_evict_an_id_behind_a_large_nat() {
+fn a2_many_ipv6_48s_cannot_evict_an_id_behind_a_large_nat() {
     let guard = Nip98ReplayGuard::default();
     let nat = ip("100.64.7.1");
     let honest: Vec<Nip98Verified> = (0..500).map(|i| record(u64::MAX - i, NOW)).collect();
@@ -160,7 +159,7 @@ fn r11_a2_many_ipv6_48s_cannot_evict_an_id_behind_a_large_nat() {
 /// one network with the normal caps: the flood is refused 429 and nothing is
 /// evicted.
 #[test]
-fn r11_a3_one_host_with_no_address_cannot_evict_an_unaddressed_id() {
+fn a3_one_host_with_no_address_cannot_evict_an_unaddressed_id() {
     let guard = Nip98ReplayGuard::default();
     let honest = record(u64::MAX, NOW);
     guard.admit(&honest, None, NOW).unwrap();
@@ -187,7 +186,7 @@ fn r11_a3_one_host_with_no_address_cannot_evict_an_unaddressed_id() {
 /// victim's id, which then replayed. The guard now refuses at the bound, as
 /// the old store did.
 #[test]
-fn r11_a8_a_small_global_bound_cannot_be_used_to_evict_and_replay() {
+fn a8_a_small_global_bound_cannot_be_used_to_evict_and_replay() {
     let mut cfg = Nip98GuardConfig::default();
     cfg.max_entries = 1_000;
     let guard = Nip98ReplayGuard::new(cfg);

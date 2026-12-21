@@ -1,4 +1,4 @@
-//! Review r15 (2026-12-21), finding 5: with `--trust-proxy` on, a forwarding
+//! Second independent review (2026-12-21), finding 5: with `--trust-proxy` on, a forwarding
 //! header whose nearest entry is not an address must fall back to the socket
 //! peer, as `client_ip_with` documents ("never to 'no address' … so a
 //! malformed or client-supplied value cannot dodge a per-address limit"). At
@@ -25,7 +25,7 @@ fn request(headers: &[(&'static str, &'static str)]) -> actix_web::HttpRequest {
 }
 
 #[test]
-fn r15_f5_an_unusable_forwarded_entry_is_the_peer_not_the_exemption() {
+fn an_unusable_forwarded_entry_is_the_peer_not_the_exemption() {
     let peer = PEER.parse().unwrap();
     for headers in [
         [("x-forwarded-for", "garbage")],

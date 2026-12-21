@@ -59,7 +59,7 @@ fn auth(body: &[u8], offset: u64) -> String {
         .as_secs()
         // Dated now (plus a distinct offset), never before the server
         // started: for one window after start the replay guard refuses an
-        // event dated before it (scope `restart`, review r15 finding 7).
+        // event dated before it (scope `restart`, second independent review, finding 7).
         + offset;
     let token = nip98::mint_with_payload(
         "http://localhost:8080/pay/.sell",
