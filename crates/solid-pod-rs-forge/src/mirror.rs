@@ -1344,9 +1344,13 @@ impl GitCli {
         if is_bare_store(&dir).await {
             return Ok(dir);
         }
-        remove_store(&dir).await;
+        let work = self
+            .work_root
+            .as_deref()
+            .ok_or("no candidate store location")?;
+        remove_store(work, &dir).await;
         if let Err(e) = self.init_bare(&dir).await {
-            remove_store(&dir).await;
+            remove_store(work, &dir).await;
             return Err(e);
         }
         Ok(dir)
@@ -1625,7 +1629,15 @@ async fn write_marker(dir: &Path) -> Result<(), String> {
 /// Remove a private store whole (a failed, oversize or half-built
 /// candidate, or a staging store). It is recreated on next use, so this is
 /// cheaper and stronger than `gc --prune=now`, and its size cannot ratchet.
-async fn remove_store(dir: &Path) {
+///
+/// Nothing is removed when a component from `root` down to `dir` is a
+/// symbolic link or leaves `root` (`remove_dir_all` would resolve a link in
+/// the middle of the path and delete what it points at).
+async fn remove_store(root: &Path, dir: &Path) {
+    if let Err(e) = solid_pod_rs::security::contained::check_within(root, dir) {
+        tracing::warn!(dir = %dir.display(), error = %e, "forge: mirror store not removed");
+        return;
+    }
     if let Err(e) = tokio::fs::remove_dir_all(dir).await {
         if e.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!(dir = %dir.display(), error = %e, "forge: mirror store not removed");
@@ -1741,7 +1753,7 @@ async fn sweep_stale_quarantines(served: &Path) {
             .and_then(|t| now.duration_since(t).ok())
             .is_some_and(|age| age > PUBLISH_TIMEOUT);
         if stale {
-            remove_store(&path).await;
+            remove_store(served, &path).await;
         }
     }
 }
@@ -1834,7 +1846,9 @@ impl GitCli {
             .ok_or("no staging store location")?;
         let built = self.build_served(&staging, &served).await;
         if built.is_err() {
-            remove_store(&staging).await;
+            if let Some(work) = self.work_root.as_deref() {
+                remove_store(work, &staging).await;
+            }
         }
         built?;
         self.ensure_candidate(owner, name).await.map(|_| ())
@@ -1878,7 +1892,9 @@ impl GitCli {
         if over || ran.is_err() {
             // A killed, failed or oversize fetch: drop the whole candidate so
             // its size cannot ratchet. It is private and rebuilt on next use.
-            remove_store(&dir).await;
+            if let Some(work) = self.work_root.as_deref() {
+                remove_store(work, &dir).await;
+            }
         }
         if over {
             return Err(GREW_PAST_CAP.into());
@@ -3400,6 +3416,25 @@ impl MirrorHandle {
 
 #[cfg(test)]
 mod tests {
+    /// A private store is never removed through a symbolic link between the
+    /// work root and it; a plain store is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_store_behind_a_symlink_is_not_removed() {
+        let work = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(outside.path().join("owner/x.git/objects")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), work.path().join("candidates")).unwrap();
+        remove_store(work.path(), &work.path().join("candidates/owner/x.git")).await;
+        assert!(
+            outside.path().join("owner/x.git/objects").is_dir(),
+            "removed through the link"
+        );
+        std::fs::create_dir_all(work.path().join("staging/owner/y.git/objects")).unwrap();
+        remove_store(work.path(), &work.path().join("staging/owner/y.git")).await;
+        assert!(!work.path().join("staging/owner/y.git").exists());
+    }
+
     /// Property: every mirror fetch, from an operator-configured clone URL as
     /// much as from a remote one, runs with redirects off, no proxy from the
     /// environment, no credential helper and only its listed transports.

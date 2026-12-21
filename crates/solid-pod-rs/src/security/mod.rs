@@ -49,6 +49,7 @@
 //! only `.acl` and `.meta`.
 
 // `dotfile` and `cors` are pure-logic primitives — always compiled.
+pub mod contained;
 pub mod cors;
 pub mod dotfile;
 

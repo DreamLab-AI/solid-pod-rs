@@ -425,6 +425,11 @@ fn find_account_pods(
         let Some(dir) = kind.dir(root, account) else {
             continue;
         };
+        // Refuse outright when a symbolic link sits anywhere between the root
+        // and the pod (`<root>/pods` itself, say): `remove_dir_all` would
+        // resolve it and delete outside the root. The pod's own place is
+        // judged by `real_dir` below.
+        pod_owners::within(root, dir.parent().unwrap_or(root))?;
         if recorded.contains(&kind) {
             match real_dir(&dir) {
                 Ok(()) => targets.push(DeleteTarget { dir, present: true }),
@@ -499,6 +504,13 @@ pub struct AccountDeleteOutcome {
 /// the tombstone file to release the name on purpose. The pod-owner record is
 /// removed last, so a crash part-way leaves a record a repeat completes.
 ///
+/// Nothing is read, written or removed through a symbolic link below the
+/// storage root: when any component between `--root` and a pod, its
+/// sidecars, its record or its tombstone is a link (`<root>/pods`,
+/// `<root>/.server`, …), the command fails and deletes nothing. A layout that
+/// links these elsewhere must point `--root` at the real tree, or use a bind
+/// mount.
+///
 /// Stop the server first: deleting a pod it is serving races with its open
 /// handles.
 pub async fn run_account_delete<P>(
@@ -531,6 +543,7 @@ where
     }
     // Reserve the name first, so a crash part-way never frees it.
     let tombstone = tombstone_path(&args.root, account);
+    pod_owners::within(&args.root, &tombstone)?;
     if let Some(parent) = tombstone.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -554,6 +567,12 @@ where
     let mut outcome = AccountDeleteOutcome::default();
     for target in &targets {
         if target.present {
+            // Checked again just before the removal (the confirmation prompt
+            // may have waited).
+            pod_owners::within(&args.root, target.dir.parent().unwrap_or(&args.root))?;
+            if let Err(NotAPod::Refused(why)) = real_dir(&target.dir) {
+                anyhow::bail!(why);
+            }
             match tokio::fs::remove_dir_all(&target.dir).await {
                 Ok(()) => outcome.removed.push(target.dir.clone()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -567,6 +586,7 @@ where
     }
     for dir in targets.iter().map(|t| &t.dir).chain(leftovers.iter()) {
         for path in pod_siblings(dir) {
+            pod_owners::within(&args.root, &path)?;
             if is_regular_file(&path) {
                 tokio::fs::remove_file(&path)
                     .await

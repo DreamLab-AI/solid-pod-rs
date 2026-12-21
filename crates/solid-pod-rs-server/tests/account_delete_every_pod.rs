@@ -327,3 +327,64 @@ async fn a_damaged_or_symlinked_record_target_deletes_nothing() {
         );
     }
 }
+
+/// A symlink between the storage root and a pod (here `<root>/pods` itself)
+/// is refused: `account delete` deletes nothing, outside the root or in it.
+#[cfg(unix)]
+#[actix_web::test]
+async fn a_symlinked_pods_directory_is_refused_and_nothing_outside_the_root_is_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    let pk = xonly(OWNER_SK);
+    assert_eq!(admin_provision(&root, &pk).await, 200);
+    // Move the provisioned tree out of the root and leave a link in its place.
+    std::fs::rename(root.join("pods"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("pods")).unwrap();
+    assert!(outside.join(&pk).is_dir());
+    let sibling_acl = outside.join(format!("{pk}.acl"));
+    let had_acl = sibling_acl.is_file();
+
+    let err = run_account_delete(&args(&root, &pk), &mut Yes)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("symbolic link"), "{err}");
+    assert!(
+        outside.join(&pk).is_dir(),
+        "the pod outside the root was deleted through the link"
+    );
+    assert_eq!(
+        sibling_acl.is_file(),
+        had_acl,
+        "a sidecar outside the root was removed"
+    );
+    assert!(!pod_name_is_tombstoned(&root, &pk), "nothing written");
+}
+
+/// A symlinked `.server` (where the owner record and tombstones live) is
+/// refused before anything is read through it or written into it.
+#[cfg(unix)]
+#[actix_web::test]
+async fn a_symlinked_server_directory_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let outside = tmp.path().join("outside-server");
+    std::fs::create_dir_all(&root).unwrap();
+    assert_eq!(create_named(&root, "alice", None).await, 201);
+    std::fs::rename(root.join(".server"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".server")).unwrap();
+
+    let err = run_account_delete(&args(&root, "alice"), &mut Yes)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("symbolic link"), "{err}");
+    assert!(root.join("alice/profile/card.jsonld").is_file());
+    assert!(outside.join("pod-owners/alice").is_dir(), "record kept");
+    assert!(
+        !outside.join("deleted-pods").exists(),
+        "no tombstone written through the link"
+    );
+}

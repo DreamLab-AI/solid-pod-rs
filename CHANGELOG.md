@@ -20,7 +20,8 @@ API changes, which the pre-release line permits but which a caret requirement su
 - `solid-pod-rs`: `WebhookChannelManager::with_client` is removed; `SsrfError` gains `UnsupportedScheme` and
   `WebhookDelivery` gains `Refused`, and neither enum is `#[non_exhaustive]`, so an exhaustive `match` stops compiling.
   `SsrfPolicy::approve`, `approve_url`, `check_resolved`, `ApprovedTarget` and the `ssrf-client` feature
-  (`pinned_client_builder`) are additions; no existing signature changed.
+  (`pinned_client_builder`) are additions, as is `security::contained::check_within`; no existing signature
+  changed.
 - `solid-pod-rs-server` (library): `cli::run_account_delete` returns `AccountDeleteOutcome`; `AppState` gains the
   public field `serve_active_content` (a struct literal must name it).
 - `solid-pod-rs`: additions `oidc::check_webid_profile_declares_issuer`, `webid::extract_oidc_issuers_for_webid`;
@@ -52,6 +53,16 @@ API changes, which the pre-release line permits but which a caret requirement su
   `/_admin/provision/<pk>` now answers 409 for a tombstoned key. A recorded pod whose directory is missing, and a
   delete that stopped part-way (tombstone written), are finished by running the command again instead of failing with
   "no such pod". A damaged record, or a symlink at a recorded pod's place, deletes nothing.
+- **Behaviour change: nothing is deleted through a symbolic link below the storage root
+  (SP-ACCOUNT-DELETE-SYMLINK-PARENT).** `account delete` checked only the last component of a pod's path, so with
+  `<root>/pods` a link to another directory it removed `<that directory>/<pk>` and its sidecars, and with
+  `<root>/.server` a link it read the owner record and wrote the tombstone through it. It now walks every component
+  from `--root` down to each pod, sidecar, record and tombstone, and fails, deleting nothing, if one is a symbolic
+  link, is not a directory where one is needed, or leaves the root (`--root` itself may be a link). A deployment that
+  links `pods/` or `.server/` elsewhere must point `--root` at the real tree or use a bind mount. The same check now
+  guards every other directory-tree removal of the server and forge: the mirror's candidate, staging and stale
+  quarantine stores, the migration's staging and candidate stores, the fork's temporary clone, and the git push
+  quarantine. New: `security::contained::check_within` in `solid-pod-rs`.
 - **Behaviour change: an MRC20 deposit is credited only once its trail is confirmed (SP-MRC20-FOLLOWUPS-PREEXISTING).**
   `POST /pay/.deposit` credited a trail whose head mark was still in the mempool. Such a transaction can be replaced
   by fee (BIP-125) with one that spends the same input and pays elsewhere, and the credit outlived the coin. A deposit

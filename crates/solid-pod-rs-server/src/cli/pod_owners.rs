@@ -75,6 +75,13 @@ pub(crate) fn is_lower_hex64(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// [`solid_pod_rs::security::contained::check_within`] as an `anyhow` error:
+/// refuse `path` when a component from `root` down to it is a symbolic link,
+/// is not a directory where one is needed, or leaves the root.
+pub(crate) fn within(root: &Path, path: &Path) -> anyhow::Result<()> {
+    solid_pod_rs::security::contained::check_within(root, path).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 /// Directory holding `account`'s record.
 fn record_dir(root: &Path, account: &str) -> PathBuf {
     root.join(".server").join("pod-owners").join(account)
@@ -137,6 +144,8 @@ pub async fn record_pod_owner(root: &Path, account: &str, kind: PodKind) -> anyh
 /// kind implies is an error, never "owns nothing".
 pub fn recorded_pods(root: &Path, account: &str) -> anyhow::Result<Vec<PodKind>> {
     let dir = record_dir(root, account);
+    // Never read a record through a symbolic link below the root.
+    within(root, &dir)?;
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -169,6 +178,7 @@ pub fn recorded_pods(root: &Path, account: &str) -> anyhow::Result<Vec<PodKind>>
 /// Remove `account`'s record. The last step of `account delete`.
 pub(crate) async fn remove_record(root: &Path, account: &str) -> anyhow::Result<()> {
     let dir = record_dir(root, account);
+    within(root, &dir)?;
     match tokio::fs::remove_dir_all(&dir).await {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

@@ -1730,6 +1730,12 @@ async fn clear_staging(staging_dir: &Path, name: &str) {
             .strip_prefix(&prefix)
             .is_some_and(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_alphanumeric()));
         if ours {
+            if let Err(err) =
+                solid_pod_rs::security::contained::check_within(staging_dir, &e.path())
+            {
+                tracing::warn!(error = %err, "forge: stale staging store not removed");
+                continue;
+            }
             if let Err(err) = tokio::fs::remove_dir_all(e.path()).await {
                 tracing::warn!(error = %err, "forge: stale staging store not removed");
             }
@@ -1829,7 +1835,7 @@ async fn rebuild(
     let built = match attempt.await {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
-            remove_dir(&staging).await;
+            remove_dir(&p.staging_dir, &staging).await;
             return fail(plugin, p, owner, name, j, &e);
         }
         Err(_) => {
@@ -1841,7 +1847,7 @@ async fn rebuild(
             for pid in left {
                 kill_group(Some(pid)).await;
             }
-            remove_dir(&staging).await;
+            remove_dir(&p.staging_dir, &staging).await;
             return fail(
                 plugin,
                 p,
@@ -1858,12 +1864,12 @@ async fn rebuild(
         || std::fs::symlink_metadata(source.join(crate::PUBLICATION_MARKER))
             .is_ok_and(|m| m.is_file());
     if let Err(e) = seal(&staging, &j.id, marker) {
-        remove_dir(&staging).await;
+        remove_dir(&p.staging_dir, &staging).await;
         return fail(plugin, p, owner, name, j, &e);
     }
     j.state = Stage::Verified;
     if let Err(e) = write_journal(&p.journal, &j) {
-        remove_dir(&staging).await;
+        remove_dir(&p.staging_dir, &staging).await;
         return fail(plugin, p, owner, name, j, &e);
     }
     if let Err(e) = write_report(
@@ -1876,7 +1882,7 @@ async fn rebuild(
         record_bytes,
         kind,
     ) {
-        remove_dir(&staging).await;
+        remove_dir(&p.staging_dir, &staging).await;
         return fail(plugin, p, owner, name, j, &e);
     }
     if !moved {
@@ -1886,7 +1892,7 @@ async fn rebuild(
             .and_then(|()| p.served.parent().map_or(Ok(()), sync_dir));
         if let Err(e) = renamed {
             if is_dir(&p.served) {
-                remove_dir(&staging).await;
+                remove_dir(&p.staging_dir, &staging).await;
                 return fail(
                     plugin,
                     p,
@@ -1958,7 +1964,13 @@ fn seal(staging: &Path, id: &str, marked: bool) -> Result<(), String> {
         .map_err(|e| format!("could not write the publication marker: {e}"))
 }
 
-async fn remove_dir(dir: &Path) {
+/// Remove the staging store `dir`, unless a component from `root` down to it
+/// is a symbolic link or leaves `root`.
+async fn remove_dir(root: &Path, dir: &Path) {
+    if let Err(e) = solid_pod_rs::security::contained::check_within(root, dir) {
+        tracing::warn!(error = %e, "forge: staging store not removed");
+        return;
+    }
     if let Err(e) = tokio::fs::remove_dir_all(dir).await {
         if e.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!(error = %e, "forge: staging store not removed");
@@ -1989,7 +2001,9 @@ fn finish(plugin: &Path, p: &Paths, owner: &str, name: &str) -> Result<(), Strin
             }
         }
     }
-    if let Err(e) = std::fs::remove_dir_all(&p.candidate) {
+    if let Err(e) = solid_pod_rs::security::contained::check_within(plugin, &p.candidate)
+        .and_then(|()| std::fs::remove_dir_all(&p.candidate))
+    {
         if e.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!(owner = %owner, name = %name, error = %e, "forge: candidate not removed after migration");
         }
