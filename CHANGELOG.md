@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- `solid-pod-rs-server` (feature `git`): the git control panel's writes, `POST /pods/{pubkey}/_git/{stage,unstage,
+  commit,branch,discard}`, require a NIP-98 `payload` tag equal to the SHA-256 of the body, as every other write does.
+  Before, a signed request intercepted before delivery could carry another body: other paths to discard, another
+  commit message and author. A delivered request could not be replayed. **Behaviour change:** a panel client that sends
+  no `payload` tag now gets `401`. The security audit's AUD-010 entry, which called this fixed, is corrected.
+- `solid-pod-rs-forge`: a NIP-98 request with an empty body is refused when its event carries the `payload` tag of
+  another body, so the body of a signed request cannot be removed (a merge lost its `expectedBase` check that way). A
+  request signed without a body needs no tag, as before.
+- `solid-pod-rs`: addition `auth::nip98::verify_received_at`, which holds that rule.
 - `solid-pod-rs-idp` (feature `schnorr-sso`): `Nip07SchnorrSso::verify_response` and
   `verify_response_with_username_fallback` refuse a public key that is not lower-case hex, and
   `SchnorrAssertion.pubkey` is always the re-encoded key. Before, a client could sign over any spelling of its own key

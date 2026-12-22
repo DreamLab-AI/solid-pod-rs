@@ -5971,6 +5971,9 @@ async fn git_mark_write(
 /// The pod owner's pubkey when the request's NIP-98 credential names it;
 /// otherwise the answer to send: `401` ("Authentication required"), or `429`
 /// when the credential's replay-guard partition is full.
+///
+/// For reads. A route that takes a body calls [`require_pod_owner_with_body`]:
+/// this one cannot tell whether the body is the one the owner signed.
 #[cfg(feature = "git")]
 // Returns the ready-to-send refusal, the usual actix early-return shape (as
 // `handlers::pay::require_did`); boxing it would only add a deref per caller.
@@ -5982,6 +5985,8 @@ pub(crate) async fn require_pod_owner(
     require_pod_owner_with_body(req, pod_pubkey, None).await
 }
 
+/// [`require_pod_owner`] for a request with a body: the credential must also
+/// carry a `payload` tag equal to the hash of `body` (AUD-010).
 #[cfg(feature = "git")]
 // Returns the ready-to-send refusal, the usual actix early-return shape (as
 // `handlers::pay::require_did`); boxing it would only add a deref per caller.
@@ -6117,7 +6122,7 @@ async fn handle_git_stage(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+    if let Err(refusal) = require_pod_owner_with_body(&req, &pubkey, Some(&body)).await {
         return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
@@ -6145,7 +6150,7 @@ async fn handle_git_unstage(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+    if let Err(refusal) = require_pod_owner_with_body(&req, &pubkey, Some(&body)).await {
         return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
@@ -6173,7 +6178,7 @@ async fn handle_git_commit(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+    if let Err(refusal) = require_pod_owner_with_body(&req, &pubkey, Some(&body)).await {
         return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
@@ -6226,7 +6231,7 @@ async fn handle_git_create_branch(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+    if let Err(refusal) = require_pod_owner_with_body(&req, &pubkey, Some(&body)).await {
         return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
@@ -6252,7 +6257,7 @@ async fn handle_git_discard(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+    if let Err(refusal) = require_pod_owner_with_body(&req, &pubkey, Some(&body)).await {
         return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {

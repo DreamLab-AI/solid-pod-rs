@@ -257,6 +257,83 @@ pub fn verify_at_with_policy(
     )
 }
 
+/// Refuse a `payload` tag that is not the SHA-256 of `body`.
+fn check_payload(tag: &str, body: &[u8]) -> Result<(), PodError> {
+    if tag.eq_ignore_ascii_case(&hex::encode(Sha256::digest(body))) {
+        Ok(())
+    } else {
+        Err(PodError::Nip98("payload hash mismatch".into()))
+    }
+}
+
+/// [`verify_at_with_window`] for a request whose whole body was received but
+/// which may legitimately have none (a `POST` that only names an action).
+///
+/// * A non-empty `body` must match the event's `payload` tag, and the tag must
+///   be there.
+/// * An empty `body` needs no tag, but a tag that is there must be the hash of
+///   the empty body: otherwise the signer sent a body and somebody removed it.
+///
+/// `verify_at_with_window` with `None` ignores the tag, so a caller that maps
+/// an empty body to `None` accepts a request whose body was stripped. Where a
+/// route always has a body, pass it as `Some` to `verify_at_with_window`,
+/// which also refuses an untagged empty one.
+///
+/// # Errors
+///
+/// [`PodError::Nip98`] for a body that does not match, and every error of
+/// [`verify_at_with_window`].
+///
+/// ```
+/// use solid_pod_rs::auth::nip98::{self, MatchPolicy, Nip98Window};
+///
+/// # #[cfg(feature = "nip98-schnorr")] {
+/// let (url, key) = ("https://pod.example/act", "11".repeat(32));
+/// let signed = |body| {
+///     nip98::authorization_header(
+///         &nip98::mint_with_payload(url, "POST", body, &key, 1_000).unwrap(),
+///     )
+/// };
+/// let accepts = |header: &str, body: &[u8]| {
+///     nip98::verify_received_at(
+///         header, url, "POST", body, 1_000, MatchPolicy::Strict, Nip98Window::DEFAULT,
+///     )
+///     .is_ok()
+/// };
+/// let bound = signed(Some(b"intended"));
+/// assert!(accepts(&bound, b"intended"));
+/// assert!(!accepts(&bound, b"altered"));
+/// assert!(!accepts(&bound, b"")); // the body was removed
+/// let untagged = signed(None);
+/// assert!(accepts(&untagged, b""));
+/// assert!(!accepts(&untagged, b"added"));
+/// # }
+/// ```
+pub fn verify_received_at(
+    header: &str,
+    expected_url: &str,
+    expected_method: &str,
+    body: &[u8],
+    now: u64,
+    policy: MatchPolicy,
+    window: Nip98Window,
+) -> Result<Nip98Verified, PodError> {
+    let required = (!body.is_empty()).then_some(body);
+    let verified = verify_at_with_window(
+        header,
+        expected_url,
+        expected_method,
+        required,
+        now,
+        policy,
+        window,
+    )?;
+    if let (None, Some(tag)) = (required, &verified.payload_hash) {
+        check_payload(tag, body)?;
+    }
+    Ok(verified)
+}
+
 /// `verify_at_with_policy` with an explicit [`Nip98Window`]. A server that
 /// shortens its window passes it here and gives the same window to its
 /// replay guard (`auth::replay_guard::Nip98ReplayGuard::window`), so the
@@ -339,10 +416,7 @@ pub fn verify_at_with_window(
             let expected = payload_tag
                 .as_ref()
                 .ok_or_else(|| PodError::Nip98("body provided but no payload tag".into()))?;
-            let actual = hex::encode(Sha256::digest(b));
-            if expected.to_lowercase() != actual.to_lowercase() {
-                return Err(PodError::Nip98("payload hash mismatch".into()));
-            }
+            check_payload(expected, b)?;
             Some(expected.clone())
         }
         _ => payload_tag,

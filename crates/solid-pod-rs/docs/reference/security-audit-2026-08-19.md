@@ -14,6 +14,9 @@ authentication, authorisation, path-confinement, atomicity, payment-recovery,
 resource-bound, dependency, configuration, and CI gaps. Deployment-specific
 threat modelling and external conformance testing remain operator duties.
 
+Correction, 2026-12-22: AUD-010 was not fully remediated on 2026-08-20. See its
+row and the note under the finding.
+
 ## Remediation status — 2026-08-20
 
 | Finding | Status | Implemented control |
@@ -27,7 +30,7 @@ threat modelling and external conformance testing remain operator duties.
 | AUD-007 | fixed | CI uses a real feature matrix, required coverage, workspace-wide policy gates, and commit-pinned actions. |
 | AUD-008 | fixed | DPoP proof identifiers are recorded in the replay cache and duplicate proofs fail closed. |
 | AUD-009 | fixed | MCP resource operations pass through the same WAC checks as HTTP and cannot mutate ACL sidecars without Control. |
-| AUD-010 | fixed | NIP-98 verification binds the raw request body and canonical query-bearing URL. |
+| AUD-010 | partly fixed 2026-08-20; completed after 0.5.0-alpha.29 | NIP-98 verification binds the raw request body and canonical query-bearing URL. Until 2026-12-22 the git control panel's five writes did not bind the body, and the forge accepted a request whose body had been removed (see the finding). |
 | AUD-011 | fixed | Payment debits and intents commit atomically; recovery reconciles confirmed, absent, and indeterminate broadcasts without double-spend. |
 | AUD-012 | fixed | Forge authentication rejects replayed events. |
 | AUD-013 | fixed | Filesystem access uses capability-confined path resolution and rejects escapes through symlinks. |
@@ -207,6 +210,33 @@ core API usage.
 Required fix: authenticate only after the body is available, pass the exact
 raw bytes, reconstruct the canonical external URL including query, and add
 end-to-end tampered-body/query tests for every state-changing transport.
+
+**Correction, 2026-12-22.** The status table called this fixed from 2026-08-20.
+Two gaps remained in every release up to and including 0.5.0-alpha.29:
+
+- The git control panel (feature `git`, off by default):
+  `POST /pods/{pubkey}/_git/{stage,unstage,commit,branch,discard}` verified the
+  signature, URL, method and owner, but not the body. A replaced or untagged
+  body was accepted.
+- The forge (feature `forge`, off by default): a replaced or untagged body was
+  refused, but a request whose body had been removed was accepted although its
+  event carried a `payload` tag.
+
+Replaying a delivered request was not possible, because an event is admitted
+once per process. The gaps needed a signed request that had not yet reached the
+server: someone inside the TLS connection could, within the 60-second window
+and once per request, choose its body. On the panel that means the paths to
+stage, unstage or discard (discarding `.` destroys every unstaged change to
+tracked files), the message and author of a commit (not its content), or the
+name of a branch. On the forge, an action without its options, such as a merge
+without its `expectedBase` check. The route, pod and method were always bound.
+
+Both are closed. `solid-pod-rs-server/tests/write_routes_bind_body.rs` reads
+the write routes from the router and fails when one is added without either a
+tampered-body check or a stated exemption;
+`solid-pod-rs-forge/tests/write_routes_bind_body.rs` does the same for the
+forge's routes. NIP-98 signs no request header, so headers such as `Slug`,
+`Content-Type`, `If-Match` and the `Source` of a `COPY` remain unsigned.
 
 ### AUD-011 — critical — payment state transitions are non-atomic
 

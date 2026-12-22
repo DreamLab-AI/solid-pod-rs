@@ -69,16 +69,11 @@ pub fn resolve_agent_guarded(
     // Scheme 3: NIP-98 (scheme 2, pod session, is injected by the server).
     if authz.starts_with(nip98_prefix()) {
         let url = req.absolute_url();
-        let body = if req.raw_body.is_empty() {
-            None
-        } else {
-            Some(req.raw_body.as_ref())
-        };
-        if let Ok(v) = nip98::verify_at_with_window(
+        if let Ok(v) = nip98::verify_received_at(
             authz,
             &url,
             &req.method.to_uppercase(),
-            body,
+            &req.raw_body,
             now,
             nip98::MatchPolicy::Strict,
             guard.window(),
@@ -137,12 +132,15 @@ pub async fn resolve_agent(
     // Scheme 3: NIP-98 (scheme 2, pod session, is injected by the server).
     if authz.starts_with(nip98_prefix()) {
         let url = req.absolute_url();
-        let body = if req.raw_body.is_empty() {
-            None
-        } else {
-            Some(req.raw_body.as_ref())
-        };
-        if let Ok(v) = nip98::verify_at(authz, &url, &req.method.to_uppercase(), body, now) {
+        if let Ok(v) = nip98::verify_received_at(
+            authz,
+            &url,
+            &req.method.to_uppercase(),
+            &req.raw_body,
+            now,
+            nip98::MatchPolicy::Strict,
+            nip98::Nip98Window::DEFAULT,
+        ) {
             if is_valid_hex_pubkey(&v.pubkey) && replay.check_and_record(&v.event_id).await.is_ok()
             {
                 return ForgeAgent::Nostr {
