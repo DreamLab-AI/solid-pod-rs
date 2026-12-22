@@ -55,8 +55,18 @@ async fn sidecar_form_writes_need_control_on_the_container() {
         // POST with Slug
         let (post, _) = call_slug(st(&s, layout), Some(&b), "/docs/", "sub.acl", &grant).await;
         assert_eq!(post, 403, "{layout:?} POST Slug");
-        // COPY onto it
-        let (copy, _) = call_copy(st(&s, layout), Some(&b), "/docs/a.txt", "/docs.acl").await;
+        // COPY onto it, from a grant B may read, so that only the destination
+        // can refuse
+        s.put(
+            "/grant.ttl",
+            bytes::Bytes::from(grant.clone()),
+            "text/turtle",
+        )
+        .await
+        .unwrap();
+        let (readable, _) = call(st(&s, layout), Some(&b), "GET", "/grant.ttl", "").await;
+        assert_eq!(readable, 200, "{layout:?} the source of the COPY");
+        let (copy, _) = call_copy(st(&s, layout), Some(&b), "/grant.ttl", "/docs.acl").await;
         assert_eq!(copy, 403, "{layout:?} COPY");
         // DELETE of one the owner wrote
         let owner_only = turtle(&format!(

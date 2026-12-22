@@ -31,9 +31,9 @@ Upgrade notes:
   no `payload` tag now gets `401`. The security audit's AUD-010 entry, which called this fixed, is corrected.
 - `solid-pod-rs-server`: a signed `COPY` must name its source in the signed URL, `?source=<percent-encoded path>`.
   Before, the source came from the `Source` header, which NIP-98 does not sign: a request intercepted before delivery
-  could be made to copy any other resource its signer may read to the signed destination. **Behaviour change:** a
-  signed `COPY` with only the header, or whose header names another resource, answers `400`. A client that sends both
-  works with this release and earlier ones. An unsigned `COPY` is as before.
+  could be made to copy any other resource its signer may read to the signed destination. **Breaking for clients that
+  send only the header:** their signed `COPY` now answers `400`, as does one whose header names another resource. A
+  client that sends both works with this release and earlier ones. An unsigned `COPY` is as before.
 - `solid-pod-rs-forge`: a NIP-98 request with an empty body is refused when its event carries the `payload` tag of
   another body, so the body of a signed request cannot be removed (a merge lost its `expectedBase` check that way). A
   request signed without a body needs no tag, as before.
