@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0-alpha.30] — 2026-12-22
+
+Summary: a security release for signed requests. NIP-98 signs the method, URL and body of a request; three places took
+something else on trust. A signed `COPY` now names its source in the signed URL, the git control panel's writes check
+the body, and the forge refuses a request whose body was removed. Each gap needed a signed request that had not yet
+reached the server, and could be used once, within 60 seconds. The `COPY` gap is in every build of the server; the
+other two need the features `git` and `forge`.
+
+Upgrade notes:
+
+- A client that signs a `COPY` must add `?source=<percent-encoded path>` to the URL it signs. It may keep the `Source`
+  header, which earlier servers need.
+- A client of the git control panel must send the `payload` tag.
+- No library API is removed or changed. Every crate of the workspace moves together, so this is `0.5.0-alpha.30` for
+  all eight.
+
 ### Security
 
 - `solid-pod-rs-server` (feature `git`): the git control panel's writes, `POST /pods/{pubkey}/_git/{stage,unstage,
@@ -15,9 +31,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   no `payload` tag now gets `401`. The security audit's AUD-010 entry, which called this fixed, is corrected.
 - `solid-pod-rs-server`: a signed `COPY` must name its source in the signed URL, `?source=<percent-encoded path>`.
   Before, the source came from the `Source` header, which NIP-98 does not sign: a request intercepted before delivery
-  could be made to copy any other resource its signer may read to the signed destination. **Behaviour change:** a
-  signed `COPY` with only the header, or whose header names another resource, answers `400`. A client that sends both
-  works with this release and earlier ones. An unsigned `COPY` is as before.
+  could be made to copy any other resource its signer may read to the signed destination. **Breaking for clients that
+  send only the header:** their signed `COPY` now answers `400`, as does one whose header names another resource. A
+  client that sends both works with this release and earlier ones. An unsigned `COPY` is as before.
 - `solid-pod-rs-forge`: a NIP-98 request with an empty body is refused when its event carries the `payload` tag of
   another body, so the body of a signed request cannot be removed (a merge lost its `expectedBase` check that way). A
   request signed without a body needs no tag, as before.
@@ -31,8 +47,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - `solid-pod-rs-forge`: two forges in one process no longer share the locks of repositories with the same
-  `owner/name`, so a fetch in one cannot make the other answer `503`. The shared locks also failed the `pr_flow` tests under load.
-  The `503` message no longer names the repository.
+  `owner/name`, so a fetch in one cannot make the other answer `503`. The shared locks also failed the `pr_flow` tests
+  under load. The `503` message no longer names the repository.
 
 ### Documentation
 

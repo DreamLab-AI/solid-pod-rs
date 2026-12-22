@@ -30,7 +30,7 @@ row and the note under the finding.
 | AUD-007 | fixed | CI uses a real feature matrix, required coverage, workspace-wide policy gates, and commit-pinned actions. |
 | AUD-008 | fixed | DPoP proof identifiers are recorded in the replay cache and duplicate proofs fail closed. |
 | AUD-009 | fixed | MCP resource operations pass through the same WAC checks as HTTP and cannot mutate ACL sidecars without Control. |
-| AUD-010 | partly fixed 2026-08-20; completed after 0.5.0-alpha.29 | NIP-98 verification binds the raw request body and canonical query-bearing URL. Until 2026-12-22 the git control panel's five writes did not bind the body, and the forge accepted a request whose body had been removed (see the finding). |
+| AUD-010 | partly fixed 2026-08-20; completed in 0.5.0-alpha.30 | NIP-98 verification binds the raw request body and canonical query-bearing URL. Until 2026-12-22 the git control panel's five writes did not bind the body, and the forge accepted a request whose body had been removed (see the finding). |
 | AUD-011 | fixed | Payment debits and intents commit atomically; recovery reconciles confirmed, absent, and indeterminate broadcasts without double-spend. |
 | AUD-012 | fixed | Forge authentication rejects replayed events. |
 | AUD-013 | fixed | Filesystem access uses capability-confined path resolution and rejects escapes through symlinks. |
@@ -250,8 +250,8 @@ from the running application, built with all features and every optional mount
 on, and sends each a signed request with a body under 22 methods. It fails when
 a pattern that answers a method other than GET, HEAD or OPTIONS, or that reads
 the body under any method, has neither a tampered-body check nor an exemption of
-a named kind with a written reason; and when a default service answers. How the
-route was registered does not matter. It also reads the `.route(…)` calls in
+a named kind with a written reason; and when the application's default service
+answers. It also reads the `.route(…)` calls in
 `build_app` and the two `register` functions, for routes mounted only under
 another configuration.
 
@@ -259,10 +259,15 @@ It does not see:
 
 - a route that the test's application does not mount and that is registered in
   any other way;
-- a GET, HEAD or OPTIONS handler that reads its body only after a check the
-  probe does not pass, such as an existing resource or another credential;
-- a second handler behind a header or host guard, or behind a method outside the
-  22, inside a `web::resource` that also answers one of them;
+- a GET, HEAD or OPTIONS handler, or one exempted as taking no body, that reads
+  its body only after a check the probe does not pass, such as an existing
+  resource or another credential;
+- a second handler behind a header or host guard, inside one `web::resource` or
+  in a second registration of a path that already answers;
+- a method outside the 22 on a resource that also answers one of them;
+- a scope that holds only a `default_service`;
+- a handler that imitates the framework's own `405` until some condition holds;
+- a middleware that answers a path itself;
 - input other than the body, such as a header.
 
 `solid-pod-rs-forge/tests/write_routes_bind_body.rs` sends one sample of each

@@ -18,13 +18,21 @@
 //!    drives each [`Policy::Signed`] row: a replaced body, a removed body and
 //!    an event with no `payload` tag are refused; the request as signed is not.
 //!
-//! What they do not see: a route that is both absent from the test's
-//! application and registered other than by `.route(path, …)` in those three
-//! functions; a GET, HEAD or OPTIONS handler that reads its body only after a
-//! check the probe does not pass (an existing resource, another credential, a
-//! query parameter); a second handler behind a header or host guard inside one
-//! `web::resource`; a method outside [`METHODS`] on a resource that also
-//! answers one inside it; and input that is not the body, such as a header.
+//! What they do not see:
+//!
+//! - a route that is both absent from the test's application and registered
+//!   other than by `.route(path, …)` in those three functions;
+//! - a GET, HEAD or OPTIONS handler, or one listed as [`Why::NoBody`], that
+//!   reads its body only after a check the probe does not pass (an existing
+//!   resource, another credential, a query parameter);
+//! - a second handler behind a header or host guard, either inside one
+//!   `web::resource` or in a second registration of a path that already
+//!   answers as many methods as it has registrations;
+//! - a method outside [`METHODS`] on a resource that also answers one inside it;
+//! - a scope that holds only a `default_service`;
+//! - a handler that imitates actix's own `405` until some condition holds;
+//! - a middleware that answers a path itself;
+//! - input that is not the body, such as a header.
 //!
 //! Gated on the features that mount the optional routes; CI runs it in the
 //! server's `--all-features` job.
@@ -69,7 +77,7 @@ use Policy::{Not, Signed};
 /// application by `audit`, except `ReadOnly`, which a reviewer must judge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Why {
-    /// The handler takes no body. Checked: the body is never read.
+    /// The handler takes no body. Checked: no probe's body is read.
     NoBody,
     /// Every caller is refused. Checked: every answer is an error.
     Refused,
