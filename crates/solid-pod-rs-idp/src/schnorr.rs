@@ -94,7 +94,8 @@ pub type Challenge = SchnorrChallenge;
 pub struct SchnorrAssertion {
     /// The account id whose challenge was verified.
     pub user_id: String,
-    /// The Schnorr pubkey (hex) that produced the signature.
+    /// The Schnorr pubkey that produced the signature: 64 lower-case hex
+    /// characters, re-encoded from the parsed key.
     pub pubkey: String,
     /// Unix seconds at which the server accepted the proof.
     pub verified_at: u64,
@@ -128,6 +129,9 @@ pub trait SchnorrSso: Send + Sync + 'static {
     /// Verify a client-supplied Schnorr signature against the most
     /// recently issued challenge for `user_id`. Consumes the
     /// challenge on return (success or failure).
+    ///
+    /// [`Nip07SchnorrSso`] refuses a `pubkey_hex` that is not lower-case hex
+    /// with [`SchnorrError::Parse`].
     async fn verify_response(
         &self,
         user_id: &str,
@@ -199,6 +203,22 @@ impl Nip07SchnorrSso {
         }
     }
 
+    /// Decode a caller's public key, refusing any character that is not
+    /// lower-case hex.
+    ///
+    /// The digest hashes the key as written, so a client could otherwise
+    /// sign over any spelling of its own key and be reported under each as
+    /// a different identity. Same rule as the core crate's NIP-98 verifier.
+    fn decode_pubkey(pubkey_hex: &str) -> Result<Vec<u8>, SchnorrError> {
+        if !pubkey_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(SchnorrError::Parse("pubkey must be lower-case hex".into()));
+        }
+        hex::decode(pubkey_hex).map_err(|e| SchnorrError::Parse(format!("pubkey: {e}")))
+    }
+
     /// Hash the canonical authentication message.
     ///
     /// Returns `SHA-256(token ‖ user_id ‖ pubkey)` — 32 bytes.
@@ -258,8 +278,7 @@ impl Nip07SchnorrSso {
             .map_err(|e| SchnorrError::Parse(format!("signature parse: {e}")))?;
 
         // 2. Try caller-supplied pubkey first.
-        let pub_bytes =
-            hex::decode(pubkey_hex).map_err(|e| SchnorrError::Parse(format!("pubkey: {e}")))?;
+        let pub_bytes = Self::decode_pubkey(pubkey_hex)?;
         if pub_bytes.len() == 32 {
             if let Ok(vk) = VerifyingKey::from_slice(&pub_bytes) {
                 let digest = Self::canonical_digest(&challenge.token, user_id, pubkey_hex);
@@ -270,7 +289,7 @@ impl Nip07SchnorrSso {
                         .unwrap_or(0);
                     return Ok(SchnorrAssertion {
                         user_id: user_id.to_string(),
-                        pubkey: pubkey_hex.to_string(),
+                        pubkey: hex::encode(vk.to_bytes()),
                         verified_at,
                     });
                 }
@@ -314,7 +333,9 @@ impl Nip07SchnorrSso {
 
         // The digest uses the *profile* pubkey, not the caller-supplied one,
         // because the client signed against the key they hold (which should
-        // match the profile's verificationMethod).
+        // match the profile's verificationMethod). It is re-encoded, so a key
+        // stored in upper case has the one spelling clients sign.
+        let profile_pubkey_hex = hex::encode(profile_vk.to_bytes());
         let digest = Self::canonical_digest(&challenge.token, user_id, &profile_pubkey_hex);
         profile_vk
             .verify(&digest, &sig)
@@ -377,8 +398,7 @@ impl SchnorrSso for Nip07SchnorrSso {
         }
 
         // 3. Parse pubkey + signature.
-        let pub_bytes =
-            hex::decode(pubkey_hex).map_err(|e| SchnorrError::Parse(format!("pubkey: {e}")))?;
+        let pub_bytes = Self::decode_pubkey(pubkey_hex)?;
         if pub_bytes.len() != 32 {
             return Err(SchnorrError::Parse(format!(
                 "pubkey must be 32 bytes, got {}",
@@ -413,7 +433,7 @@ impl SchnorrSso for Nip07SchnorrSso {
             .unwrap_or(0);
         Ok(SchnorrAssertion {
             user_id: user_id.to_string(),
-            pubkey: pubkey_hex.to_string(),
+            pubkey: hex::encode(vk.to_bytes()),
             verified_at,
         })
     }
@@ -456,6 +476,76 @@ mod tests {
 
         fn pubkey_hex(sk: &SigningKey) -> String {
             hex::encode(sk.verifying_key().to_bytes())
+        }
+
+        /// One key has one spelling: a signature over an upper-case or
+        /// mixed-case spelling is valid for that spelling, so accepting it
+        /// would hand an integrator several identities for one key.
+        #[tokio::test]
+        async fn a_public_key_that_is_not_lower_case_hex_is_refused() {
+            let sk = make_signing_key();
+            let lower = pubkey_hex(&sk);
+            let upper = lower.to_uppercase();
+            let mixed = format!("{}{}", &lower[..32], &upper[32..]);
+            assert!(upper != lower && mixed != lower && mixed != upper);
+            let store = InMemoryUserStore::new();
+
+            for spelling in [upper, mixed] {
+                let sso = make_sso();
+                let token = sso.issue_challenge("u-8").await.unwrap().token;
+                let digest = Nip07SchnorrSso::canonical_digest(&token, "u-8", &spelling);
+                let sig: k256::schnorr::Signature = sk.sign(&digest);
+                let sig = hex::encode(sig.to_bytes());
+                let direct = sso.verify_response("u-8", &spelling, &sig).await;
+                assert!(matches!(direct, Err(SchnorrError::Parse(_))), "{direct:?}");
+
+                let token = sso.issue_challenge("u-8").await.unwrap().token;
+                let digest = Nip07SchnorrSso::canonical_digest(&token, "u-8", &spelling);
+                let sig: k256::schnorr::Signature = sk.sign(&digest);
+                let sig = hex::encode(sig.to_bytes());
+                let fallback = sso
+                    .verify_response_with_username_fallback("u-8", &spelling, &sig, None, &store)
+                    .await;
+                assert!(
+                    matches!(fallback, Err(SchnorrError::Parse(_))),
+                    "{fallback:?}"
+                );
+            }
+        }
+
+        /// A key stored in upper case still signs in, and is reported in the
+        /// one canonical spelling.
+        #[tokio::test]
+        async fn fallback_reports_a_stored_upper_case_key_in_lower_case() {
+            let sso = make_sso();
+            let sk = make_signing_key();
+            let pk_hex = pubkey_hex(&sk);
+            let store = InMemoryUserStore::new();
+            store
+                .insert_user_with_nostr(
+                    "u-9",
+                    "dan@example.com",
+                    "https://dan.example/profile#me",
+                    None,
+                    "password123",
+                    Some("dan".into()),
+                    Some(pk_hex.to_uppercase()),
+                )
+                .unwrap();
+            let token = sso.issue_challenge("u-9").await.unwrap().token;
+            let digest = Nip07SchnorrSso::canonical_digest(&token, "u-9", &pk_hex);
+            let sig: k256::schnorr::Signature = sk.sign(&digest);
+            let result = sso
+                .verify_response_with_username_fallback(
+                    "u-9",
+                    &"a".repeat(64),
+                    &hex::encode(sig.to_bytes()),
+                    Some("dan"),
+                    &store,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.pubkey, pk_hex);
         }
 
         #[tokio::test]
