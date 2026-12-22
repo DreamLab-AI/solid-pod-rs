@@ -1,11 +1,11 @@
 # Public Rust API reference
 
-Canonical reference for the `solid_pod_rs` crate. Every public type,
-trait, and function exported from `lib.rs` is listed. Private items
-are not documented here.
+Guide to the main public items of the `solid_pod_rs` crate. It was last
+checked item by item at `0.5.0-alpha.7` and is not complete for later
+releases; [docs.rs](https://docs.rs/solid-pod-rs) is generated from the source
+and lists everything.
 
 - Crate root: [`src/lib.rs`](../../src/lib.rs)
-- Crate version: `0.5.0-alpha.7`
 
 ## Modules
 
