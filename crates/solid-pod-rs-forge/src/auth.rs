@@ -384,6 +384,39 @@ mod tests {
         );
     }
 
+    /// AUD-010, for embedders still on the deprecated resolver: the body it is
+    /// given must be the one the event was signed for.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn the_deprecated_store_resolver_binds_the_body() {
+        let replay = solid_pod_rs::auth::replay::Nip98ReplayCache::default();
+        let post = |signed: Option<&[u8]>, sent: &'static [u8]| {
+            let url = "https://pod.example/forge/x";
+            let token = nip98::mint_with_payload(url, "POST", signed, SIGNER, 1_000).unwrap();
+            ForgeRequest {
+                method: "POST".into(),
+                raw_body: Bytes::from_static(sent),
+                ..req_with_auth(Some(&format!("Nostr {token}")))
+            }
+        };
+        for (what, req) in [
+            ("replaced", post(Some(b"signed"), b"another")),
+            ("untagged", post(None, b"signed")),
+            ("removed", post(Some(b"signed"), b"")),
+        ] {
+            assert_eq!(
+                super::resolve_agent(&req, KEY, &replay, 1_000).await,
+                ForgeAgent::Anonymous,
+                "{what}"
+            );
+        }
+        // The refusals spent nothing: the request as signed is accepted.
+        assert!(matches!(
+            super::resolve_agent(&post(Some(b"signed"), b"signed"), KEY, &replay, 1_000).await,
+            ForgeAgent::Nostr { .. }
+        ));
+    }
+
     #[tokio::test]
     async fn nip98_event_is_single_use() {
         const SECRET: &str = "4444444444444444444444444444444444444444444444444444444444444444";

@@ -214,28 +214,61 @@ end-to-end tampered-body/query tests for every state-changing transport.
 **Correction, 2026-12-22.** The status table called this fixed from 2026-08-20.
 Two gaps remained in every release up to and including 0.5.0-alpha.29:
 
-- The git control panel (feature `git`, off by default):
+- The git control panel (feature `git`):
   `POST /pods/{pubkey}/_git/{stage,unstage,commit,branch,discard}` verified the
   signature, URL, method and owner, but not the body. A replaced or untagged
   body was accepted.
-- The forge (feature `forge`, off by default): a replaced or untagged body was
+- The forge (feature `forge`): a replaced or untagged body was
   refused, but a request whose body had been removed was accepted although its
   event carried a `payload` tag.
 
 Replaying a delivered request was not possible, because an event is admitted
 once per process. The gaps needed a signed request that had not yet reached the
-server: someone inside the TLS connection could, within the 60-second window
-and once per request, choose its body. On the panel that means the paths to
+server: someone placed between the client and the server's own socket could,
+within the 60-second window and once per request, choose its body. On the panel that means the paths to
 stage, unstage or discard (discarding `.` destroys every unstaged change to
 tracked files), the message and author of a commit (not its content), or the
 name of a branch. On the forge, an action without its options, such as a merge
 without its `expectedBase` check. The route, pod and method were always bound.
 
-Both are closed. `solid-pod-rs-server/tests/write_routes_bind_body.rs` reads
-the write routes from the router and fails when one is added without either a
-tampered-body check or a stated exemption;
-`solid-pod-rs-forge/tests/write_routes_bind_body.rs` does the same for the
-forge's routes. NIP-98 signs no request header, so headers such as `Slug`,
+That position is narrower than "on the network" but wider than "the client or
+the server". Where TLS ends ahead of the server, everything after that point is
+inside. In the tunnel design that agentbox documents, TLS ends at Cloudflare and
+the connector forwards plain HTTP over a container network that other containers
+share, so the position includes Cloudflare, the connector and possibly another
+container on that network.
+
+Severity: low, for the position needed, not because the features are off. Both
+are off in this crate's default features, and Stratum's pod image builds with
+the defaults, so it has neither surface. Agentbox's build turns on both (`git`
+and `forge-full`).
+
+Both are closed, and two tests guard them.
+
+`solid-pod-rs-server/tests/write_routes_bind_body.rs` takes every route pattern
+from the running application, built with all features and every optional mount
+on, and sends each a signed request with a body under 22 methods. It fails when
+a pattern that answers a method other than GET, HEAD or OPTIONS, or that reads
+the body under any method, has neither a tampered-body check nor an exemption of
+a named kind with a written reason; and when a default service answers. How the
+route was registered does not matter. It also reads the `.route(…)` calls in
+`build_app` and the two `register` functions, for routes mounted only under
+another configuration.
+
+It does not see:
+
+- a route that the test's application does not mount and that is registered in
+  any other way;
+- a GET, HEAD or OPTIONS handler that reads its body only after a check the
+  probe does not pass, such as an existing resource or another credential;
+- a second handler behind a header or host guard, or behind a method outside the
+  22, inside a `web::resource` that also answers one of them;
+- input other than the body, such as a header.
+
+`solid-pod-rs-forge/tests/write_routes_bind_body.rs` sends one sample of each
+variant of the forge's `Route` enum, and fails for a variant without a sample.
+
+NIP-98 signs no request header, so headers such as `Slug`,
 `Content-Type`, `If-Match` and the `Source` of a `COPY` remain unsigned.
 
 ### AUD-011 — critical — payment state transitions are non-atomic

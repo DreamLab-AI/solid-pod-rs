@@ -154,7 +154,8 @@ of a signed request is refused too (`auth::nip98::verify_received_at`).
 What is not bound:
 
 - Request headers. NIP-98 signs none, so `Slug`, `Content-Type`, `If-Match` and
-  the `Source` of a `COPY` rest on TLS.
+  the `Source` of a `COPY` rest on the transport: on TLS as far as it reaches,
+  and on every hop after the point where TLS ends (a proxy, a tunnel connector).
 - The body of git smart-HTTP requests checked by `solid-pod-rs-git`, because
   stock git cannot sign one. The bundled server serves only reads there, and
   refuses every push. Through the forge a push needs a forge push token, which
