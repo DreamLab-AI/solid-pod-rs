@@ -640,7 +640,7 @@ impl ForgeService {
                 "no commits between base and head",
             ));
         }
-        let _g = prgit::pull_locks().lock(&format!("{owner}/{name}")).await;
+        let _g = prgit::pull_locks().lock(self.lock_key(owner, name)).await;
         let mut idx = load_pull_index(self.spine.as_ref(), owner, name).await?;
         if matches!(agent, ForgeAgent::Pod { .. }) && inp.resource_url.is_none() {
             return Ok(ForgeResponse::error(422, "resourceUrl required"));
@@ -714,7 +714,7 @@ impl ForgeService {
         if inp.body.as_deref().map_or(0, str::len) > BODY_CAP {
             return Ok(ForgeResponse::error(422, "body too large"));
         }
-        let _g = prgit::pull_locks().lock(&format!("{owner}/{name}")).await;
+        let _g = prgit::pull_locks().lock(self.lock_key(owner, name)).await;
         let mut idx = load_pull_index(self.spine.as_ref(), owner, name).await?;
         let Some(pr) = idx.pulls.get_mut(&number) else {
             return Ok(ForgeResponse::error(404, "not found"));
@@ -757,7 +757,7 @@ impl ForgeService {
         if matches!(agent, ForgeAgent::Anonymous) {
             return Ok(ForgeResponse::error(401, "authentication required"));
         }
-        let _g = prgit::pull_locks().lock(&format!("{owner}/{name}")).await;
+        let _g = prgit::pull_locks().lock(self.lock_key(owner, name)).await;
         let mut idx = load_pull_index(self.spine.as_ref(), owner, name).await?;
         let Some(pr) = idx.pulls.get_mut(&number) else {
             return Ok(ForgeResponse::error(404, "not found"));

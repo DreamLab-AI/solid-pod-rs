@@ -554,7 +554,7 @@ impl ForgeService {
         let refspec = format!("+refs/heads/{r}:{local}");
         let head_path = head_dir.to_string_lossy().into_owned();
         let _g = prgit::fetch_locks()
-            .lock_within(&format!("{base_owner}/{name}"), FETCH_LOCK_WAIT)
+            .lock_within(self.lock_key(base_owner, name), FETCH_LOCK_WAIT)
             .await?;
         // Lazy heal for repositories that predate the hidden-refs config.
         forks::ensure_forge_refs_hidden(&dir).await;
