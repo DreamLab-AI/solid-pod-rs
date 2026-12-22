@@ -126,8 +126,8 @@ async fn follower_inboxes_excludes_null_inboxes() {
         .unwrap();
     let inboxes = s.follower_inboxes("me").await.unwrap();
     assert_eq!(inboxes.len(), 2);
-    assert!(inboxes.contains(&"https://a/inbox".to_string()));
-    assert!(inboxes.contains(&"https://c/inbox".to_string()));
+    assert!(inboxes.iter().any(|s| s == "https://a/inbox"));
+    assert!(inboxes.iter().any(|s| s == "https://c/inbox"));
 }
 
 #[tokio::test]

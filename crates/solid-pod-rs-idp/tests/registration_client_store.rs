@@ -43,10 +43,12 @@ async fn register_client_preserves_redirect_uris() {
     assert_eq!(doc.redirect_uris.len(), 2);
     assert!(doc
         .redirect_uris
-        .contains(&"https://app.example/cb".to_string()));
+        .iter()
+        .any(|s| s == "https://app.example/cb"));
     assert!(doc
         .redirect_uris
-        .contains(&"https://app.example/cb2".to_string()));
+        .iter()
+        .any(|s| s == "https://app.example/cb2"));
 }
 
 #[tokio::test]
@@ -99,9 +101,9 @@ async fn register_client_defaults_grant_and_response_types() {
         ..Default::default()
     };
     let doc = register_client(&store, req).await.unwrap();
-    assert!(doc.grant_types.contains(&"authorization_code".to_string()));
-    assert!(doc.grant_types.contains(&"refresh_token".to_string()));
-    assert!(doc.response_types.contains(&"code".to_string()));
+    assert!(doc.grant_types.iter().any(|s| s == "authorization_code"));
+    assert!(doc.grant_types.iter().any(|s| s == "refresh_token"));
+    assert!(doc.response_types.iter().any(|s| s == "code"));
 }
 
 #[tokio::test]

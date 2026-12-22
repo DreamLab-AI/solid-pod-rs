@@ -138,7 +138,8 @@ fn discovery_document_advertises_dpop_es256() {
     let doc = build_discovery("https://pod.example");
     assert!(doc
         .dpop_signing_alg_values_supported
-        .contains(&"ES256".to_string()));
+        .iter()
+        .any(|s| s == "ES256"));
 }
 
 #[test]
@@ -146,14 +147,15 @@ fn discovery_document_advertises_pkce_s256() {
     let doc = build_discovery("https://pod.example");
     assert!(doc
         .code_challenge_methods_supported
-        .contains(&"S256".to_string()));
+        .iter()
+        .any(|s| s == "S256"));
 }
 
 #[test]
 fn discovery_document_supports_webid_scope() {
     let doc = build_discovery("https://pod.example");
-    assert!(doc.scopes_supported.contains(&"webid".to_string()));
-    assert!(doc.scopes_supported.contains(&"openid".to_string()));
+    assert!(doc.scopes_supported.iter().any(|s| s == "webid"));
+    assert!(doc.scopes_supported.iter().any(|s| s == "openid"));
 }
 
 #[test]

@@ -61,9 +61,9 @@ async fn run_list_direct_children(s: Arc<dyn Storage>) {
         .unwrap();
     let mut list = s.list("/box").await.unwrap();
     list.sort();
-    assert!(list.contains(&"a".to_string()));
-    assert!(list.contains(&"b".to_string()));
-    assert!(list.contains(&"sub/".to_string()));
+    assert!(list.iter().any(|s| s == "a"));
+    assert!(list.iter().any(|s| s == "b"));
+    assert!(list.iter().any(|s| s == "sub/"));
 }
 
 async fn run_exists(s: Arc<dyn Storage>) {

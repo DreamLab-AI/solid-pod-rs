@@ -141,10 +141,10 @@ async fn sign_then_verify_roundtrip() {
         .iter()
         .map(|(k, _)| k.to_ascii_lowercase())
         .collect();
-    assert!(header_names.contains(&"host".to_string()));
-    assert!(header_names.contains(&"date".to_string()));
-    assert!(header_names.contains(&"digest".to_string()));
-    assert!(header_names.contains(&"signature".to_string()));
+    assert!(header_names.iter().any(|s| s == "host"));
+    assert!(header_names.iter().any(|s| s == "date"));
+    assert!(header_names.iter().any(|s| s == "digest"));
+    assert!(header_names.iter().any(|s| s == "signature"));
 
     // Convert to inbound shape and verify.
     let url = url::Url::parse(&out.url).unwrap();
@@ -260,12 +260,12 @@ fn sign_request_adds_four_headers() {
     sign_request(&mut req, &priv_pem, key_id).unwrap();
 
     let names: Vec<String> = req.headers.iter().map(|(k, _)| k.clone()).collect();
-    assert!(names.contains(&"Host".to_string()));
-    assert!(names.contains(&"Date".to_string()));
-    assert!(names.contains(&"Digest".to_string()));
-    assert!(names.contains(&"Signature".to_string()));
+    assert!(names.iter().any(|s| s == "Host"));
+    assert!(names.iter().any(|s| s == "Date"));
+    assert!(names.iter().any(|s| s == "Digest"));
+    assert!(names.iter().any(|s| s == "Signature"));
     // Content-Type should still be present.
-    assert!(names.contains(&"Content-Type".to_string()));
+    assert!(names.iter().any(|s| s == "Content-Type"));
 }
 
 #[test]
