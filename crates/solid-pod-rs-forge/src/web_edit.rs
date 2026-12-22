@@ -615,7 +615,7 @@ impl ForgeService {
             // take neither). Order: spine lock first; `merge` takes only the
             // second, so the two cannot deadlock.
             let _spine = self.locks.pulls.lock(owner, name).await;
-            let _merge = prgit::pull_locks().lock(&format!("{owner}/{name}")).await;
+            let _merge = prgit::pull_locks().lock(self.lock_key(owner, name)).await;
             self.edit_locked(&dir, &branch, &ed, who).await
         };
         let done = match outcome {

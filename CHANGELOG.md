@@ -8,11 +8,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- `solid-pod-rs-server` (feature `git`): the git control panel's writes, `POST /pods/{pubkey}/_git/{stage,unstage,
+  commit,branch,discard}`, require a NIP-98 `payload` tag equal to the SHA-256 of the body, as every other write does.
+  Before, a signed request intercepted before delivery could carry another body: other paths to discard, another
+  commit message and author. A delivered request could not be replayed. **Behaviour change:** a panel client that sends
+  no `payload` tag now gets `401`. The security audit's AUD-010 entry, which called this fixed, is corrected.
+- `solid-pod-rs-server`: a signed `COPY` must name its source in the signed URL, `?source=<percent-encoded path>`.
+  Before, the source came from the `Source` header, which NIP-98 does not sign: a request intercepted before delivery
+  could be made to copy any other resource its signer may read to the signed destination. **Behaviour change:** a
+  signed `COPY` with only the header, or whose header names another resource, answers `400`. A client that sends both
+  works with this release and earlier ones. An unsigned `COPY` is as before.
+- `solid-pod-rs-forge`: a NIP-98 request with an empty body is refused when its event carries the `payload` tag of
+  another body, so the body of a signed request cannot be removed (a merge lost its `expectedBase` check that way). A
+  request signed without a body needs no tag, as before.
+- `solid-pod-rs`: addition `auth::nip98::verify_received_at`, which holds that rule.
 - `solid-pod-rs-idp` (feature `schnorr-sso`): `Nip07SchnorrSso::verify_response` and
   `verify_response_with_username_fallback` refuse a public key that is not lower-case hex, and
   `SchnorrAssertion.pubkey` is always the re-encoded key. Before, a client could sign over any spelling of its own key
   and be reported under each, so an integrator keying accounts or bans on that field saw several identities for one
   key. Nothing in this workspace calls these methods.
+
+### Fixed
+
+- `solid-pod-rs-forge`: two forges in one process no longer share the locks of repositories with the same
+  `owner/name`, so a fetch in one cannot make the other answer `503`. The shared locks also failed the `pr_flow` tests under load.
+  The `503` message no longer names the repository.
 
 ### Documentation
 

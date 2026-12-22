@@ -69,16 +69,11 @@ pub fn resolve_agent_guarded(
     // Scheme 3: NIP-98 (scheme 2, pod session, is injected by the server).
     if authz.starts_with(nip98_prefix()) {
         let url = req.absolute_url();
-        let body = if req.raw_body.is_empty() {
-            None
-        } else {
-            Some(req.raw_body.as_ref())
-        };
-        if let Ok(v) = nip98::verify_at_with_window(
+        if let Ok(v) = nip98::verify_received_at(
             authz,
             &url,
             &req.method.to_uppercase(),
-            body,
+            &req.raw_body,
             now,
             nip98::MatchPolicy::Strict,
             guard.window(),
@@ -137,12 +132,15 @@ pub async fn resolve_agent(
     // Scheme 3: NIP-98 (scheme 2, pod session, is injected by the server).
     if authz.starts_with(nip98_prefix()) {
         let url = req.absolute_url();
-        let body = if req.raw_body.is_empty() {
-            None
-        } else {
-            Some(req.raw_body.as_ref())
-        };
-        if let Ok(v) = nip98::verify_at(authz, &url, &req.method.to_uppercase(), body, now) {
+        if let Ok(v) = nip98::verify_received_at(
+            authz,
+            &url,
+            &req.method.to_uppercase(),
+            &req.raw_body,
+            now,
+            nip98::MatchPolicy::Strict,
+            nip98::Nip98Window::DEFAULT,
+        ) {
             if is_valid_hex_pubkey(&v.pubkey) && replay.check_and_record(&v.event_id).await.is_ok()
             {
                 return ForgeAgent::Nostr {
@@ -384,6 +382,39 @@ mod tests {
             super::resolve_agent(&req, KEY, &replay, 1_000).await,
             ForgeAgent::Anonymous
         );
+    }
+
+    /// AUD-010, for embedders still on the deprecated resolver: the body it is
+    /// given must be the one the event was signed for.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn the_deprecated_store_resolver_binds_the_body() {
+        let replay = solid_pod_rs::auth::replay::Nip98ReplayCache::default();
+        let post = |signed: Option<&[u8]>, sent: &'static [u8]| {
+            let url = "https://pod.example/forge/x";
+            let token = nip98::mint_with_payload(url, "POST", signed, SIGNER, 1_000).unwrap();
+            ForgeRequest {
+                method: "POST".into(),
+                raw_body: Bytes::from_static(sent),
+                ..req_with_auth(Some(&format!("Nostr {token}")))
+            }
+        };
+        for (what, req) in [
+            ("replaced", post(Some(b"signed"), b"another")),
+            ("untagged", post(None, b"signed")),
+            ("removed", post(Some(b"signed"), b"")),
+        ] {
+            assert_eq!(
+                super::resolve_agent(&req, KEY, &replay, 1_000).await,
+                ForgeAgent::Anonymous,
+                "{what}"
+            );
+        }
+        // The refusals spent nothing: the request as signed is accepted.
+        assert!(matches!(
+            super::resolve_agent(&post(Some(b"signed"), b"signed"), KEY, &replay, 1_000).await,
+            ForgeAgent::Nostr { .. }
+        ));
     }
 
     #[tokio::test]

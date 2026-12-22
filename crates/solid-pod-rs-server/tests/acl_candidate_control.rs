@@ -118,6 +118,11 @@ impl Fixture {
     }
 }
 
+/// The URL of a COPY onto `to`, naming its source where the signature covers it.
+fn from(to: &str, source: &str) -> String {
+    format!("{to}?source={}", source.replace('/', "%2F"))
+}
+
 #[actix_web::test]
 async fn put_refuses_unparseable_with_400_and_misdirected_policies_with_409() {
     let f = Fixture::new().await;
@@ -202,7 +207,7 @@ async fn post_and_copy_refuse_invalid_acl_bodies_before_storage() {
                 )
                 .await
                 .unwrap();
-            f.call(method, POLICY, "", "", &[("source", "/source.json")])
+            f.call(method, &from(POLICY, "/source.json"), "", "", &[])
                 .await
         };
         // SP-PAR-266: a body that is not an ACL is a 400 whichever verb
@@ -306,7 +311,7 @@ async fn copying_resource_does_not_install_a_policy_for_the_wrong_target() {
         .await
         .unwrap();
     assert_eq!(
-        f.call("COPY", RESOURCE, "", "", &[("source", "/source.bin")])
+        f.call("COPY", &from(RESOURCE, "/source.bin"), "", "", &[])
             .await,
         201
     );
@@ -378,7 +383,7 @@ async fn copy_checks_turtle_syntax_even_with_a_recognisable_control_rule() {
         .await
         .unwrap();
     assert_eq!(
-        f.call("COPY", POLICY, "", "", &[("source", "/source.ttl")])
+        f.call("COPY", &from(POLICY, "/source.ttl"), "", "", &[])
             .await,
         400
     );

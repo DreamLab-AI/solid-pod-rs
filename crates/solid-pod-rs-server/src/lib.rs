@@ -4702,6 +4702,41 @@ fn normalise_copy_source(raw: &str, host: &str) -> Option<String> {
     canonical_pod_path(&path)
 }
 
+/// The pod path a COPY reads, or the reason it names none.
+///
+/// The source is the `Source` header, the `source` query parameter, or both if
+/// they name one resource; the parameter's value is what the header would be.
+/// NIP-98 signs the URL but no header, so when `signed`, the parameter is
+/// required: from the header alone, whoever held the request before this server
+/// could name any other resource the signer may read.
+fn copy_source(req: &HttpRequest, signed: bool) -> Result<String, &'static str> {
+    let host = scheme::request_host(req);
+    let read = |raw: &str| normalise_copy_source(raw, &host).ok_or("invalid Source");
+    let mut in_url = url::form_urlencoded::parse(req.query_string().as_bytes())
+        .filter(|(name, _)| name == "source")
+        .map(|(_, value)| value);
+    let named = in_url.next();
+    if in_url.next().is_some() {
+        return Err("more than one source parameter");
+    }
+    let header = match req.headers().get("source") {
+        Some(v) => Some(read(v.to_str().map_err(|_| "invalid Source")?)?),
+        None => None,
+    };
+    let Some(named) = named else {
+        if signed && header.is_some() {
+            return Err("a signed COPY must name its source in the signed URL: \
+                        add ?source= with the percent-encoded Source value");
+        }
+        return header.ok_or("Source header required");
+    };
+    let named = read(&named)?;
+    if header.is_some_and(|h| h != named) {
+        return Err("the Source header and the source parameter differ");
+    }
+    Ok(named)
+}
+
 async fn handle_copy(
     req: HttpRequest,
     state: web::Data<AppState>,
@@ -4718,19 +4753,15 @@ async fn handle_copy(
     )
     .await?;
 
-    let source = req
-        .headers()
-        .get("source")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let source = match source {
-        Some(s) => s,
-        None => return Ok(HttpResponse::BadRequest().body("Source header required")),
-    };
-    let host = scheme::request_host(&req);
-    let source = match normalise_copy_source(&source, &host) {
-        Some(s) => s,
-        None => return Ok(HttpResponse::BadRequest().body("invalid Source")),
+    // Every credential but a `Bearer` (`dev-bearer` builds) is a signature.
+    let signed = auth_pk.is_some()
+        && !req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .is_some_and(|v| v.as_bytes().starts_with(b"Bearer "));
+    let source = match copy_source(&req, signed) {
+        Ok(s) => s,
+        Err(why) => return Ok(HttpResponse::BadRequest().body(why)),
     };
     if !state.dotfiles.is_allowed(Path::new(&source)) {
         return Ok(HttpResponse::Forbidden().body("dotfile path denied by allowlist"));
@@ -5971,6 +6002,9 @@ async fn git_mark_write(
 /// The pod owner's pubkey when the request's NIP-98 credential names it;
 /// otherwise the answer to send: `401` ("Authentication required"), or `429`
 /// when the credential's replay-guard partition is full.
+///
+/// For reads. A route that takes a body calls [`require_pod_owner_with_body`]:
+/// this one cannot tell whether the body is the one the owner signed.
 #[cfg(feature = "git")]
 // Returns the ready-to-send refusal, the usual actix early-return shape (as
 // `handlers::pay::require_did`); boxing it would only add a deref per caller.
@@ -5982,6 +6016,8 @@ pub(crate) async fn require_pod_owner(
     require_pod_owner_with_body(req, pod_pubkey, None).await
 }
 
+/// [`require_pod_owner`] for a request with a body: the credential must also
+/// carry a `payload` tag equal to the hash of `body` (AUD-010).
 #[cfg(feature = "git")]
 // Returns the ready-to-send refusal, the usual actix early-return shape (as
 // `handlers::pay::require_did`); boxing it would only add a deref per caller.
@@ -6117,7 +6153,7 @@ async fn handle_git_stage(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+    if let Err(refusal) = require_pod_owner_with_body(&req, &pubkey, Some(&body)).await {
         return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
@@ -6145,7 +6181,7 @@ async fn handle_git_unstage(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+    if let Err(refusal) = require_pod_owner_with_body(&req, &pubkey, Some(&body)).await {
         return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
@@ -6173,7 +6209,7 @@ async fn handle_git_commit(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+    if let Err(refusal) = require_pod_owner_with_body(&req, &pubkey, Some(&body)).await {
         return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
@@ -6226,7 +6262,7 @@ async fn handle_git_create_branch(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+    if let Err(refusal) = require_pod_owner_with_body(&req, &pubkey, Some(&body)).await {
         return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {
@@ -6252,7 +6288,7 @@ async fn handle_git_discard(
     body: web::Bytes,
 ) -> HttpResponse {
     let pubkey = path.into_inner();
-    if let Err(refusal) = require_pod_owner(&req, &pubkey).await {
+    if let Err(refusal) = require_pod_owner_with_body(&req, &pubkey, Some(&body)).await {
         return refusal;
     }
     let Some(repo) = pod_repo_path(&state, &pubkey) else {

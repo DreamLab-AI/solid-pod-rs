@@ -12,7 +12,7 @@
 //! status 1 rather than as a failure.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -251,7 +251,7 @@ pub(crate) async fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
 /// pruned so the map does not grow with the number of repositories ever seen.
 #[derive(Default)]
 pub(crate) struct KeyedLocks {
-    map: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    map: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl KeyedLocks {
@@ -259,16 +259,16 @@ impl KeyedLocks {
     /// so a slow holder cannot queue unbounded requests behind it.
     pub async fn lock_within(
         &self,
-        key: &str,
+        key: impl AsRef<Path>,
         wait: Duration,
     ) -> Result<OwnedMutexGuard<()>, ForgeError> {
         tokio::time::timeout(wait, self.lock(key))
             .await
-            .map_err(|_| ForgeError::Busy(format!("{key} is busy, retry shortly")))
+            .map_err(|_| ForgeError::Busy("the repository is busy, retry shortly".into()))
     }
 
     /// Take the lock for `key`, waiting for any earlier holder.
-    pub async fn lock(&self, key: &str) -> OwnedMutexGuard<()> {
+    pub async fn lock(&self, key: impl AsRef<Path>) -> OwnedMutexGuard<()> {
         let m = {
             let mut map = self
                 .map
@@ -277,7 +277,7 @@ impl KeyedLocks {
             if map.len() > 1024 {
                 map.retain(|_, v| Arc::strong_count(v) > 1);
             }
-            map.entry(key.to_string())
+            map.entry(key.as_ref().to_path_buf())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
@@ -286,12 +286,14 @@ impl KeyedLocks {
 }
 
 /// Serialises read-modify-write cycles on a repository's pull index and merges.
+/// The map is the process's, so key it with `ForgeService::lock_key`.
 pub(crate) fn pull_locks() -> &'static KeyedLocks {
     static L: OnceLock<KeyedLocks> = OnceLock::new();
     L.get_or_init(KeyedLocks::default)
 }
 
-/// Serialises cross-fork head fetches into one base repository.
+/// Serialises cross-fork head fetches into one base repository. Keyed as
+/// [`pull_locks`] is.
 pub(crate) fn fetch_locks() -> &'static KeyedLocks {
     static L: OnceLock<KeyedLocks> = OnceLock::new();
     L.get_or_init(KeyedLocks::default)

@@ -294,7 +294,7 @@ impl ForgeService {
         self.resolve_repo(owner, name).await?;
         // A merge writes a commit and moves a branch in served (Codex High 1).
         self.refuse_mirror_write(owner, name).await?;
-        let _g = prgit::pull_locks().lock(&format!("{owner}/{name}")).await;
+        let _g = prgit::pull_locks().lock(self.lock_key(owner, name)).await;
         let mut idx = pulls::load_pull_index(self.spine.as_ref(), owner, name).await?;
         let Some(pr) = idx.pulls.get(&number).cloned() else {
             return Ok(ForgeResponse::error(404, "not found"));

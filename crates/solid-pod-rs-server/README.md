@@ -330,6 +330,18 @@ signing `https://` behind TLS or a reverse proxy is not rejected with a
 spurious `401` URL mismatch. The authenticated pubkey resolves to a
 `did:nostr:{pubkey}` WebID that WAC evaluates against the effective ACL.
 
+NIP-98 signs the method, URL and body, but no header. A signed `COPY` therefore
+names its source in the URL, percent-encoded as a query value, and the signed `u`
+tag includes it:
+
+```http
+COPY /public/flyer.txt?source=%2Fnotes%2Fflyer.txt HTTP/1.1
+Authorization: Nostr <event signed for that URL>
+```
+
+The `Source` header may be sent too, if it names the same resource. A signed
+`COPY` with only the header answers `400`. An unsigned `COPY` may use either.
+
 On an unauthenticated write the `WWW-Authenticate` challenge advertises
 `Nostr realm="Solid"` (plus `Bearer realm="Solid"` in `dev-bearer` builds), so
 an agent discovers only the schemes the write path actually accepts. OIDC/DPoP

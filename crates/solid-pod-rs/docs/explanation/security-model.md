@@ -140,15 +140,31 @@ Mitigated. The `method` tag must match.
 ### Token replay with a modified body
 
 Mitigated where the caller supplies the raw body: the verifier then requires a
-`payload` tag equal to its SHA-256. The bundled server supplies it on PUT,
-POST and PATCH of resources, on the payment and account-creation routes and on
-`/mcp` (AUD-010).
+`payload` tag equal to its SHA-256. The bundled server supplies it on every
+route that takes a NIP-98 caller's body: PUT, POST and PATCH of resources, the
+payment, account-creation, provenance, remoteStorage-token and ActivityPub
+outbox routes, `/mcp`, and the git control panel's writes under
+`/pods/{pubkey}/_git/` (AUD-010). Up to 0.5.0-alpha.29 the panel's writes did
+not check it.
 
-One exception remains in the bundled server. The git control panel's writing
-routes under `/_git/` (stage, unstage, commit, branch, discard; feature `git`)
-check the signature, URL, method and owner, but not the body. The replay guard
-still accepts each token once only, so altering a body there means intercepting
-the request before it arrives; TLS is what prevents that.
+In the forge a request may have no body. There the event needs no `payload` tag,
+but one that is present must be the hash of the empty body, so removing the body
+of a signed request is refused too (`auth::nip98::verify_received_at`).
+
+A signed `COPY` names its source in the signed URL, `?source=<percent-encoded
+path>`; a `Source` header that names another resource, or no `source` parameter,
+is refused with `400`. Up to 0.5.0-alpha.29 the unsigned header alone chose it.
+
+What is not bound:
+
+- Request headers. NIP-98 signs none, so `Slug`, `Content-Type` and `If-Match`
+  rest on the transport: on TLS as far as it reaches,
+  and on every hop after the point where TLS ends (a proxy, a tunnel connector).
+- The body of git smart-HTTP requests checked by `solid-pod-rs-git`, because
+  stock git cannot sign one. The bundled server serves only reads there, and
+  refuses every push. Through the forge a push needs a forge push token, which
+  binds no body, or an event that does bind it.
+- `/_admin/provision/{pubkey}`, which is authenticated by a shared secret.
 
 ### Token replay in the future
 

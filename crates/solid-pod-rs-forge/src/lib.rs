@@ -709,6 +709,13 @@ impl ForgeService {
         }
     }
 
+    /// The key of a repository in the process-wide [`prgit::pull_locks`] and
+    /// [`prgit::fetch_locks`]. It holds this forge's own directory, so two
+    /// forges in one process never wait for each other's `owner/name`.
+    pub(crate) fn lock_key(&self, owner: &str, name: &str) -> PathBuf {
+        self.repo_root.join(owner).join(name)
+    }
+
     /// Resolve `<owner>/<repo>` to its bare git-dir, 404ing when the repo
     /// does not exist and 503ing when it is an unmigrated mirror (see
     /// [`Self::unpublished_mirror`]). Validates both segments against
@@ -1598,6 +1605,27 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use tempfile::TempDir;
+
+    /// Two forges in one process may hold the same `owner/name`; a fetch into
+    /// one does not make the other answer `503`.
+    #[tokio::test]
+    async fn forges_do_not_share_repository_locks() {
+        let wait = std::time::Duration::from_millis(50);
+        let (_a, ours) = service();
+        let (_b, theirs) = service();
+        let locks = prgit::fetch_locks();
+        let held = locks.lock(ours.lock_key("casey", "demo")).await;
+        let same = locks.lock_within(ours.lock_key("casey", "demo"), wait);
+        let busy = same.await.unwrap_err();
+        assert_eq!(busy.status_code(), 503);
+        assert!(
+            !busy.to_string().contains("casey"),
+            "names the repository: {busy}"
+        );
+        let other = locks.lock_within(theirs.lock_key("casey", "demo"), wait);
+        assert!(other.await.is_ok(), "waited for another forge's lock");
+        drop(held);
+    }
 
     /// Many threads racing to create the key all end up with the same one,
     /// and the published file is exactly that key (never torn).
