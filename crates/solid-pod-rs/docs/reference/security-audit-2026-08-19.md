@@ -271,6 +271,23 @@ variant of the forge's `Route` enum, and fails for a variant without a sample.
 NIP-98 signs no request header, so headers such as `Slug`,
 `Content-Type`, `If-Match` and the `Source` of a `COPY` remain unsigned.
 
+**Second correction, 2026-12-22: `COPY`.** Up to and including 0.5.0-alpha.29 a
+`COPY` took its source from the unsigned `Source` header alone. Whoever held a
+signed `COPY` before the server did (the position described above) could name any
+other resource the signer may read, and the server wrote its content to the
+signed destination. If others may read the destination, that discloses a private
+resource; in any case the destination gets the wrong content. The route needs no
+feature, so every build has it. Severity: medium, because it reaches resources
+the signer never asked for.
+
+A signed `COPY` must now name its source in the signed URL
+(`?source=<percent-encoded path>`). The header is optional; if sent, it must name
+the same resource. Anything else is refused with `400` and copies nothing
+(`solid-pod-rs-server/tests/copy_source_is_signed.rs`). The server has no `MOVE`,
+and reads no `Destination` header; no other method takes a second resource from
+a header. A `Slug` chooses only the name of a new resource inside the signed
+container, and stays unsigned.
+
 ### AUD-011 — critical — payment state transitions are non-atomic
 
 Ledger, replay set, order book, pool state, and trail updates are independent

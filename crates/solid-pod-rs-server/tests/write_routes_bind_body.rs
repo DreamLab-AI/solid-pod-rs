@@ -102,7 +102,7 @@ const TABLE: &[Row] = &[
     ("PUT", r#""/{tail:.*}""#, "handle_put", Signed("/box/put.txt", "text/plain", "intended")),
     ("PATCH", r#""/{tail:.*}""#, "handle_patch", Signed("/box/patch.ttl", "application/sparql-update", "INSERT DATA { <#a> <#b> <#c> }")),
     ("DELETE", r#""/{tail:.*}""#, "handle_delete", Not(NoBody, NO_BODY)),
-    ("COPY", r#""/{tail:.*}""#, "handle_copy", Not(NoBody, "the handler takes no body; the `Source` header is not signed (NIP-98 signs no header)")),
+    ("COPY", r#""/{tail:.*}""#, "handle_copy", Not(NoBody, "the handler takes no body; a signed COPY names its source in the signed URL (`copy_source_is_signed`)")),
     // Pod creation and provisioning.
     ("POST", r#""/.pods""#, "handle_create_pod", Signed("/.pods", JSON, r#"{"name":"intended"}"#)),
     ("POST", r#""/api/accounts/new""#, "handle_create_account", Signed("/api/accounts/new", JSON, r#"{"username":"intended2"}"#)),

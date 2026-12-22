@@ -57,7 +57,7 @@ async fn sidecar_form_writes_need_control_on_the_container() {
         assert_eq!(post, 403, "{layout:?} POST Slug");
         // COPY onto it
         let (copy, _) = call_copy(st(&s, layout), Some(&b), "/docs/a.txt", "/docs.acl").await;
-        assert!(copy == 403 || copy == 400, "{layout:?} COPY {copy}");
+        assert_eq!(copy, 403, "{layout:?} COPY");
         // DELETE of one the owner wrote
         let owner_only = turtle(&format!(
             "<#o> a acl:Authorization ; acl:agent <{}> ; acl:accessTo </docs/> ; acl:default </docs/> ; acl:mode acl:Read, acl:Write, acl:Control .\n",

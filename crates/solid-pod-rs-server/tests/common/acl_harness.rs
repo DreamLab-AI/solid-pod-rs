@@ -73,7 +73,7 @@ pub async fn call_slug(
     .await
 }
 
-/// COPY `from` onto `to` (the `Destination` header).
+/// COPY `from` onto `to`, the source named in the signed URL.
 pub async fn call_copy(
     state: AppState,
     who: Option<&Agent>,
@@ -84,10 +84,10 @@ pub async fn call_copy(
         state,
         who,
         "COPY",
-        from,
+        &format!("{to}?source={}", from.replace('/', "%2F")),
         "",
         "text/turtle",
-        &[("destination", to)],
+        &[],
     )
     .await
 }
@@ -109,7 +109,8 @@ pub async fn call_full(
     // A unique query string keeps every signed request a distinct NIP-98
     // event, so the single-use replay guard never refuses one.
     let n = CLOCK.fetch_add(1, Ordering::Relaxed);
-    let target = format!("{path}?n={n}");
+    let join = if path.contains('?') { '&' } else { '?' };
+    let target = format!("{path}{join}n={n}");
     let path = target.as_str();
     let mut req = test::TestRequest::default()
         .method(Method::from_bytes(method.as_bytes()).unwrap())

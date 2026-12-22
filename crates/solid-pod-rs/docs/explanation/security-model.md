@@ -151,10 +151,14 @@ In the forge a request may have no body. There the event needs no `payload` tag,
 but one that is present must be the hash of the empty body, so removing the body
 of a signed request is refused too (`auth::nip98::verify_received_at`).
 
+A signed `COPY` names its source in the signed URL, `?source=<percent-encoded
+path>`; a `Source` header that names another resource, or no `source` parameter,
+is refused with `400`. Up to 0.5.0-alpha.29 the unsigned header alone chose it.
+
 What is not bound:
 
-- Request headers. NIP-98 signs none, so `Slug`, `Content-Type`, `If-Match` and
-  the `Source` of a `COPY` rest on the transport: on TLS as far as it reaches,
+- Request headers. NIP-98 signs none, so `Slug`, `Content-Type` and `If-Match`
+  rest on the transport: on TLS as far as it reaches,
   and on every hop after the point where TLS ends (a proxy, a tunnel connector).
 - The body of git smart-HTTP requests checked by `solid-pod-rs-git`, because
   stock git cannot sign one. The bundled server serves only reads there, and
