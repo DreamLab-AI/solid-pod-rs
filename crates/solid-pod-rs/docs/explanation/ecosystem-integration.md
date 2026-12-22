@@ -80,7 +80,7 @@ pod-backed thread storage.
   verification (`auth::nip98::verify_at`), dotfile allowlist, LDP
   parsers (PATCH dialects, content negotiation), interop types.
 - **Dependency:**
-  `solid-pod-rs = { version = "0.5.0-alpha.7", default-features = false, features = ["core"] }`
+  `solid-pod-rs = { version = "0.5.0-alpha.29", default-features = false, features = ["core"] }`
 
 Repository: [DreamLab-AI/nostr-rust-forum](https://github.com/DreamLab-AI/nostr-rust-forum)
 
@@ -170,7 +170,7 @@ and metrics around the solid-pod-rs library.
 
 ```rust
 // Cargo.toml
-// solid-pod-rs = { version = "0.5.0-alpha.7", default-features = false, features = ["core"] }
+// solid-pod-rs = { version = "0.5.0-alpha.29", default-features = false, features = ["core"] }
 
 use solid_pod_rs::auth::nip98::verify_at;
 use solid_pod_rs::wac::evaluate_access;
@@ -202,7 +202,7 @@ on you.
   `solid-pod-rs-server` binary through Nix for the native pod tier.
 - Downstream consumers should pin the audited alpha line explicitly and review
   the security audit before exposing server routes.
-- The current workspace version is **0.5.0-alpha.7** across all 8
+- The current workspace version is **0.5.0-alpha.29** across all 8
   workspace crates.
 
 ## Cross-system identity

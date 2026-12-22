@@ -31,7 +31,7 @@ gate (declared dependency, not self-certified).
 | `.github/workflows/ci.yml` | New required `diagrams` job running the staleness guard; added to the `ci-required` aggregator. |
 
 The renderer used is the canon engine at
-`/home/devuser/workspace/VisionFlow/scripts/diagram-render/` — its vendored
+VisionFlow `scripts/diagram-render/` — its vendored
 Mermaid bundle, `lib/cdp.mjs`, `lib/preprocess.mjs` and LIGHT-theme in-page
 renderer — driven against the `browsercontainer:9223` Chrome sidecar. The
 render invocation is a thin runner that imports that lib and points it at this
@@ -44,7 +44,7 @@ repo's `src/*.mmd` (the canon `render.mjs` reads its own repo's diagram dir).
 ```
 $ date -u '+%Y-%m-%dT%H:%M:%SZ'   # 2026-07-08T12:44:35Z
 $ node <runner importing canon lib> against docs/diagrams/src/*.mmd
-browser: connected ws://172.20.0.3:9223/devtools/browser/…
+browser: connected ws://<browser-host>:9223/devtools/browser/…
   rendered 01-architecture-overview.mmd -> …svg + …png  (text nodes: 176, visible: 176, 1230x1313)
   rendered 02-request-lifecycle.mmd    -> …  (text nodes: 91,  visible: 91,  1732x1311)
   rendered 03-wac-inheritance.mmd      -> …  (text nodes: 274, visible: 274, 1435x1641)

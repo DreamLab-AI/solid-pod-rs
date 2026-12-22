@@ -6,11 +6,92 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0-alpha.29] — 2026-12-21
+
 Summary: a security release for outbound requests. Every fetch the server makes for a caller goes through one SSRF
 check that judges every resolved address, knows NAT64, Teredo and the other special-purpose IPv6 blocks, and pins the
 connection to the addresses it judged. Webhook delivery, which had no check at all, now uses it. Also: `account
 delete` finds pods made by admin provisioning, and an MRC20 deposit is credited only once its trail is confirmed and
-only on a chain the pod configured.
+only on a chain the pod configured. Two defaults change what a client sees and have upgrade notes below: stored
+active content is sandboxed, and NIP-98 replay accounting is partitioned and answers `429` when a share is full.
+
+### Breaking changes, other API changes and wire changes
+
+Every crate of the workspace moves together, so this is `0.5.0-alpha.29` for all eight (`solid-pod-rs`, `-git`,
+`-nostr`, `-idp`, `-didkey`, `-activitypub`, `-forge`, `-server`). It carries breaking API changes, which the
+pre-release line permits but which a caret requirement such as `"0.5.0-alpha.28"` picks up on `cargo update`; pin
+`=0.5.0-alpha.28` to stay on the previous release, and install the previous server with `--locked`.
+
+- `solid-pod-rs`: `WebhookChannelManager::with_client` is removed; `SsrfError` gains `UnsupportedScheme` and
+  `WebhookDelivery` gains `Refused`, and neither enum is `#[non_exhaustive]`, so an exhaustive `match` stops compiling.
+  `SsrfPolicy::approve`, `approve_url`, `check_resolved`, `ApprovedTarget` and the `ssrf-client` feature
+  (`pinned_client_builder`) are additions, as is `security::contained::check_within`; no existing signature
+  changed.
+- `solid-pod-rs-server` (library): `cli::run_account_delete` returns `AccountDeleteOutcome`; `AppState` gains the
+  public fields `serve_active_content` and `active_content_paths` (a struct literal must name them), and
+  `parse_active_content_paths` is an addition.
+- `solid-pod-rs`: additions `oidc::check_webid_profile_declares_issuer`, `webid::extract_oidc_issuers_for_webid`;
+  `oidc::check_profile_declares_issuer` is deprecated.
+- `solid-pod-rs`: additions `auth::replay::Nip98ReplayCache::capacity_refusals` and
+  `auth::replay::FULL_WARNING_INTERVAL`.
+- NIP-98 replay guard (SP-NIP98-REPLAY-FILL). `solid-pod-rs`: new module `auth::replay_guard` (feature
+  `nip98-replay`) with `Nip98ReplayGuard` (`new`, `with_start`, `from_env`, `admit`, `admit_origin`,
+  `admit_session`, `admit_session_origin`, `purge_expired`, `stats`), `Nip98GuardConfig` (`from_env`,
+  `try_from_env`; fields include `max_unaddressed` and `refuse_before_start`), `GuardConfigError`
+  (`AboveCeiling`), `Nip98GuardStats` (`global_refusals`, `restart_refusals`, `window_refusals`), the `DEFAULT_*` (including
+  `DEFAULT_MAX_UNADDRESSED`), `ENV_*` (including `ENV_MAX_UNADDRESSED`, `ENV_REFUSE_BEFORE_START`),
+  `MAX_ENTRIES_CEILING`, `MIN_NETWORKS_AT_BOUND` and `GUARD_WARNING_INTERVAL` constants, `ClientOrigin` (how the
+  client address is known), `PeerPolicy` (named proxy peers, `proxies()`, and the local-peer switch) with `InvalidProxyPeer` (`NotAnAddress`, `TooBroad`) and `MIN_PROXY_PREFIX_V4` / `MIN_PROXY_PREFIX_V6`,
+  `is_local_peer` and `is_shared_address`; the config, stats and `ClientOrigin` are `#[non_exhaustive]`.
+  `auth::nip98` gains `Nip98Window`, `MAX_WINDOW_SECS`, `ENV_MAX_AGE_SECS`, `ENV_MAX_FUTURE_SECS` and
+  `verify_at_with_window`; `auth::replay_store::ReplayError` gains `RateLimited { scope, retry_after }` and
+  `WindowPassed { behind }` (the enum is `#[non_exhaustive]`, so no `match` breaks), with a new `ReplayScope`
+  (`Key`, `Address`, `Network`, `Global`, `Restart`; `#[non_exhaustive]`; also re-exported from `auth::replay`).
+  `Nip98ReplayCache` and the `ReplayStore` seam are unchanged and still exported.
+  `solid-pod-rs-forge`: additions `auth::resolve_agent_guarded`, `ForgeService::with_nip98_guard`,
+  `ForgeService::nip98_guard` and `ForgeService::resolve_agent_from` (both take `impl Into<ClientOrigin>`; an
+  `Option<IpAddr>` still works); `auth::resolve_agent` (store-based) is deprecated; `ForgeService::resolve_agent`
+  keeps its signature but is **deprecated**: it knows no address, so every caller shares one 10,000-id partition
+  (82 future-dated events a second from anyone refuse every such caller, as with the alpha.28 store), and a full
+  partition resolves to anonymous. `solid-pod-rs-git`: depends on `solid-pod-rs` with `nip98-replay`, which also
+  pulls in `lru` and the `tokio-runtime` feature; additions `GitAuthRefusal`, `BasicNostrExtractor::with_replay_guard`,
+  `replay_guard`, `authorise_from` and `authorise_at` (both take `impl Into<ClientOrigin>`); the trait method
+  `GitAuth::authorise` keeps its signature but is **deprecated** (calling it warns; implementing it does not): for
+  `BasicNostrExtractor` it records each event in a process-wide guard as the one shared unaddressed client (10,000
+  ids: a new lockout at 82 a second where alpha.28 had no replay check), a full partition is
+  `AuthError::Verification`, and an embedder that calls it twice for one request is refused the second time.
+  `GitHttpService::handle` still calls it. `solid-pod-rs-server` (library): additions `Nip98Throttled`
+  (`ResponseError`, `429`), `scheme::client_ip`, `scheme::nip98_origin`, `scheme::nip98_origin_with`,
+  `scheme::nip98_origin_for` and `scheme::proxy_suspected`; `AppState` gains the public field `nip98_peers` (a
+  struct literal must name it); binary flags `--nip98-proxy-peers` (`JSS_NIP98_PROXY_PEERS`) and
+  `--nip98-local-clients` (`JSS_NIP98_LOCAL_CLIENTS`).
+- `solid-pod-rs-idp`: additions `MAX_REGISTERED_CLIENTS`, `UNUSED_REGISTRATION_TTL`, `REGISTRATION_IDLE_TTL` and
+  `ClientStore::registered_len`; a dynamically registered client now lapses (a behaviour change for an embedder that
+  registers a client and completes no login with it within an hour, or none for 30 days: only redeeming a code
+  issued to it counts as use).
+- `solid-pod-rs-nostr`: `Relay::store()` is no longer public. `solid-pod-rs-idp`: `DiscoveryDocument` loses
+  `introspection_endpoint`, `revocation_endpoint` and `end_session_endpoint`; additions `ClientStore::with_ssrf_policy`,
+  `CLIENT_FAILURE_CACHE_TTL`, `MAX_CLIENT_DOCUMENT_BYTES` and `MAX_CLIENT_CACHE_ENTRIES`, and `RegError` derives
+  `Clone`. `solid-pod-rs-git`: `GitError` gains `public_message`; additions `hardened_git_transport`,
+  `hardened_git_transport_async`, `hardened::NETWORK_CONFIG`, `NETWORK_ENV` and `NETWORK_ENV_REMOVED`, and
+  `hardened_git()` now allows no transport (a behaviour change for a library caller that cloned or fetched with it).
+  `solid-pod-rs-activitypub`: `store::registrable_domain` and `Store::follower_count_for_domain` are additions.
+- Wire: stored documents over LDP are sandboxed by default (`--serve-active-content`, or `--active-content-path` per
+  prefix, opts out); git error bodies are generic; IdP discovery lists fewer endpoints and grants; a lock timeout on a
+  paid resource is 503; `/.well-known/solid` no longer carries `solid_oidc_issuer`; `/_admin/provision` answers 409
+  for a deleted key; `/pay/.deposit` answers 409 for an unconfirmed trail and 400 for an unconfigured chain; an IdP
+  Client Identifier Document over 256 KiB is refused and a failed one is not fetched again for 30 s; an
+  operator-configured mirror clone URL that redirects no longer works.
+- Operators: `account delete` refuses (deleting nothing) when `pods/` or `.server/` under `--root` is a symbolic link.
+- Wire, NIP-98: a verified credential over its key's, address's or network's share, or arriving while the guard
+  holds its global bound, or dated before the server started within its first minute (scope `restart`), is `429`
+  with `Retry-After` (see the upgrade note); after a backward clock step an event whose window ends where the
+  guard has forgotten ids is unauthenticated (at most about 120 s after a correction); git `*` credentials are now replay-checked. Operators: the server refuses to
+  start (exit 2) when `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` is above 1,048,576 or `--nip98-proxy-peers` has an entry
+  that is not an address or prefix, or is a prefix shorter than /16 (IPv4) or /32 (IPv6). Forge: an announcement to a relay that the SSRF
+  check approved by address is sent over a connection pinned to that address.
+
+### Upgrade notes
 
 > **Upgrade note: stored active content is sandboxed by default (SP-LDP-HTML-SANDBOX).** Every `GET`/`HEAD` of a
 > stored resource whose type is not exactly one of `text/plain`, `text/turtle`, `application/ld+json`,
@@ -150,80 +231,6 @@ only on a chain the pod configured.
 > `warn`, at most once a minute per kind, with keys cut to 8 hex digits and addresses to their /24 or /48:
 > "partition full" (with the scope and `Retry-After`) and "window has passed" (after a clock step); counters in
 > `Nip98ReplayGuard::stats` (`global_refusals`, `restart_refusals`, `window_refusals`; `evictions` is always 0). The network prefix lengths (/24, /48) are fixed in this release.
-
-Release preparation (not released): every crate of the workspace moves together, so this is `0.5.0-alpha.29` for all
-eight (`solid-pod-rs`, `-git`, `-nostr`, `-idp`, `-didkey`, `-activitypub`, `-forge`, `-server`). It carries breaking
-API changes, which the pre-release line permits but which a caret requirement such as `"0.5.0-alpha.28"` picks up on
-`cargo update`:
-
-- `solid-pod-rs`: `WebhookChannelManager::with_client` is removed; `SsrfError` gains `UnsupportedScheme` and
-  `WebhookDelivery` gains `Refused`, and neither enum is `#[non_exhaustive]`, so an exhaustive `match` stops compiling.
-  `SsrfPolicy::approve`, `approve_url`, `check_resolved`, `ApprovedTarget` and the `ssrf-client` feature
-  (`pinned_client_builder`) are additions, as is `security::contained::check_within`; no existing signature
-  changed.
-- `solid-pod-rs-server` (library): `cli::run_account_delete` returns `AccountDeleteOutcome`; `AppState` gains the
-  public fields `serve_active_content` and `active_content_paths` (a struct literal must name them), and
-  `parse_active_content_paths` is an addition.
-- `solid-pod-rs`: additions `oidc::check_webid_profile_declares_issuer`, `webid::extract_oidc_issuers_for_webid`;
-  `oidc::check_profile_declares_issuer` is deprecated.
-- `solid-pod-rs`: additions `auth::replay::Nip98ReplayCache::capacity_refusals` and
-  `auth::replay::FULL_WARNING_INTERVAL`.
-- NIP-98 replay guard (SP-NIP98-REPLAY-FILL). `solid-pod-rs`: new module `auth::replay_guard` (feature
-  `nip98-replay`) with `Nip98ReplayGuard` (`new`, `with_start`, `from_env`, `admit`, `admit_origin`,
-  `admit_session`, `admit_session_origin`, `purge_expired`, `stats`), `Nip98GuardConfig` (`from_env`,
-  `try_from_env`; fields include `max_unaddressed` and `refuse_before_start`), `GuardConfigError`
-  (`AboveCeiling`), `Nip98GuardStats` (`global_refusals`, `restart_refusals`, `window_refusals`), the `DEFAULT_*` (including
-  `DEFAULT_MAX_UNADDRESSED`), `ENV_*` (including `ENV_MAX_UNADDRESSED`, `ENV_REFUSE_BEFORE_START`),
-  `MAX_ENTRIES_CEILING`, `MIN_NETWORKS_AT_BOUND` and `GUARD_WARNING_INTERVAL` constants, `ClientOrigin` (how the
-  client address is known), `PeerPolicy` (named proxy peers, `proxies()`, and the local-peer switch) with `InvalidProxyPeer` (`NotAnAddress`, `TooBroad`) and `MIN_PROXY_PREFIX_V4` / `MIN_PROXY_PREFIX_V6`,
-  `is_local_peer` and `is_shared_address`; the config, stats and `ClientOrigin` are `#[non_exhaustive]`.
-  `auth::nip98` gains `Nip98Window`, `MAX_WINDOW_SECS`, `ENV_MAX_AGE_SECS`, `ENV_MAX_FUTURE_SECS` and
-  `verify_at_with_window`; `auth::replay_store::ReplayError` gains `RateLimited { scope, retry_after }` and
-  `WindowPassed { behind }` (the enum is `#[non_exhaustive]`, so no `match` breaks), with a new `ReplayScope`
-  (`Key`, `Address`, `Network`, `Global`, `Restart`; `#[non_exhaustive]`; also re-exported from `auth::replay`).
-  `Nip98ReplayCache` and the `ReplayStore` seam are unchanged and still exported.
-  `solid-pod-rs-forge`: additions `auth::resolve_agent_guarded`, `ForgeService::with_nip98_guard`,
-  `ForgeService::nip98_guard` and `ForgeService::resolve_agent_from` (both take `impl Into<ClientOrigin>`; an
-  `Option<IpAddr>` still works); `auth::resolve_agent` (store-based) is deprecated; `ForgeService::resolve_agent`
-  keeps its signature but is **deprecated**: it knows no address, so every caller shares one 10,000-id partition
-  (82 future-dated events a second from anyone refuse every such caller, as with the alpha.28 store), and a full
-  partition resolves to anonymous. `solid-pod-rs-git`: depends on `solid-pod-rs` with `nip98-replay`, which also
-  pulls in `lru` and the `tokio-runtime` feature; additions `GitAuthRefusal`, `BasicNostrExtractor::with_replay_guard`,
-  `replay_guard`, `authorise_from` and `authorise_at` (both take `impl Into<ClientOrigin>`); the trait method
-  `GitAuth::authorise` keeps its signature but is **deprecated** (calling it warns; implementing it does not): for
-  `BasicNostrExtractor` it records each event in a process-wide guard as the one shared unaddressed client (10,000
-  ids: a new lockout at 82 a second where alpha.28 had no replay check), a full partition is
-  `AuthError::Verification`, and an embedder that calls it twice for one request is refused the second time.
-  `GitHttpService::handle` still calls it. `solid-pod-rs-server` (library): additions `Nip98Throttled`
-  (`ResponseError`, `429`), `scheme::client_ip`, `scheme::nip98_origin`, `scheme::nip98_origin_with`,
-  `scheme::nip98_origin_for` and `scheme::proxy_suspected`; `AppState` gains the public field `nip98_peers` (a
-  struct literal must name it); binary flags `--nip98-proxy-peers` (`JSS_NIP98_PROXY_PEERS`) and
-  `--nip98-local-clients` (`JSS_NIP98_LOCAL_CLIENTS`).
-- `solid-pod-rs-idp`: additions `MAX_REGISTERED_CLIENTS`, `UNUSED_REGISTRATION_TTL`, `REGISTRATION_IDLE_TTL` and
-  `ClientStore::registered_len`; a dynamically registered client now lapses (a behaviour change for an embedder that
-  registers a client and completes no login with it within an hour, or none for 30 days: only redeeming a code
-  issued to it counts as use).
-- `solid-pod-rs-nostr`: `Relay::store()` is no longer public. `solid-pod-rs-idp`: `DiscoveryDocument` loses
-  `introspection_endpoint`, `revocation_endpoint` and `end_session_endpoint`; additions `ClientStore::with_ssrf_policy`,
-  `CLIENT_FAILURE_CACHE_TTL`, `MAX_CLIENT_DOCUMENT_BYTES` and `MAX_CLIENT_CACHE_ENTRIES`, and `RegError` derives
-  `Clone`. `solid-pod-rs-git`: `GitError` gains `public_message`; additions `hardened_git_transport`,
-  `hardened_git_transport_async`, `hardened::NETWORK_CONFIG`, `NETWORK_ENV` and `NETWORK_ENV_REMOVED`, and
-  `hardened_git()` now allows no transport (a behaviour change for a library caller that cloned or fetched with it).
-  `solid-pod-rs-activitypub`: `store::registrable_domain` and `Store::follower_count_for_domain` are additions.
-- Wire: stored documents over LDP are sandboxed by default (`--serve-active-content`, or `--active-content-path` per
-  prefix, opts out); git error bodies are generic; IdP discovery lists fewer endpoints and grants; a lock timeout on a
-  paid resource is 503; `/.well-known/solid` no longer carries `solid_oidc_issuer`; `/_admin/provision` answers 409
-  for a deleted key; `/pay/.deposit` answers 409 for an unconfirmed trail and 400 for an unconfigured chain; an IdP
-  Client Identifier Document over 256 KiB is refused and a failed one is not fetched again for 30 s; an
-  operator-configured mirror clone URL that redirects no longer works.
-- Operators: `account delete` refuses (deleting nothing) when `pods/` or `.server/` under `--root` is a symbolic link.
-- Wire, NIP-98: a verified credential over its key's, address's or network's share, or arriving while the guard
-  holds its global bound, or dated before the server started within its first minute (scope `restart`), is `429`
-  with `Retry-After` (see the upgrade note); after a backward clock step an event whose window ends where the
-  guard has forgotten ids is unauthenticated (at most about 120 s after a correction); git `*` credentials are now replay-checked. Operators: the server refuses to
-  start (exit 2) when `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` is above 1,048,576 or `--nip98-proxy-peers` has an entry
-  that is not an address or prefix, or is a prefix shorter than /16 (IPv4) or /32 (IPv6). Forge: an announcement to a relay that the SSRF
-  check approved by address is sent over a connection pinned to that address.
 
 ### Fixed
 

@@ -4,7 +4,7 @@
 > [`agent-integration-guide.md`](./agent-integration-guide.md). Given a
 > JavaScriptSolidServer (JSS) source file, find the solid-pod-rs
 > equivalent, its parity status, and the checklist row that tracks it.
-> Verified against JSS clone at `/home/devuser/workspace/solid-pod-rs/JavaScriptSolidServer/`
+> Verified against a JSS clone at `JavaScriptSolidServer/` in the repository root
 > (62 `.js` files under `src/`, 18,778 lines of JSS source under that tree) and
 > the Rust source tree at `crates/solid-pod-rs/src/`.
 
@@ -301,11 +301,11 @@ For an agent updating this doc (or a reviewer auditing a breadcrumb),
 run the following checks:
 
 1. **Every JSS path resolves.** For each row's JSS file, run
-   `test -f /home/devuser/workspace/solid-pod-rs/JavaScriptSolidServer/<path>`;
+   `test -f JavaScriptSolidServer/<path>`;
    expect exit 0. Paths that don't resolve are bugs — flag with
    `⚠️ unverified` until fixed, never silently retain.
 2. **Every Rust path resolves.** Same for
-   `test -f /home/devuser/workspace/solid-pod-rs/crates/solid-pod-rs/<path>`
+   `test -f crates/solid-pod-rs/<path>`
    (or the sibling crate's path for ⏳ entries — there the stub
    `lib.rs` is the target).
 3. **Every parity row exists.** Each row number in the "Parity row"

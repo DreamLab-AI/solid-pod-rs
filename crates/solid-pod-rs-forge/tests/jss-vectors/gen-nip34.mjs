@@ -9,18 +9,20 @@
 // randomness, so they are verified, not compared).
 //
 // Run from the plugins checkout so node_modules resolve:
-//   cd /home/devuser/workspace/.tmp/jss221/plugins
+//   cd <plugins checkout>
 //   TOKEN_SECRET=testsecret-testsecret-testsecret-123456 node <this file>
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { startJss } from '/home/devuser/workspace/.tmp/jss221/plugins/helpers.js';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const plugins = process.cwd();
+const { startJss } = await import(pathToFileURL(path.join(plugins, 'helpers.js')).href);
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const spec = JSON.parse(fs.readFileSync(path.join(here, 'nip34-spec.json'), 'utf8'));
-const modulePath = '/home/devuser/workspace/.tmp/jss221/plugins/forge/plugin.js';
+const modulePath = path.join(plugins, 'forge/plugin.js');
 
 const gitHome = fs.mkdtempSync(path.join(os.tmpdir(), 'nip34-home-'));
 const GIT_BASE = {

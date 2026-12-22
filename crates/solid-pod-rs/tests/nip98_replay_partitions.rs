@@ -1,11 +1,8 @@
 //! SP-NIP98-REPLAY-FILL, decided: the partitioned replay guard.
 //!
 //! These tests replace `nip98_replay_owner_decision_pinned.rs`, which pinned
-//! the lockout pending a decision. The design was chosen on 2026-12-21 by the
-//! coordinating agent of the estate audit, applying the owner's general
-//! instruction of that day ("keep pushing on, follow your own
-//! recommendations"); see ADR-2002, the decision note of 2026-12-21 and the
-//! note on the independent review that followed it (the global bound now
+//! the lockout pending a decision. See ADR-2002, the
+//! decision note of 2026-12-21 and the notes after it (the global bound
 //! refuses and never evicts).
 //!
 //! Each test drives the sequence the server, the forge and the git bridge

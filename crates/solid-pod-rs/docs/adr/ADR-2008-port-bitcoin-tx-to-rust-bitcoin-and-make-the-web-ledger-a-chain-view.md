@@ -88,8 +88,8 @@ instrument and that the chain is the ledger of record (PRD-024 D0, D3, D4).
    fixed") is a precondition of P2, not a follow-up. The chain must not ride on a store this
    crate's maintainers say not to carry value through.
 8. **Both consumers move together.** The host repo (currently pinned `0.4.0-alpha.15`,
-   `/home/devuser/workspace/project/Cargo.toml:218`) and the forum (`=0.5.0-alpha.7`,
-   `/home/devuser/workspace/nostr-rust-forum/Cargo.toml:155`) adopt one post-port version in
+   `VisionClaw/Cargo.toml:218`) and the forum (`=0.5.0-alpha.7`,
+   `nostr-rust-forum/Cargo.toml:155`) adopt one post-port version in
    lockstep; closing that skew is a P1 exit criterion (agentbox ADR-2099 D4).
 
 ## Consequences

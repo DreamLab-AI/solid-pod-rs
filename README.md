@@ -101,7 +101,7 @@ For an authorised caller, the resource workflow is **PUT a Turtle document → G
 The default server feature set excludes native git and forge. To build the full forge service explicitly:
 
 ```bash
-cargo install solid-pod-rs-server --version 0.5.0-alpha.18 --features forge-full
+cargo install solid-pod-rs-server --version 0.5.0-alpha.29 --features forge-full
 ```
 
 Relay publication, mirror follow lists, anchoring and private/open-edit behaviour still require their own configuration. Consult [the release changes](CHANGELOG.md) before enabling them.
@@ -110,7 +110,7 @@ Relay publication, mirror follow lists, anchoring and private/open-edit behaviou
 
 ```toml
 [dependencies]
-solid-pod-rs = { version = "0.5.0-alpha.18", features = ["fs-backend", "oidc"] }
+solid-pod-rs = { version = "0.5.0-alpha.29", features = ["fs-backend", "oidc"] }
 ```
 
 ```rust,no_run
@@ -164,7 +164,7 @@ Full documentation follows the [Diátaxis](https://diataxis.fr/) framework and l
 
 ## Working status
 
-**Reviewed 21 October 2026 against `55bfec1`; workspace version `0.5.0-alpha.17`.** This is pre-1.0 software. The [changelog](CHANGELOG.md) records release-specific behaviour and remediation; the [parity checklist](crates/solid-pod-rs/PARITY-CHECKLIST.md) defines comparison scope.
+**Reviewed 21 October 2026 against `55bfec1`; workspace version `0.5.0-alpha.17`.** The current release is `0.5.0-alpha.29` (21 December 2026); the table below has not been re-reviewed for it. This is pre-1.0 software. The [changelog](CHANGELOG.md) records release-specific behaviour and remediation; the [parity checklist](crates/solid-pod-rs/PARITY-CHECKLIST.md) defines comparison scope.
 
 | Area | Current source position | Boundary |
 |---|---|---|

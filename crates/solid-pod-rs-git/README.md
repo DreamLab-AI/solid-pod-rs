@@ -1,6 +1,6 @@
 # solid-pod-rs-git
 
-**Workspace version: 0.5.0-alpha.18.** See the workspace changelog for unreleased
+**Workspace version: 0.5.0-alpha.29.** See the workspace changelog for unreleased
 repairs and the estate review for validation and remaining export boundaries.
 
 ## Target scope
