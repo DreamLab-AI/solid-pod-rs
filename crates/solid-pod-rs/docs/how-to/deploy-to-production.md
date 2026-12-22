@@ -11,11 +11,10 @@ proxy with monitoring, backup, and sensible defaults.
 - Pod process: your binary built around `solid-pod-rs` + an HTTP
   framework (actix-web, axum). Run as a non-root user.
 - Storage: the bundled server currently offers filesystem or ephemeral memory
-  storage only. The filesystem backend has known symlink-boundary and
-  non-atomic-write findings (AUD-013/AUD-014), so isolate its data directory
-  from untrusted git content and do not use it for value-bearing production
-  state until those findings are fixed. Implement a transactional custom
-  `Storage` backend for multi-instance deployments; no S3 backend ships yet.
+  storage only. The filesystem backend uses capability-confined paths and
+  atomic replacement writes (AUD-013 and AUD-014, fixed), and is for a single
+  instance. Implement a transactional custom `Storage` backend for
+  multi-instance deployments; no S3 backend ships yet.
 - Auth: NIP-98 only, or NIP-98 + Solid-OIDC (feature `oidc`).
 
 ## systemd unit
@@ -64,6 +63,9 @@ server {
     proxy_http_version 1.1;
     proxy_set_header Upgrade     $http_upgrade;
     proxy_set_header Connection  "upgrade";
+    proxy_set_header Host        $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
     proxy_read_timeout 86400s;
   }
 
@@ -75,6 +77,24 @@ server {
   }
 }
 ```
+
+### Telling `solid-pod-rs-server` about the proxy
+
+If the upstream is the bundled server, start it with:
+
+- `--public-base-url https://pod.example.com` (`JSS_PUBLIC_BASE_URL`), which
+  fixes the origin NIP-98 URLs are checked against, whatever `Host` or
+  `X-Forwarded-Host` a client sends; and
+- `--trust-proxy` (`JSS_TRUST_PROXY`), so clients are counted by the address
+  the proxy wrote, the last `X-Forwarded-For` entry. Use it only when every
+  request arrives through the proxy.
+
+Without `--trust-proxy` every client shares the proxy's address: one WebRTC
+connection budget, and in the NIP-98 replay guard either no per-address limit
+(a loopback or private proxy, as above) or one shared limit that answers `429`
+early (a proxy on any other address). If the proxy cannot write
+`X-Forwarded-For`, name it with `--nip98-proxy-peers`
+(`JSS_NIP98_PROXY_PEERS`) instead.
 
 ### Host header correctness
 

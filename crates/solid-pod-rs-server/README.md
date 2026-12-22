@@ -424,9 +424,7 @@ curl -X POST https://pods.example.com/_admin/provision/<hex-pubkey> \
 # → { "podUrl": "https://pods.example.com/<hex-pubkey>/", "ok": true }
 ```
 
-This endpoint is the CF Workers ↔ agentbox handshake: `auth-worker` calls it
-during WebAuthn registration to atomically provision a Solid pod alongside the
-Nostr identity. The PSK (`SOLID_ADMIN_KEY` / `--admin-key`) must be set for the
+This operator endpoint provisions a pod for a Nostr public key. The PSK (`SOLID_ADMIN_KEY` / `--admin-key`) must be set for the
 endpoint to be active; it returns `403` unconditionally when unset.
 
 Generate a key with:
@@ -450,7 +448,7 @@ SOLID_ALLOWED_ORIGINS=https://dreamlab-ai.com,https://pods.dreamlab-ai.com
 ```
 
 OPTIONS preflights for `/_git/{pubkey}/**` are handled automatically
-(feature `git` required, which is on by default in this binary).
+(feature `git` required, which is off by default).
 
 ### Deployment
 
@@ -474,15 +472,8 @@ OPTIONS preflights for `/_git/{pubkey}/**` are handled automatically
 > only where every writer under the path is trusted. `/remotestorage/` is never
 > opted out.
 
-For the full agentbox mesh deployment (solid-pod-rs-server alongside
-`auth-worker`, R2, and the forum client) see:
-
-```text
-docker-compose.solid-pods.yml   # in the dreamlab-ai-website agentbox repo
-```
-
-That compose file wires `SOLID_ADMIN_KEY`, `SOLID_ALLOWED_ORIGINS`,
-`JSS_STORAGE_ROOT`, and the CF Worker `PROVISION_URL` binding together.
+[Stratum](https://github.com/DreamLab-AI/stratum) runs this server as each
+node's pod store; its `deploy/` directory is a worked container deployment.
 
 ## MCP server (Model Context Protocol)
 

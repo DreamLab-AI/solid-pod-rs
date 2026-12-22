@@ -48,8 +48,8 @@ async fn the_default_walk_skips_dotfiles_and_tool_state() {
         .await
         .unwrap();
     let p = paths(&b);
-    assert!(p.contains(&"/public.txt".to_string()), "{p:?}");
-    assert!(p.contains(&"/docs/a.txt".to_string()), "{p:?}");
+    assert!(p.iter().any(|s| s == "/public.txt"), "{p:?}");
+    assert!(p.iter().any(|s| s == "/docs/a.txt"), "{p:?}");
     for guarded in [".git", ".forge", ".env", ".solid-pod-locks"] {
         assert!(
             !p.iter().any(|x| x.contains(guarded)),
@@ -70,7 +70,7 @@ async fn a_caller_predicate_removes_server_state_too() {
     .await
     .unwrap();
     let p = paths(&b);
-    assert!(p.contains(&"/.well-known/jwks.json".to_string()), "{p:?}");
+    assert!(p.iter().any(|s| s == "/.well-known/jwks.json"), "{p:?}");
     assert!(!p.iter().any(|x| x.contains("webledgers")), "{p:?}");
     assert!(!p.iter().any(|x| x.contains(".git")), "{p:?}");
 }

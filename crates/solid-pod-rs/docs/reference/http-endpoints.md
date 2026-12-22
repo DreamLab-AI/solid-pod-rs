@@ -233,8 +233,7 @@ Creates a new pod for the given owner public key.
 | `409 Conflict` | The key's account was deleted with `account delete` and its name is reserved (a tombstone under `<root>/.server/deleted-pods/`; remove that file to release it). |
 | `500 Internal Server Error` | I/O error or `git init` failure. |
 
-**Security note:** This endpoint is intended for the CF Workers ↔ agentbox
-handshake only.  Bind the server to a non-public interface or protect it
+**Security note:** This endpoint is for the operator only.  Bind the server to a non-public interface or protect it
 with a firewall; the PSK is a defence-in-depth measure, not a public API.
 
 ## Git Control Panel endpoints

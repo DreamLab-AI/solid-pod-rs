@@ -21,7 +21,7 @@ the authoritative bundled-server names are in the JSS-compatible table.
 | `POD_FS_ROOT`            | path | `FsBackend::new` | Root directory for the FS backend. |
 | `POD_S3_BUCKET`          | bucket name | your custom backend | Suggested convention; ignored by the library and bundled server. |
 | `POD_S3_PREFIX`          | key prefix | your custom backend | Suggested convention; ignored by the library and bundled server. |
-| `POD_NIP98_TOLERANCE`    | seconds, default 60 | your NIP-98 middleware | Override the timestamp window. Don't exceed 300. |
+| `POD_NIP98_TOLERANCE`    | seconds, default 60 | your NIP-98 middleware | Override the timestamp window. Don't exceed 60, the library's ceiling. |
 | `POD_OIDC_ISSUER`        | URL | `oidc::discovery_for` | OIDC issuer identity. Ignored when `oidc` feature is off. |
 | `POD_OIDC_HS256_SECRET`  | bytes (UTF-8 OK) | `oidc::verify_access_token` | HS256 secret for test-path token verification. Production deployments use ES256/RS256 and a JWKS instead. |
 | `POD_WEBHOOK_RETRY_BASE` | ms, default 500 | `WebhookChannelManager::retry_base` | Base backoff for webhook retries. |
@@ -63,6 +63,13 @@ These variables are consumed by the `solid-pod-rs-server` binary directly
 | `SOLID_ALLOWED_ORIGINS` | `--allowed-origins` | Comma-separated URL list, default empty | CORS origin allowlist for git and pod routes. When non-empty, only listed origins receive `Access-Control-Allow-Origin` in responses. Empty = wildcard (`*`) — suitable for local dev only. Example: `https://dreamlab-ai.com,https://staging.dreamlab-ai.com`. |
 | `SOLID_ADMIN_KEY` | `--admin-key` | String (opaque secret), default unset | Pre-shared key (PSK) for the `POST /_admin/provision/{pubkey}` endpoint. The endpoint returns `403` on every request when this variable is unset. Generate with `openssl rand -hex 32`. Treat as a credential — do not log, do not commit. |
 | `TOKEN_SECRET` | — | At least 32 bytes, default unset | Enables JSS-compatible two-part development bearer tokens. Tokens are HMAC-SHA256 authenticated and must contain valid `iat`, `exp`, and HTTP(S) WebID claims. An absent or short secret disables this authentication path. |
+| `JSS_PUBLIC_BASE_URL` | `--public-base-url` | URL, default unset | Public origin, used for NIP-98 URL matching and generated absolute URLs instead of request headers. Recommended for any internet-facing deployment. |
+| `JSS_TRUST_PROXY` | `--trust-proxy` | bool, default `false` | Trust the reverse proxy's forwarding headers for the client address, scheme and host. Only behind a proxy that overwrites them. |
+| `JSS_NIP98_PROXY_PEERS` | `--nip98-proxy-peers` | Comma-separated addresses or prefixes (at least /16 IPv4, /32 IPv6), default empty | Names proxies that send no forwarding header, so the replay guard does not count them as one client. |
+| `JSS_NIP98_LOCAL_CLIENTS` | `--nip98-local-clients` | bool, default `false` | Clients connect from loopback or private addresses themselves: apply the replay guard's per-address limits to them. Leave off behind a proxy. |
+| `SOLID_POD_NIP98_MAX_AGE_SECS`, `SOLID_POD_NIP98_MAX_FUTURE_SECS` | — | Seconds, default and maximum `60` | How old, or how far ahead, a NIP-98 event may be dated. |
+| `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES` | — | Integer, default `65536`, at most `1048576` | Replay guard: live event ids held in all. |
+| `SOLID_POD_NIP98_REPLAY_MAX_PER_KEY`, `…_MAX_PER_ADDRESS`, `…_MAX_PER_NETWORK` | — | Integers, defaults `1024`, `2048`, `8192` | Replay guard: live event ids per signing key, client address and client network. A full share is answered `429`. The [server README](../../../solid-pod-rs-server/README.md) covers the remaining bounds. |
 
 If `JSS_PORT` or `--port` names an occupied port, the server tries the next ten
 ports and reports the actual base URL. Port `0` asks the operating system for

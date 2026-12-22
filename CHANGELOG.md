@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- `solid-pod-rs-idp` (feature `schnorr-sso`): `Nip07SchnorrSso::verify_response` and
+  `verify_response_with_username_fallback` refuse a public key that is not lower-case hex, and
+  `SchnorrAssertion.pubkey` is always the re-encoded key. Before, a client could sign over any spelling of its own key
+  and be reported under each, so an integrator keying accounts or bans on that field saw several identities for one
+  key. Nothing in this workspace calls these methods.
+
+### Documentation
+
+- The security model, NIP-98, deployment, environment-variable and ecosystem pages are corrected for 0.5.0-alpha.29.
+
 ## [0.5.0-alpha.29] — 2026-12-21
 
 Summary: a security release for outbound requests. Every fetch the server makes for a caller goes through one SSRF

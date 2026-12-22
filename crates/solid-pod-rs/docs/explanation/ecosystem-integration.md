@@ -17,9 +17,9 @@ integration points between them.
                           v
   +----------------------------------------------------------+
   |                    Consumer substrates                    |
-  |   VisionClaw, agentbox, nostr-rust-forum,                |
+  |   VisionClaw, Stratum, nostr-rust-forum,                 |
   |   dreamlab-ai-website                                    |
-  |   Each wires solid-pod-rs into its own runtime           |
+  |   Each embeds solid-pod-rs or runs its server            |
   |   (actix/axum/CF Workers) with domain-specific concerns  |
   +----------------------------------------------------------+
                           |
@@ -44,27 +44,22 @@ with GPU physics, WebXR rendering, and a Nostr-backed actor mesh.
 - **Features used:** LDP (resource CRUD), WAC (per-resource access
   control), NIP-98 auth, WebID profile generation, DID:nostr
   resolution.
-- **Dependency:** `solid-pod-rs = "0.4"` with default features plus
-  `nip98-schnorr` and `did-nostr`.
+- **Dependency:** the `solid-pod-rs`, `-nostr`, `-idp` and `-server` crates on
+  the 0.5.0 alpha line, default features off; its `Cargo.toml` lists the
+  features.
 
 Repository: [DreamLab-AI/VisionClaw](https://github.com/DreamLab-AI/VisionClaw)
 
-### agentbox
+### Stratum
 
-agentbox is a Nix-based sovereign agent container that runs as a mesh
-peer alongside VisionClaw and nostr-rust-forum.
+Stratum is the agent runtime that replaced Agentbox in December 2026.
 
-- **Integration point:** the pod-bridge adapter in
-  `management-api/adapters/` forwards agent state to a local Solid
-  pod for durable storage and WAC-governed sharing.
-- **Features used:** Storage trait (filesystem backend), WAC
-  enforcement, NIP-98 auth, Solid Notifications (WebSocket channel
-  for agent event streaming).
-- **Dependency:** `solid-pod-rs = "0.4"` with default features.
+- **Integration point:** it runs the standalone `solid-pod-rs-server` binary as
+  each node's pod store, behind its own gate. It links no library crate.
+- **Dependency:** one exact `solid-pod-rs-server` version, pinned in its own
+  repository.
 
-Repository: DreamLab-AI/agentbox, private since 19 December 2026. Its public
-successor is [Stratum](https://github.com/DreamLab-AI/stratum), which runs the standalone server
-as each node's pod store.
+Repository: [DreamLab-AI/stratum](https://github.com/DreamLab-AI/stratum)
 
 ### nostr-rust-forum (nostr-bbs-pod-worker)
 
@@ -121,8 +116,8 @@ domain-specific concerns:
 
 - **VisionClaw** -- actix-web transport, graph-aware provisioning,
   actor-mesh integration.
-- **agentbox** -- management API adapter, Nix packaging,
-  nostr-rs-relay mesh peering.
+- **Stratum** -- runs the server binary; adds a gate, provisioning and
+  per-node deployment.
 - **nostr-bbs-pod-worker** -- CF Workers (wasm32), thread storage,
   forum-specific ACL policies.
 
@@ -132,16 +127,16 @@ domain-specific concerns:
 
 All consumers depend on these public API surfaces:
 
-- `storage::Storage` trait (VisionClaw, agentbox).
+- `storage::Storage` trait (VisionClaw).
 - `ldp::*` helpers -- link_headers, PreferHeader, content negotiation,
   PATCH (all consumers).
 - `wac::evaluate_access*`, `wac_allow_header`, `StorageAclResolver`
-  (VisionClaw, agentbox); `wac::AclResolver` trait alone for
+  (VisionClaw); `wac::AclResolver` trait alone for
   `core`-only consumers (nostr-bbs-pod-worker).
 - `auth::nip98::verify` / `auth::nip98::verify_at` (all consumers).
 - `oidc::*` (feature `oidc` -- VisionClaw).
 - `notifications::{WebSocketChannelManager, WebhookChannelManager,
-  discovery_document}` (VisionClaw, agentbox).
+  discovery_document}` (VisionClaw).
 - `interop::did_nostr::*` (feature `did-nostr` -- VisionClaw,
   nostr-bbs-pod-worker).
 - `PodError` variants for HTTP status mapping.
@@ -151,7 +146,7 @@ minor versions.
 
 ## Integration patterns
 
-### Pattern 1 -- full server embedding (VisionClaw, agentbox)
+### Pattern 1 -- full server embedding (VisionClaw)
 
 ```rust
 use solid_pod_rs::{storage::fs::FsBackend, Storage};
@@ -198,8 +193,8 @@ on you.
 - solid-pod-rs uses semantic versioning. Breaking changes to public
   APIs cause a major-version bump.
 - VisionClaw consumes `solid-pod-rs` at the current alpha line with the
-  feature set it needs for embedded pods. agentbox builds a pinned
-  `solid-pod-rs-server` binary through Nix for the native pod tier.
+  feature set it needs for embedded pods. Stratum pins one
+  `solid-pod-rs-server` version exactly.
 - Downstream consumers should pin the audited alpha line explicitly and review
   the security audit before exposing server routes.
 - The current workspace version is **0.5.0-alpha.29** across all 8

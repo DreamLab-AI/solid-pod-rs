@@ -1099,8 +1099,8 @@ mod tests {
         s.add_follower("actor-a", "f3", None).await.unwrap(); // no inbox
         let inboxes = s.get_follower_inboxes("actor-a").await.unwrap();
         assert_eq!(inboxes.len(), 2);
-        assert!(inboxes.contains(&"https://f1/inbox".to_string()));
-        assert!(inboxes.contains(&"https://f2/inbox".to_string()));
+        assert!(inboxes.iter().any(|s| s == "https://f1/inbox"));
+        assert!(inboxes.iter().any(|s| s == "https://f2/inbox"));
     }
 
     #[tokio::test]

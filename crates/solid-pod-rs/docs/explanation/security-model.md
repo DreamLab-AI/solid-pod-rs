@@ -12,18 +12,20 @@ We defend against:
 - Authenticated-but-unauthorised access (WAC).
 - Token replay (both NIP-98 and DPoP-bound OIDC).
 - Path traversal / escape in storage backends.
-- Request tampering when the embedding transport supplies the raw body to the
-  verifier. The core verifier supports this, but the bundled server currently
-  omits it; see AUD-010 in the dated audit.
+- Request tampering, when the raw body is given to the NIP-98 verifier. The
+  bundled server does this on its write, payment, account-creation and MCP
+  routes; see [the exception](#token-replay-with-a-modified-body) for the git
+  control panel.
 
 We **do not** uniformly defend against:
 
 - TLS termination weaknesses — that's the reverse proxy's job.
 - Application-layer rate limiting. Selected endpoints have local limiters,
   but this is not a server-wide invariant.
-- Denial of service from oversized responses or subprocess output. Request
-  body limits exist, but the proxy and git CGI paths currently buffer output;
-  see the [2026-08-19 audit](../reference/security-audit-2026-08-19.md).
+- Denial of service in general. Request bodies, proxied responses and git CGI
+  output are bounded (AUD-003 and AUD-004 in the
+  [2026-08-19 audit](../reference/security-audit-2026-08-19.md), fixed), but
+  those bounds are per request.
 - OS-level integrity — if an attacker can write to `$POD_FS_ROOT`
   directly, they own the pod regardless of what the library does.
 
@@ -91,29 +93,27 @@ Characteristics:
 | Signature algorithm             | BIP-340 Schnorr over secp256k1 via `verify_raw` (raw 32-byte message, no tagged pre-hash) | ES256 / RS256 (access token + DPoP proof) |
 | Binds URL                       | `u` tag                         | `htu` claim (DPoP proof)        |
 | Binds method                    | `method` tag                    | `htm` claim                     |
-| Binds body                      | Core verifier checks `payload = SHA-256(body)` when its caller supplies the body; the bundled server currently does not | Access-token handling; proof's `ath` if applicable |
+| Binds body                      | `payload = SHA-256(body)`, checked when the caller supplies the body | Access-token handling; proof's `ath` if applicable |
 | Timestamp tolerance             | ±60 s                           | Configurable `skew` (default 60 s) |
 | Key-to-identity                 | pubkey → `did:nostr:{pubkey}`   | DPoP thumbprint bound via `cnf.jkt` |
-| Anti-replay                     | The server, the forge and the git bridge share one partitioned event-id replay guard (`auth::replay_guard`) | `jti` nonce cache (consumer-crate concern) |
+| Anti-replay                     | The server, the forge and the git bridge share one partitioned event-id replay guard (`auth::replay_guard`) | Bounded per-process `jti` replay cache, feature `dpop-replay-cache` |
 
 Both layers produce an `agent_uri` string that feeds the WAC evaluator.
 
 > **Binder trust boundary:** the optional IdP Axum router does not install
 > authentication middleware. Its password-change and account-delete handlers
-> trust `X-Authenticated-User`. Never expose that router directly; strip the
-> header at the edge and inject it only after session/token verification. This
-> unsafe default is tracked as AUD-001 in the
-> [2026-08-19 audit](../reference/security-audit-2026-08-19.md).
+> take the caller from an `AuthenticatedUserId` request extension, which your
+> middleware inserts after it has verified a session or token. Without one they
+> answer `401`; no request header can supply the identity (AUD-001, fixed).
 
-> **MCP boundary:** keep MCP disabled on this release. The optional MCP surface
-> contains a reproduced anonymous arbitrary-read path and generic resource
-> operations that do not elevate ACL sidecars to `acl:Control`; see AUD-009.
+> **MCP boundary:** MCP is off by default (`--mcp`). Its resource operations
+> pass the same WAC checks as HTTP and cannot change ACL sidecars without
+> `acl:Control` (AUD-009, fixed).
 
 ### Layer 2 — WAC authorisation
 
 Ordinary LDP requests are filtered by `wac::evaluate_access`. Special-purpose
-routes have their own gates; they are not all equivalent, and AUD-002/AUD-009
-document current exceptions. The WAC evaluator:
+routes have their own gates; they are not all equivalent. The WAC evaluator:
 
 - Walks up the tree looking for `.acl` sidecars.
 - Parses JSON-LD authorizations.
@@ -139,10 +139,16 @@ Mitigated. The `method` tag must match.
 
 ### Token replay with a modified body
 
-Mitigated by the core verifier only when its caller supplies the raw body. The
-bundled server calls it with `None`, so ordinary REST, payment, proxy, and MCP
-authentication does not currently enforce the signed payload tag. This is
-AUD-010 and must be fixed before relying on NIP-98 for request integrity.
+Mitigated where the caller supplies the raw body: the verifier then requires a
+`payload` tag equal to its SHA-256. The bundled server supplies it on PUT,
+POST and PATCH of resources, on the payment and account-creation routes and on
+`/mcp` (AUD-010).
+
+One exception remains in the bundled server. The git control panel's writing
+routes under `/_git/` (stage, unstage, commit, branch, discard; feature `git`)
+check the signature, URL, method and owner, but not the body. The replay guard
+still accepts each token once only, so altering a body there means intercepting
+the request before it arrives; TLS is what prevents that.
 
 ### Token replay in the future
 
@@ -181,9 +187,12 @@ request.
 
 ### DPoP proof replay in time
 
-Mitigated by `iat` skew. We do not implement a jti nonce cache —
-consumers that need stronger replay protection should add one in
-middleware.
+Mitigated by `iat` skew and, with the `dpop-replay-cache` feature, by a
+bounded per-process `jti` cache (`oidc::DpopReplayCache`). The
+`solid-pod-rs-idp` provider records each proof in one. An embedder that
+verifies access tokens itself must pass a cache to `verify_dpop_proof`; `None`
+leaves only the skew check. The bundled server accepts no DPoP-bound access
+tokens on its resource routes.
 
 ### Access-token substitution
 
@@ -234,13 +243,10 @@ axum, and hyper all handle this).
 
 ### Symlink escape (FS backend)
 
-The `FsBackend::resolve` path check (`full.starts_with(root)`) is lexical and
-does not contain symlinks. The audit reproduced reading a host file through a
-symlink inside the pod root; writes follow the same OS resolution. Git-backed
-pods can materialise symlinks from tenant-controlled repositories, turning
-this into a tenant-to-host boundary rather than merely an OS-admin concern.
-Treat the FS backend as unsafe for mutually untrusted tenants until AUD-013 is
-fixed. Least-privilege service credentials reduce impact but are not a fix.
+Mitigated. The filesystem backend resolves paths through capability-confined
+directory handles and refuses a symlink that leads outside the pod root, which
+matters because git-backed pods can hold symlinks from tenant-controlled
+repositories (AUD-013, fixed). Run the service with least privilege as well.
 
 ### Concurrent mutation
 
@@ -298,10 +304,9 @@ resolution.
 
 ### DPoP jti cache
 
-Solid-OIDC DPoP nominally requires a short-TTL cache of seen `jti`
-values to make replay protection strict. solid-pod-rs doesn't ship
-one — it's a deployment concern (you choose Redis, in-memory, local
-LRU).
+Solid-OIDC DPoP requires a short-TTL cache of seen `jti` values. The
+`dpop-replay-cache` feature ships an in-memory one, but it is per process:
+with several replicas, keep a client on one replica or supply a shared store.
 
 ### WebID-OIDC issuer trust
 
