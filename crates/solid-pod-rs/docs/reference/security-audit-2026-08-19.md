@@ -30,7 +30,7 @@ row and the note under the finding.
 | AUD-007 | fixed | CI uses a real feature matrix, required coverage, workspace-wide policy gates, and commit-pinned actions. |
 | AUD-008 | fixed | DPoP proof identifiers are recorded in the replay cache and duplicate proofs fail closed. |
 | AUD-009 | fixed | MCP resource operations pass through the same WAC checks as HTTP and cannot mutate ACL sidecars without Control. |
-| AUD-010 | partly fixed 2026-08-20; completed after 0.5.0-alpha.29 | NIP-98 verification binds the raw request body and canonical query-bearing URL. Until 2026-12-22 the git control panel's five writes did not bind the body, and the forge accepted a request whose body had been removed (see the finding). |
+| AUD-010 | partly fixed 2026-08-20; completed in 0.5.0-alpha.30 | NIP-98 verification binds the raw request body and canonical query-bearing URL. Until 2026-12-22 the git control panel's five writes did not bind the body, and the forge accepted a request whose body had been removed (see the finding). |
 | AUD-011 | fixed | Payment debits and intents commit atomically; recovery reconciles confirmed, absent, and indeterminate broadcasts without double-spend. |
 | AUD-012 | fixed | Forge authentication rejects replayed events. |
 | AUD-013 | fixed | Filesystem access uses capability-confined path resolution and rejects escapes through symlinks. |

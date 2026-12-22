@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0-alpha.30] — 2026-12-22
+
+Summary: a security release for signed requests. NIP-98 signs the method, URL and body of a request; three places took
+something else on trust. A signed `COPY` now names its source in the signed URL, the git control panel's writes check
+the body, and the forge refuses a request whose body was removed. Each gap needed a signed request that had not yet
+reached the server, and could be used once, within 60 seconds. The `COPY` gap is in every build of the server; the
+other two need the features `git` and `forge`.
+
+Upgrade notes:
+
+- A client that signs a `COPY` must add `?source=<percent-encoded path>` to the URL it signs. It may keep the `Source`
+  header, which earlier servers need.
+- A client of the git control panel must send the `payload` tag.
+- No library API is removed or changed. Every crate of the workspace moves together, so this is `0.5.0-alpha.30` for
+  all eight.
+
 ### Security
 
 - `solid-pod-rs-server` (feature `git`): the git control panel's writes, `POST /pods/{pubkey}/_git/{stage,unstage,
@@ -31,8 +47,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - `solid-pod-rs-forge`: two forges in one process no longer share the locks of repositories with the same
-  `owner/name`, so a fetch in one cannot make the other answer `503`. The shared locks also failed the `pr_flow` tests under load.
-  The `503` message no longer names the repository.
+  `owner/name`, so a fetch in one cannot make the other answer `503`. The shared locks also failed the `pr_flow` tests
+  under load. The `503` message no longer names the repository.
 
 ### Documentation
 
