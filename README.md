@@ -14,6 +14,8 @@
 
 New to Solid, RDF/JSON-LD, WAC, or did:nostr? The concepts live in one place: the [Solid primer for Rust developers](crates/solid-pod-rs/docs/explanation/solid-primer.md). This README stays on what solid-pod-rs is and where it sits.
 
+**Choose how to serve your data.** Embed storage and access checks in a Rust application, run the native HTTP server for shared files or enable the optional Git and forge features for repository hosting. With Git enabled, eligible writes can leave a local record for later inspection.
+
 ## Where it sits in VisionFlow
 
 solid-pod-rs owns storage and access-control primitives in the [VisionFlow estate](https://github.com/DreamLab-AI/VisionFlow). It can run independently or be embedded by a consumer. A pod authenticates and authorises requests; ontology consistency is the responsibility of the knowledge tools and their configured write paths, not an automatic property of pod storage.
