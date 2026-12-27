@@ -1,8 +1,8 @@
+<div align="center">
+
 # solid-pod-rs
 
-**A Rust Solid pod server and library workspace, ported from Melvin Carvalho's JavaScriptSolidServer.** Store resources over HTTP, control access with WAC, authenticate with Nostr or Solid-OIDC, and add provenance, payments or a git forge through explicit features.
-
-[Start](#quick-start) · [Architecture](#architecture) · [Capabilities](#what-it-does) · [Status](#working-status) · [Docs](crates/solid-pod-rs/docs/README.md)
+### Sovereign Solid pods, WAC access control and `did:nostr` identity in Rust
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](./LICENSE)
 [![crates.io](https://img.shields.io/crates/v/solid-pod-rs.svg)](https://crates.io/crates/solid-pod-rs)
@@ -10,23 +10,26 @@
 [![CI](https://github.com/DreamLab-AI/solid-pod-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/DreamLab-AI/solid-pod-rs/actions/workflows/ci.yml)
 [![MSRV: 1.89](https://img.shields.io/badge/MSRV-1.89-lightgray.svg)](https://releases.rs/docs/1.89.0/)
 
-**Maintainer**: [John O'Hare](https://github.com/jjohare) · **Upstream IP**: [Melvin Carvalho](https://github.com/melvincarvalho) ([JSS](https://github.com/JavaScriptSolidServer/JavaScriptSolidServer), the AGPL-3.0 reference Solid pod server) · [MAINTAINERS.md](MAINTAINERS.md)
+[Architecture](#architecture) · [Quick start](#quick-start) · [Capabilities](#what-it-does) · [VisionFlow](#where-it-sits-in-visionflow) · [Status](#working-status) · [Docs](crates/solid-pod-rs/docs/README.md)
 
-New to Solid, RDF/JSON-LD, WAC, or did:nostr? The concepts live in one place: the [Solid primer for Rust developers](crates/solid-pod-rs/docs/explanation/solid-primer.md). This README stays on what solid-pod-rs is and where it sits.
+</div>
 
-**Choose how to serve your data.** Embed storage and access checks in a Rust application, run the native HTTP server for shared files or enable the optional Git and forge features for repository hosting. With Git enabled, eligible writes can leave a local record for later inspection.
+A Rust Solid pod server and 8-crate library workspace, ported from [Melvin Carvalho](https://github.com/melvincarvalho)'s [JavaScriptSolidServer](https://github.com/JavaScriptSolidServer/JavaScriptSolidServer) (AGPL-3.0). Store resources over HTTP/LDP, enforce deny-by-default Web Access Control (WAC), authenticate with NIP-98 or Solid-OIDC, and enable optional Git hosting, a pod-native forge, Bitcoin-anchored provenance (`block-trails`) and HTTP-402 settlement through explicit features.
+
+**Maintainer**: [John O'Hare](https://github.com/jjohare) · **Upstream IP**: [Melvin Carvalho](https://github.com/melvincarvalho) · [MAINTAINERS.md](MAINTAINERS.md) · New to Solid, WAC or `did:nostr`? Start with the [Solid primer for Rust developers](crates/solid-pod-rs/docs/explanation/solid-primer.md).
 
 ## Where it sits in VisionFlow
 
-solid-pod-rs owns storage and access-control primitives in the [VisionFlow estate](https://github.com/DreamLab-AI/VisionFlow). It can run independently or be embedded by a consumer. A pod authenticates and authorises requests; ontology consistency is the responsibility of the knowledge tools and their configured write paths, not an automatic property of pod storage.
+`solid-pod-rs` (`0.5.0-alpha.30`) is the sovereign personal-data and access-control layer of the [VisionFlow estate](https://github.com/DreamLab-AI/VisionFlow), and its optional `block-trails` and HTTP-402 modules pair with [`sidestr-rs`](https://github.com/DreamLab-AI/sidestr-rs) to provide global trust ledger and value transfer capabilities across the ecosystem.
 
 | Consumer | Integration boundary |
 |---|---|
-| [Stratum](https://github.com/DreamLab-AI/stratum) | Uses a native pod server for member data. Check the deployed server version and the access granted to each application. |
-| [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) | Embeds pod-library functionality behind its own handlers. A library upgrade does not install the standalone server's routes or forge. |
-| [nostr-rust-forum](https://github.com/DreamLab-AI/nostr-rust-forum) | Uses a Worker-compatible tier with different storage and process constraints; native git services are not available there. |
+| [Stratum](https://github.com/DreamLab-AI/stratum) (`0.1.0-alpha.31`) | Runs `solid-pod-rs-server` (default features) for member-owned pods behind NIP-98 gates and owner-signed application grants |
+| [nostr-rust-forum](https://github.com/DreamLab-AI/nostr-rust-forum) (`1.0.0-beta.29`) | Consumes `solid-pod-rs` (`alpha.30`) on a Cloudflare Worker tier (no native git process); links to Stratum for private member storage |
+| [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) | Embeds pod-library primitives behind its own handlers |
+| [sidestr-rs](https://github.com/DreamLab-AI/sidestr-rs) | Shares taproot / `did:nostr` cryptographic foundations for sidechain settlement and trust-ledger workflows |
 
-A shared `did:nostr` identifier can name a caller across services, but every consumer still has to enforce its own verification, ACLs, replay policy and key custody. See [ecosystem integration](crates/solid-pod-rs/docs/explanation/ecosystem-integration.md) and the [estate compatibility matrix](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/architecture/compatibility-matrix.md).
+A shared `did:nostr` identifier names a caller across services; each consumer still enforces its own verification, ACLs, replay policy and key custody ([ecosystem integration](crates/solid-pod-rs/docs/explanation/ecosystem-integration.md) · [compatibility matrix](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/architecture/compatibility-matrix.md)).
 
 ## Architecture
 
@@ -76,14 +79,6 @@ graph TD
 ```
 
 ---
-
-## Choose a deployment by following one file
-
-A team member wants to share a report with a review application. Start with the resource URL, the identity making the request and the access rule on that resource. Try reading the report as the intended reader, then repeat with an unrelated identity and a neighbouring private file. Check the result through the actual consumer.
-
-- **Native server.** Use this path when you own the process and storage. Check the build features before planning a Git forge or mirror.
-- **Embedded library.** Your application supplies the surrounding request and storage integration. Repeat the access checks through its routes.
-- **Worker.** The [forum](https://github.com/DreamLab-AI/nostr-rust-forum) runs under Worker storage and process constraints. A native Git process cannot run there.
 
 ## Quick start
 
@@ -174,7 +169,7 @@ Full documentation follows the [Diátaxis](https://diataxis.fr/) framework and l
 
 ## Working status
 
-**Reviewed 21 October 2026 against `55bfec1`; workspace version `0.5.0-alpha.17`.** The current release is `0.5.0-alpha.30` (22 December 2026); the table below has not been re-reviewed for it. This is pre-1.0 software. The [changelog](CHANGELOG.md) records release-specific behaviour and remediation; the [parity checklist](crates/solid-pod-rs/PARITY-CHECKLIST.md) defines comparison scope.
+**Current release: `0.5.0-alpha.30` (22 December 2026).** Pre-1.0 software; see [CHANGELOG.md](CHANGELOG.md) for all changes since the `alpha.17` baseline audit below and [`PARITY-CHECKLIST.md`](crates/solid-pod-rs/PARITY-CHECKLIST.md) for JSS parity scope.
 
 | Area | Current source position | Boundary |
 |---|---|---|
