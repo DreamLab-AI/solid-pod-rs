@@ -22,7 +22,7 @@ solid-pod-rs owns storage and access-control primitives in the [VisionFlow estat
 
 | Consumer | Integration boundary |
 |---|---|
-| Agentbox (now a private repository; its public successor is [Stratum](https://github.com/DreamLab-AI/stratum)) | Builds a native server and configures identity, storage and optional forge services. Check its source pin and running image separately. |
+| [Stratum](https://github.com/DreamLab-AI/stratum) | Uses a native pod server for member data. Check the deployed server version and the access granted to each application. |
 | [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) | Embeds pod-library functionality behind its own handlers. A library upgrade does not install the standalone server's routes or forge. |
 | [nostr-rust-forum](https://github.com/DreamLab-AI/nostr-rust-forum) | Uses a Worker-compatible tier with different storage and process constraints; native git services are not available there. |
 
@@ -76,6 +76,14 @@ graph TD
 ```
 
 ---
+
+## Choose a deployment by following one file
+
+A team member wants to share a report with a review application. Start with the resource URL, the identity making the request and the access rule on that resource. Try reading the report as the intended reader, then repeat with an unrelated identity and a neighbouring private file. Check the result through the actual consumer.
+
+- **Native server.** Use this path when you own the process and storage. Check the build features before planning a Git forge or mirror.
+- **Embedded library.** Your application supplies the surrounding request and storage integration. Repeat the access checks through its routes.
+- **Worker.** The [forum](https://github.com/DreamLab-AI/nostr-rust-forum) runs under Worker storage and process constraints. A native Git process cannot run there.
 
 ## Quick start
 
