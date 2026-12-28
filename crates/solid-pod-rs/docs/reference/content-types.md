@@ -105,9 +105,10 @@ N-Triples in, serialise any supported format out.
 
 - RDF/XML serialisation (negotiated, but emitting RDF/XML is left to
   the consumer).
-- JSON Patch (RFC 6902) — deliberately not ported from the
-  pod-worker source; see
-  [PARITY-CHECKLIST.md](../../PARITY-CHECKLIST.md).
+- JSON Patch (RFC 6902) on anything but a JSON resource. The dialect is
+  recognised (`application/json-patch+json`) and is meant for JSON bodies
+  only; the server does not refuse it on others, see [PATCH semantics](patch-semantics.md#json-patch) for the
+  limitation.
 - Binary bodies: served verbatim with their declared content type; no
   RDF semantics applied.
 

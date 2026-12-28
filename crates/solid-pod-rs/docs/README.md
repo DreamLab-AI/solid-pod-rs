@@ -72,6 +72,9 @@ Information-oriented. Dry, exhaustive, accurate. Look things up here.
   the canonical reference JSS surface we track against.
 - [Security and quality audit (2026-08-19)](reference/security-audit-2026-08-19.md)
   — reproducible gates, findings, and remediation order for `0.5.0-alpha.7`.
+- [External review reconciliation (2026-12-28)](reference/external-review-2026-12-28.md)
+  — ten claims about `0.5.0-alpha.30` checked against source, with where
+  each is recorded.
 
 ## Explanation
 

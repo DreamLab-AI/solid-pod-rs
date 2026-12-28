@@ -170,3 +170,19 @@ real chain — is not covered by these in-process tests.
 `crates/solid-pod-rs/src/lib.rs`, `crates/solid-pod-rs-server/src/lib.rs`.
 New: `crates/solid-pod-rs/tests/provenance_receipts.rs`. `verified_commit`
 unchanged.
+
+## 2026-12-28 note: external review reconciliation
+
+Two claims of an external review of 28 December 2026 concern this record. They were checked by reading source at `0cdd357` (the same code as `v0.5.0-alpha.30`); nothing was built or run, and no funds or live state were exercised. Nothing here changes code or a status field above; the suggestions are not decisions. The full table is in [`../reference/external-review-2026-12-28.md`](../reference/external-review-2026-12-28.md). Paths are under `crates/solid-pod-rs-server/src/`.
+
+**Admin-provisioned pods get no git-mark (confirmed).** `git_mark_write` takes the first path segment as the pod and looks for the repository at `data_root/{pod}` (`lib.rs:5818-5823`). A pod made by `POST /_admin/provision/{pubkey}` is served at `/pods/{pubkey}/…`, so the first segment is `pods`, `data_root/pods/.git` does not exist, and the write is skipped as `NotGitBacked` (`lib.rs:5828-5830`), although provisioning ran `git init` in `data_root/pods/{pubkey}`. The receipt reports the skip, so it is visible to the caller, but no write to such a pod is ever marked. Not checked: whether `POST /{pod}/_prov/anchor` and `GET /{pod}/_prov/{commit}` resolve these pods. Suggestion: resolve the repository for the `pods/{pubkey}` layout in one helper used by the mark and the `_prov` routes. Size: one or two files and a test.
+
+**`POST /{pod}/_prov/anchor` charges before it broadcasts, and a repeat is charged again (confirmed).** The handler debits the anchor price (`handlers/prov.rs:529-540`) and then anchors (`:544`). On failure it refunds; when the outcome is unknown it keeps the charge and answers 202. Three gaps:
+
+- Nothing checks whether the requested commit is already anchored, so a second request for the same commit (a client that timed out and signed a new request, for example) advances the trail and is charged a second time. NIP-98 replay protection covers only a re-sent identical request.
+- A refund that fails is appended to `/.well-known/prov/refunds-pending.json` (`handlers/prov.rs:706-757`). Nothing reads it to pay a refund back: `retain_refund` reads it only to append (`handlers/prov.rs:737`), and a test reads it. Paying a refund back is a manual operation.
+- The debit is not journalled with the anchor intent, so a process that stops between the debit and the anchor leaves the charge with no record tying it to the request.
+
+Conditions: the route needs the `git` feature, the caller must be the pod owner, the pod must have a started trail, and the price is non-zero only when `JSS_PROV_ANCHOR_PRICE_SATS` is set or the embedding application configures a pay token (`handlers/prov.rs:634-646`); the shipped binary builds `AppState` with `PayConfig::default()` (`lib.rs:1028`), which has none. Suggestion: record the commit being anchored with the intent and answer a repeat from that record without charging; give the pending-refunds file a reader (at start-up, or an operator command). Size: two or three files; the idempotency key and who pays for a pending anchor are design decisions.
+
+**Governed paths changed.** None. `verified_commit` unchanged.
