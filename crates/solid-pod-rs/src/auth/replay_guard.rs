@@ -21,7 +21,7 @@
 //!
 //! A NIP-98 event authorises one HTTP request. The verifier proves the event
 //! is signed, for this URL and method, and inside the
-//! [`Nip98Window`](crate::auth::nip98::Nip98Window); it keeps no state, so a
+//! [`Nip98Window`]; it keeps no state, so a
 //! captured `Authorization` header could be presented again until it leaves
 //! the window. The guard remembers each accepted event id until the event can
 //! no longer be admitted, and refuses a second sighting. For a `GET` of a
@@ -45,18 +45,18 @@
 //!   ([`Nip98GuardConfig::max_per_network`](crate::auth::replay_guard::Nip98GuardConfig::max_per_network):
 //!   an IPv4 /24 or an IPv6 /48).
 //!
-//! Where the client address comes from is a [`ClientOrigin`](crate::auth::replay_guard::ClientOrigin),
-//! which a server derives with a [`PeerPolicy`](crate::auth::replay_guard::PeerPolicy):
+//! Where the client address comes from is a [`ClientOrigin`],
+//! which a server derives with a [`PeerPolicy`]:
 //!
-//! * [`ClientOrigin::Address`](crate::auth::replay_guard::ClientOrigin::Address):
+//! * [`ClientOrigin::Address`]:
 //!   an address the server trusts (the socket peer, or the last forwarded
 //!   entry behind a configured trusted proxy); all three partitions apply.
-//! * [`ClientOrigin::Unknown`](crate::auth::replay_guard::ClientOrigin::Unknown):
+//! * [`ClientOrigin::Unknown`]:
 //!   no address at all (library entry points that are given none). Every such
 //!   caller counts as one address and one network, capped together at
 //!   [`Nip98GuardConfig::max_unaddressed`](crate::auth::replay_guard::Nip98GuardConfig::max_unaddressed)
 //!   (10,000, the original store's capacity).
-//! * [`ClientOrigin::UnforwardedPeer`](crate::auth::replay_guard::ClientOrigin::UnforwardedPeer):
+//! * [`ClientOrigin::UnforwardedPeer`]:
 //!   the socket peer is a named proxy, or (by default) a loopback or private
 //!   address, and no forwarding header is present: almost always a reverse
 //!   proxy. Every client behind it would otherwise share one 2,048-id address
@@ -66,7 +66,7 @@
 //!   bound alone**, at about 542 future-dated events a second.
 //!
 //! A full partition refuses only requests that fall in it, with
-//! [`ReplayError::RateLimited`](crate::auth::replay_store::ReplayError::RateLimited)
+//! [`ReplayError::RateLimited`]
 //! (an HTTP server answers `429` with `Retry-After`); the global bound refuses
 //! everyone.
 //!
@@ -87,7 +87,7 @@
 //! **Why an id is never accepted again after it was admitted, while its event
 //! still verifies, whatever the clock does.** An admitted id is either still
 //! held, and a second presentation is
-//! [`ReplayError::Replayed`](crate::auth::replay_store::ReplayError::Replayed),
+//! [`ReplayError::Replayed`],
 //! or it was forgotten, and its window end was put in the set before it was
 //! dropped. The set never shrinks: adjacent seconds join one range, and past
 //! 64 ranges the two closest are joined (a gap wholly behind the current
@@ -152,14 +152,14 @@
 //! The refusals are counted
 //! ([`Nip98GuardStats::window_refusals`](crate::auth::replay_guard::Nip98GuardStats::window_refusals))
 //! and logged at most once per
-//! [`GUARD_WARNING_INTERVAL`](crate::auth::replay_guard::GUARD_WARNING_INTERVAL).
+//! [`GUARD_WARNING_INTERVAL`].
 //!
 //! # The global bound: refuse, never evict
 //!
 //! [`Nip98GuardConfig::max_entries`](crate::auth::replay_guard::Nip98GuardConfig::max_entries)
 //! bounds memory whatever the number of keys and addresses; configuration
 //! never raises it, and above
-//! [`MAX_ENTRIES_CEILING`](crate::auth::replay_guard::MAX_ENTRIES_CEILING) the
+//! [`MAX_ENTRIES_CEILING`] the
 //! server refuses to start. When it is reached the guard drops expired ids;
 //! if every id is still live it **refuses the new id** with
 //! `RateLimited { scope: Global, .. }` and evicts nothing, exactly as ADR-2006

@@ -5,7 +5,7 @@
 //! verifier in [`crate::auth::nip98`] proves the token is well-formed, in-window
 //! (±[`crate::auth::nip98`] `TIMESTAMP_TOLERANCE`) and correctly signed, but it
 //! holds no state — so a captured token can be **replayed** for the whole
-//! ~120s tolerance window (see [`MIN_TTL_SECS`](crate::auth::replay::MIN_TTL_SECS)). This module closes that window with a
+//! ~120s tolerance window (see [`MIN_TTL_SECS`]). This module closes that window with a
 //! single-use nonce store keyed on the canonical NIP-01 event id
 //! ([`crate::auth::nip98::Nip98Verified::event_id`]).
 //!

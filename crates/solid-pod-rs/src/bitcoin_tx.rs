@@ -4,13 +4,13 @@
 //! (lines 117-174): a BIP-341 key-path taproot transaction builder with
 //! BIP-340 Schnorr signing. It produces broadcastable raw transactions for
 //! MRC20 mint/transfer and for anchoring an arbitrary block-trail state, plus
-//! the high-level [`mint_token`](crate::bitcoin_tx::mint_token),
-//! [`transfer_token_with_key`](crate::bitcoin_tx::transfer_token_with_key)
-//! and [`anchor_state`](crate::bitcoin_tx::anchor_state) composers that the
+//! the high-level [`mint_token`],
+//! [`transfer_token_with_key`]
+//! and [`anchor_state`] composers that the
 //! server's `BlockAnchorer::anchor` and the `/pay/.buy` / `/pay/.withdraw`
 //! routes call, and the git-mark composers
-//! [`gitmark_genesis`](crate::bitcoin_tx::gitmark_genesis) /
-//! [`gitmark_advance`](crate::bitcoin_tx::gitmark_advance) (each state the
+//! [`gitmark_genesis`] /
+//! [`gitmark_advance`] (each state the
 //! commit as text, blocktrails/git-mark b852d7d) that new trails use.
 //!
 //! # Crypto provenance — nothing hand-rolled
@@ -22,8 +22,8 @@
 //! the secret key, and BIP-340 signing and verification. This module only
 //! decides *what* to build. The chained-key derivation and JCS live in
 //! [`crate::mrc20`] and are reused (`bt_derive_chained_pubkey`,
-//! `bt_derive_chained_privkey`, `bt_address`, [`jcs`](crate::mrc20::jcs),
-//! [`sha256_hex`](crate::mrc20::sha256_hex)).
+//! `bt_derive_chained_privkey`, `bt_address`, [`jcs`],
+//! [`sha256_hex`]).
 //!
 //! The port is held byte-identical to the previous hand-rolled builder by the
 //! cross-implementation golden fixture (`tests/fixtures/bitcoin/golden_tx.json`,
@@ -45,10 +45,10 @@
 //! The module is gated `#[cfg(not(target_arch = "wasm32"))]` (and behind
 //! feature `mrc20`) per ADR-059 D4: the write-side is a native, server-only
 //! concern and must **not** leak into the wasm `core` surface. The
-//! [`MempoolBroadcast`](crate::bitcoin_tx::MempoolBroadcast) trait itself is
+//! [`MempoolBroadcast`] trait itself is
 //! pure (`?Send`, no I/O) — the concrete reqwest implementation lives
 //! server-side in `solid-pod-rs-server::mempool`, mirroring Phase 3's
-//! [`MempoolLookup`](crate::mrc20::MempoolLookup).
+//! [`MempoolLookup`].
 
 #![cfg(all(feature = "mrc20", not(target_arch = "wasm32")))]
 #![warn(missing_docs)]
