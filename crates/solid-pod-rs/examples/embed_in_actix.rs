@@ -218,10 +218,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(web::Data::new(state.clone()))
             // Host app routes — live alongside the pod.
             .route("/health", web::get().to(health))
-            .service(
-                web::scope("/api")
-                    .route("/whoami", web::get().to(whoami)),
-            )
+            .service(web::scope("/api").route("/whoami", web::get().to(whoami)))
             // Pod is mounted as a sub-scope — a real deployment would
             // wrap this in a middleware that enforces WAC via
             // `evaluate_access`, rejecting requests that don't pass.
