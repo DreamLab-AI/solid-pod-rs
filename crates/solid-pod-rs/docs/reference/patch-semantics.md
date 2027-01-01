@@ -1,14 +1,15 @@
 # PATCH semantics reference
 
-solid-pod-rs supports two PATCH dialects: solid-protocol N3 PATCH
-and a subset of SPARQL 1.1 Update. JSON Patch (RFC 6902) is **not**
-supported; see
-[PARITY-CHECKLIST.md](../../PARITY-CHECKLIST.md#patch).
+solid-pod-rs supports two RDF PATCH dialects: solid-protocol N3 PATCH
+and a subset of SPARQL 1.1 Update; see
+[PARITY-CHECKLIST.md](../../PARITY-CHECKLIST.md#patch). It also
+recognises JSON Patch (RFC 6902) for JSON resources, with the limits
+given under [JSON Patch](#json-patch) below.
 
 ## Dialect detection
 
 ```rust
-pub enum PatchDialect { N3, SparqlUpdate }
+pub enum PatchDialect { N3, SparqlUpdate, JsonPatch }
 pub fn patch_dialect_from_mime(mime: &str) -> Option<PatchDialect>;
 ```
 
@@ -16,6 +17,7 @@ pub fn patch_dialect_from_mime(mime: &str) -> Option<PatchDialect>;
 |------------------------------------|----------------|
 | `text/n3`, `application/n3`        | `N3`           |
 | `application/sparql-update`, `application/sparql-update+update` | `SparqlUpdate` |
+| `application/json-patch+json`      | `JsonPatch`    |
 | anything else                      | `None` → 415   |
 
 ## N3 PATCH
@@ -122,6 +124,26 @@ let update = r#"INSERT DATA { <http://s> <http://p> "v" . }"#;
 let outcome = apply_sparql_patch(Graph::new(), update).unwrap();
 assert_eq!(outcome.inserted, 1);
 ```
+
+## JSON Patch
+
+```rust
+pub fn apply_json_patch(target: &mut serde_json::Value, patch: &serde_json::Value) -> Result<(), PodError>;
+```
+
+`apply_json_patch` applies an RFC 6902 document to a JSON value in
+place. `apply_patch_to_absent` refuses the dialect, so a JSON Patch
+cannot create a resource.
+
+**Known limitation (read at `0cdd357`, `0.5.0-alpha.30`).**
+`solid-pod-rs-server` does not check the stored resource's media type
+before it applies a JSON Patch. If the stored body does not parse as
+JSON (a Turtle document, for example) the handler patches an empty
+object, writes the result under the stored content type and answers
+204 (`crates/solid-pod-rs-server/src/lib.rs:3084-3118`). The previous
+content is lost. Send `application/json-patch+json` only to JSON or
+JSON-LD resources; use N3 or SPARQL Update for other RDF. See ADR-2002,
+note of 2026-12-28.
 
 ## `PatchOutcome`
 

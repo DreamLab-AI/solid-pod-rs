@@ -152,3 +152,13 @@ selection confirmed against a live explorer — is not covered here.
 `crates/solid-pod-rs-server/Cargo.toml` (dev-dependencies only). New:
 `crates/solid-pod-rs-server/tests/mempool_selection.rs`. `verified_commit`
 unchanged.
+
+## 2026-12-28 note: the start-up record does not read the environment variable
+
+An external review of 28 December 2026 claimed that the start-up log reports `testnet4` even when `JSS_PAY_MEMPOOL_URL` names another explorer. Checked by reading source at `0cdd357` (the same code as `v0.5.0-alpha.30`); nothing was built or run. The claim is confirmed, and it corrects the "Acceptance progress — 2026-09-05" section above, which says the record "appears at boot" and lets an operator tell which chain the pod uses.
+
+`main` logs `select_mempool_endpoint(state.mempool_url.as_deref())` (`crates/solid-pod-rs-server/src/main.rs:521-522`). `AppState::mempool_url` is `None` outside tests (`crates/solid-pod-rs-server/src/lib.rs:1036`; nothing in `main.rs` sets it), so the selector is given no value and reports `source = default`, `network = testnet4`, with the warning that asks the operator to set the variable, whether or not it is set. The request paths do read the variable, through `MempoolHttpClient::from_env` (`crates/solid-pod-rs-server/src/mempool.rs:434-437`), but their record goes through the same `std::sync::Once` (`mempool.rs:362-365`), which the start-up call has already used, so the true selection is never logged. The endpoint the pod uses is the configured one; only the record is wrong.
+
+The decision of this record (one URL, no fallback) is unaffected. Until this is fixed an operator cannot confirm the chain from the start-up log and should check the variable itself. Suggestion: call `select_mempool_endpoint_from_env()` in `main`, and add a test that starts with the variable set. Size: one line and a test. It also removes item (b) of "Remaining" above as a source of this kind of error if `AppState` is given the resolved selection at boot.
+
+**Governed paths changed.** None. `verified_commit` unchanged; `implementation_status` is left as it is for the owner to judge against this note.
